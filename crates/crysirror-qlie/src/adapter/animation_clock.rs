@@ -112,7 +112,10 @@ impl Clock {
                 .animation
                 .motions
                 .get(motion)
-                .context("QLIE animation clock motion")?
+                .with_context(|| format!(
+                    "QLIE animation clock motion {motion}, available motions {}",
+                    bundle.animation.motions.len()
+                ))?
                 .layers
                 .len();
             self.reset(motion, count);
@@ -189,7 +192,10 @@ impl Clock {
                 .animation
                 .motions
                 .get(requested_motion)
-                .context("QLIE animation clock motion")?;
+                .with_context(|| format!(
+                    "QLIE animation clock motion {requested_motion}, available motions {}",
+                    bundle.animation.motions.len()
+                ))?;
             self.reset(requested_motion, motion.layers.len());
             self.requested = requested_motion;
             self.input = 0;

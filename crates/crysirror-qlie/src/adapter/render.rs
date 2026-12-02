@@ -615,21 +615,13 @@ impl Traversal<'_> {
             }
         } else {
             let clock = self.object.animation_clocks.entry(bundle.id).or_default();
-            if self.paused {
-                if let Some(frame) = clock.frozen_frame(motion_index) {
-                    frame
-                } else {
-                    clock.advance(
-                        bundle,
-                        motion_index,
-                        time,
-                        &values,
-                        &self.object.skip_flags,
-                        &self.object.jump_targets,
-                        self.random,
-                        self.audio_level,
-                    )?
-                }
+            let frozen = if self.paused {
+                clock.frozen_frame(motion_index)
+            } else {
+                None
+            };
+            if let Some(frame) = frozen {
+                frame
             } else {
                 clock.advance(
                     bundle,
@@ -640,7 +632,11 @@ impl Traversal<'_> {
                     &self.object.jump_targets,
                     self.random,
                     self.audio_level,
-                )?
+                ).with_context(|| format!(
+                    "QLIE animation asset {}, bundle {}",
+                    self.object.asset.as_deref().unwrap_or("<unnamed>"),
+                    bundle.id
+                ))?
             }
         };
         let motion_index = frame.motion;
