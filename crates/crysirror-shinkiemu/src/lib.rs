@@ -294,8 +294,14 @@ const FONT_LOCALE: abi::ConfigField = abi::ConfigField {
     description: abi::Bytes::from_static(b"Select the system font for localized QLIE text."),
     ..QLIE_DISC_CHECK
 };
+const MIXED_RESOURCE_NAMES: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"mixed_resource_names"),
+    label: abi::Bytes::from_static(b"Mixed GBK and CP932 resource names"),
+    description: abi::Bytes::from_static(b"Resolve CP932 resource paths retained in GBK scripts."),
+    ..QLIE_DISC_CHECK
+};
 const QLIE_CONFIGURATION: &[abi::ConfigField] = &[
-    AUDIO_DEVICE, SIMULATION_STEPS, QLIE_DISC_CHECK, FONT_LOCALE,
+    AUDIO_DEVICE, SIMULATION_STEPS, QLIE_DISC_CHECK, FONT_LOCALE, MIXED_RESOURCE_NAMES,
 ];
 
 fn configuration<const INDEX: usize>() -> &'static [abi::ConfigField] {
@@ -322,6 +328,7 @@ unsafe fn session_options<const INDEX: usize>(
         }
         match id {
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
+            "mixed_resource_names" => options.mixed_resource_names = entry.value.integer == 1,
             "font_locale" => {
                 options.simplified_chinese =
                     unsafe { entry.value.text.text(128) }.map_err(invalid)? == "zh-Hans";

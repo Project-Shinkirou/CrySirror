@@ -24,6 +24,7 @@ const QUEUE_CAPACITY: usize = 32;
 
 pub(super) struct Options {
     pub(super) skip_disc_check: bool,
+    pub(super) mixed_resource_names: bool,
     pub(super) simplified_chinese: bool,
     pub(super) null_audio: bool,
     pub(super) steps_per_frame: usize,
@@ -33,6 +34,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             skip_disc_check: false,
+            mixed_resource_names: false,
             simplified_chinese: false,
             null_audio: false,
             steps_per_frame: 1,
@@ -449,6 +451,9 @@ fn run(
         |plan| {
             if options.skip_disc_check {
                 plan.project["clients"][0]["config"]["skip_disc_check"] = true.into();
+            }
+            if options.mixed_resource_names {
+                plan.project["clients"][0]["config"]["mixed_resource_names"] = true.into();
             }
         },
         || shared.services.is_cancelled(),

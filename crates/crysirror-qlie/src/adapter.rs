@@ -78,6 +78,9 @@ pub struct Config {
     pub executable: Option<String>,
     #[serde(default)]
     pub skip_disc_check: bool,
+    /// Some Chinese scripts retain CP932 bytes in resource references.
+    #[serde(default)]
+    pub mixed_resource_names: bool,
 }
 #[derive(Default)]
 struct EmbeddedMedia {

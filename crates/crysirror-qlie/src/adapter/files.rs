@@ -57,6 +57,18 @@ pub(super) struct Pending {
     task: Task<(String, Vec<String>)>,
 }
 
+fn recover_cp932_name(name: &str) -> Option<String> {
+    if name.is_ascii() {
+        return None;
+    }
+    let (bytes, _, errors) = encoding_rs::GBK.encode(name);
+    if errors {
+        return None;
+    }
+    let decoded = encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)?;
+    (decoded != name).then(|| decoded.into_owned())
+}
+
 impl QlieVm {
     /// Source reader's current directory, then root, then insertion-ordered
     /// search directories. 6CC2FC uses first success, not reverse insertion.
@@ -74,22 +86,41 @@ impl QlieVm {
         // 6CC2FC order: self path + name, the bare name, then \path prefixes.
         let source = m.source_code_path();
         let directory = source.rsplit_once('/').map(|v| v.0).unwrap_or("");
-        let mut candidates = vec![format!("{directory}/{name}"), name.to_owned()];
-        if directory.is_empty() {
-            candidates.remove(0);
-        }
-        if let Some(path) = self
-            .objects
-            .get(&Self::builtin("path", m.source_thread_kind()))
-        {
-            candidates.extend(path.lines.iter().map(|prefix| format!("{prefix}{name}")));
-        }
+        let path = self.objects.get(&Self::builtin("path", m.source_thread_kind()));
+        let candidates_for = |name: &str| {
+            let mut candidates = Vec::new();
+            if !directory.is_empty() {
+                candidates.push(format!("{directory}/{name}"));
+            }
+            candidates.push(name.to_owned());
+            if let Some(path) = path {
+                candidates.extend(path.lines.iter().map(|prefix| format!("{prefix}{name}")));
+            }
+            candidates
+                .into_iter()
+                .filter_map(|candidate| crate::program::canonical(&candidate).ok())
+        };
         let mut seen = BTreeSet::new();
-        Ok(candidates
-            .into_iter()
-            .filter_map(|candidate| crate::program::canonical(&candidate).ok())
+        let mut candidates: Vec<_> = candidates_for(name)
             .filter(|candidate| seen.insert(candidate.clone()))
-            .collect())
+            .collect();
+        if self.config.mixed_resource_names
+            && !candidates
+                .iter()
+                .any(|candidate| self.config.assets.contains_key(candidate))
+        {
+            // The pathname itself can come from a native search prefix. Keep
+            // that prefix when only its final component was decoded as GBK.
+            let basename = name.rsplit_once(['/', '\\']).and_then(|(prefix, component)| {
+                recover_cp932_name(component).map(|decoded| format!("{prefix}/{decoded}"))
+            });
+            for alias in [recover_cp932_name(name), basename].into_iter().flatten() {
+                candidates.extend(candidates_for(&alias).filter(|candidate| {
+                    self.config.assets.contains_key(candidate) && seen.insert(candidate.clone())
+                }));
+            }
+        }
+        Ok(candidates)
     }
 
     pub(super) fn file_method(
