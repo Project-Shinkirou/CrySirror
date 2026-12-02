@@ -399,6 +399,9 @@ impl QlieVm {
         path: &str,
     ) -> Result<bool> {
         ensure!(index < 256, "QLIE image replacement index");
+        if self.nested_replacement.is_some() {
+            return self.poll_nested_replacement(h, id, index, path);
+        }
         let requested = index;
         let index = if let Some(bundle) = &self.objects[id].bundle {
             bundle
@@ -457,8 +460,11 @@ impl QlieVm {
                 return Ok(false);
             };
             self.load = None;
-            let resources::Loaded::Blob(bytes) = loaded else {
-                bail!("QLIE nested animation replacement is not implemented")
+            let bytes = match loaded {
+                resources::Loaded::Blob(bytes) => bytes,
+                resources::Loaded::Bundle(bundle) => {
+                    return self.start_nested_replacement(h, id, requested, index, path, bundle);
+                }
             };
             if bytes.is_empty() {
                 return self.replace_image(h, id, requested, "");

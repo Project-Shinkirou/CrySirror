@@ -49,6 +49,7 @@ mod text_statements;
 mod pointer_pick;
 mod render;
 mod replacement;
+mod nested_replacement;
 mod reset;
 mod resources;
 mod save_metadata;
@@ -194,6 +195,7 @@ pub struct QlieVm {
     next_image: u32,
     load: Option<(String, Task<resources::Loaded>)>,
     image_job: Option<crysirror_core::image_processing::ImageJob>,
+    nested_replacement: Option<nested_replacement::NestedReplacement>,
     glyph_sheet: Option<glyph_pictures::SheetJob>,
     sound_scan: Option<(String, Task<f64>)>,
     /// Reader clock origins (time), game and system readers.
@@ -318,6 +320,7 @@ impl QlieVm {
             next_image: 0,
             load: None,
             image_job: None,
+            nested_replacement: None,
             glyph_sheet: None,
             sound_scan: None,
             script_clock: [0; 2],
@@ -504,6 +507,7 @@ impl QlieVm {
                 && self.last_frame_event != Some(h.now_ms())
                 && self.load.is_none()
                 && self.image_job.is_none()
+                && self.nested_replacement.is_none()
                 && self.glyph_sheet.is_none()
                 && self.sound_scan.is_none()
                 && self.thread_image.is_none()
