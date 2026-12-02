@@ -504,6 +504,7 @@ impl QlieVm {
                 && self.audio_ticket.is_none()
                 && self.audio_seek.is_none()
                 && self.save_query.is_none()
+                && self.file_query.is_none()
                 && self.file_operation.is_none()
                 && self.list_io.is_none()
                 && self.misc_io.is_none()
