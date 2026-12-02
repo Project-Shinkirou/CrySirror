@@ -11,47 +11,10 @@ pub(super) struct AudioMetadata {
     pub sfx_prefixes:Vec<String>,
 }
 pub(super) fn load_music_loops(storage: &dyn ClientStorage) -> Result<AudioMetadata> {
-    // The loop table is native data, not code.43C390 converts these decoded
-    // frame indices into byte offsets with channels*bits_per_sample/8.
-    const BUILD_SHA: &str = "178ee9a5e34356b11942213e2e32a34afe4933c90d563bf5a3d6402250f54ab7";
-    let candidates = storage
-        .list(Mount::Asset, "")?
-        .into_iter()
-        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
-        .collect::<Vec<_>>();
-    ensure!(
-        candidates.len() <= 32,
-        "Circus native metadata executable candidate limit"
-    );
-    let mut remaining = crysirror_resource::pe::MAX_PE_BYTES as u64;
-    for name in candidates {
-        let path = VfsPath::new(Mount::Asset, &name)?;
-        let metadata = storage
-            .metadata(Mount::Asset, path.relative())?
-            .context("Circus native metadata file missing")?;
-        if metadata.is_directory {
-            continue;
-        }
-        let size = metadata
-            .size
-            .context("Circus native metadata file size unavailable")?;
-        if size > remaining {
-            continue;
-        }
-        remaining -= size;
-        let reader = storage.open_read(&path)?;
-        let bytes = crysirror_resource::read_all(reader.as_ref(), size)?;
-        let Ok(image) = crysirror_resource::pe::PeData::parse(&bytes) else {
-            continue;
-        };
-        let digest = image
-            .sha256()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        if digest != BUILD_SHA {
-            continue;
-        }
+    // The table contains frame ranges and dedicated channel prefixes. The
+    // mixer already handles whole-source looping and ordinary channels when
+    // that metadata is unavailable.
+    super::resource::read_native_metadata(storage, |image| {
         let mut sfx_prefixes=Vec::new();
         for index in 0..256u64 {
             let row=image.va_slice(0x4b32b0+index*16,16)?;
@@ -90,11 +53,7 @@ pub(super) fn load_music_loops(storage: &dyn ClientStorage) -> Result<AudioMetad
             );
         }
         bail!("Circus native music loop metadata lacks terminator");
-    }
-    // Packed executables may not expose the native audio tables as data.
-    // The normal mixer policy for an unspecified interval loops the source
-    // whole and uses the standard pool when no SFX prefix is declared.
-    Ok(AudioMetadata::default())
+    })
 }
 impl Bridge<'_> {
     pub(super) fn release_native_group(&mut self,kind:u8,forced:bool,steps:u32)->Result<bool>{

@@ -5,7 +5,6 @@ use crate::machine::comment_ops::CommentRequest;
 use crysirror_text::reveal::pixel_curtain::PixelCurtain;
 const ROOT: u32 = 0x3d00_0000;
 const BASE: u32 = ROOT + 0x1000;
-const BUILD_SHA: &str = "178ee9a5e34356b11942213e2e32a34afe4933c90d563bf5a3d6402250f54ab7";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Row {
     text: String,
@@ -54,6 +53,8 @@ pub(super) struct NativeComments {
     dirty: bool,
     curtains: Vec<ObjectCurtain>,
     names: Vec<String>,
+    #[serde(skip)]
+    names_loaded: bool,
     #[serde(skip)]
     assets: BTreeMap<String, UploadedImage>,
 }
@@ -157,41 +158,7 @@ impl NativeComments {
     }
 }
 pub(super) fn load_comment_metadata(storage: &dyn ClientStorage) -> Result<Vec<String>> {
-    let names = storage
-        .list(Mount::Asset, "")?
-        .into_iter()
-        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
-        .collect::<Vec<_>>();
-    ensure!(
-        names.len() <= 32,
-        "Circus comment metadata candidate budget"
-    );
-    let mut budget = crysirror_resource::pe::MAX_PE_BYTES as u64;
-    for name in names {
-        let path = VfsPath::new(Mount::Asset, &name)?;
-        let metadata = storage
-            .metadata(Mount::Asset, path.relative())?
-            .context("Circus comment metadata source")?;
-        if metadata.is_directory {
-            continue;
-        }
-        let size = metadata
-            .size
-            .context("Circus comment metadata source extent")?;
-        ensure!(size <= budget, "Circus comment metadata read budget");
-        budget -= size;
-        let bytes = crysirror_resource::read_all(storage.open_read(&path)?.as_ref(), size)?;
-        let Ok(pe) = crysirror_resource::pe::PeData::parse(&bytes) else {
-            continue;
-        };
-        let digest = pe
-            .sha256()
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>();
-        if digest != BUILD_SHA {
-            continue;
-        }
+    super::resource::read_native_metadata(storage, |pe| {
         let mut table = vec![];
         for address in [
             0x492c20, 0x492c18, 0x492c10, 0x492c08, 0x492c00, 0x492bf8, 0x492bf0, 0x492be8,
@@ -206,9 +173,8 @@ pub(super) fn load_comment_metadata(storage: &dyn ClientStorage) -> Result<Vec<S
             ensure!(!error, "Circus comment label encoding");
             table.push(value.into_owned());
         }
-        return Ok(table);
-    }
-    bail!("Circus comment presentation requires pinned native metadata")
+        Ok(table)
+    })
 }
 impl Bridge<'_> {
     pub(super) fn comment_layer_ids(&self) -> Vec<u32> {
@@ -654,13 +620,14 @@ impl Bridge<'_> {
                 },
             );
         }
-        if c.backend == Some(2) && c.names.is_empty() {
+        if c.backend == Some(2) && c.names.is_empty() && !c.names_loaded {
             let Some(Prepared::CommentMetadata(names)) =
                 self.services.prepare(Work::CommentMetadata, self.client)?
             else {
                 return Ok(false);
             };
             c.names = names;
+            c.names_loaded = true;
         }
         Ok(true)
     }
@@ -946,7 +913,9 @@ fn log_row(source: &str, names: &[String]) -> Result<(Row, Option<i32>)> {
         text: source.into(),
         ..Default::default()
     };
-    if let Some(rest) = row.text.strip_prefix('「') {
+    // The original name table chooses sprite indexes. Without that table,
+    // retain the authored name as text rather than guessing an icon.
+    if let Some(rest) = row.text.strip_prefix('「').filter(|_| !names.is_empty()) {
         if let Some((name, text)) = rest.split_once('」') {
             row.icon = Some(
                 names
@@ -997,6 +966,19 @@ fn log_row(source: &str, names: &[String]) -> Result<(Row, Option<i32>)> {
     );
     Ok((row, interval))
 }
+
+#[cfg(test)]
+#[test]
+fn log_keeps_speaker_text_without_native_icon_table() {
+    let source = "\u{300c}Speaker\u{300d}A comment.";
+    let (unknown, _) = log_row(source, &[]).unwrap();
+    assert!(unknown.text.contains("Speaker"));
+    assert_eq!(unknown.icon, None);
+    let (known, _) = log_row(source, &["Speaker".into()]).unwrap();
+    assert!(!known.text.contains("Speaker"));
+    assert_eq!(known.icon, Some(0));
+}
+
 fn comment_image(
     layers: &mut Vec<Value>,
     id: u32,
