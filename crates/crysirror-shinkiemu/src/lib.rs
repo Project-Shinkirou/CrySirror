@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: MPL-2.0
 
 //! ShinkiEMU ABI entry for CrySirror.
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -19,152 +19,190 @@ use std::{
 
 struct Engine {
     upstream: &'static str,
-    family: abi::Bytes,
-    plugin: abi::Bytes,
+    family: &'static str,
+    plugin: &'static str,
 }
 
-const ENGINES: [Engine; 28] = [
+static ENGINES: [Engine; 33] = [
     Engine {
         upstream: "QLIE",
-        family: abi::Bytes::from_static(b"qlie"),
-        plugin: abi::Bytes::from_static(b"crysirror-qlie"),
+        family: "qlie",
+        plugin: "crysirror-qlie",
     },
     Engine {
         upstream: "AVG32",
-        family: abi::Bytes::from_static(b"avg32"),
-        plugin: abi::Bytes::from_static(b"crysirror-avg32"),
+        family: "avg32",
+        plugin: "crysirror-avg32",
     },
     Engine {
         upstream: "RealLive",
-        family: abi::Bytes::from_static(b"reallive"),
-        plugin: abi::Bytes::from_static(b"crysirror-reallive"),
+        family: "reallive",
+        plugin: "crysirror-reallive",
     },
     Engine {
         upstream: "KiriKiri",
-        family: abi::Bytes::from_static(b"krkr"),
-        plugin: abi::Bytes::from_static(b"crysirror-krkr"),
+        family: "krkr",
+        plugin: "crysirror-krkr",
     },
     Engine {
         upstream: "Siglus",
-        family: abi::Bytes::from_static(b"siglus"),
-        plugin: abi::Bytes::from_static(b"crysirror-siglus"),
+        family: "siglus",
+        plugin: "crysirror-siglus",
     },
     Engine {
         upstream: "BGI",
-        family: abi::Bytes::from_static(b"ethornell"),
-        plugin: abi::Bytes::from_static(b"crysirror-ethornell"),
+        family: "ethornell",
+        plugin: "crysirror-ethornell",
     },
     Engine {
         upstream: "SoftPAL",
-        family: abi::Bytes::from_static(b"softpal"),
-        plugin: abi::Bytes::from_static(b"crysirror-softpal"),
+        family: "softpal",
+        plugin: "crysirror-softpal",
     },
     Engine {
         upstream: "RFVP",
-        family: abi::Bytes::from_static(b"fvp"),
-        plugin: abi::Bytes::from_static(b"crysirror-fvp"),
+        family: "fvp",
+        plugin: "crysirror-fvp",
     },
     Engine {
         upstream: "NScripter",
-        family: abi::Bytes::from_static(b"onscripter"),
-        plugin: abi::Bytes::from_static(b"crysirror-onscripter"),
+        family: "onscripter",
+        plugin: "crysirror-onscripter",
     },
     Engine {
         upstream: "circus",
-        family: abi::Bytes::from_static(b"adv32"),
-        plugin: abi::Bytes::from_static(b"crysirror-adv32"),
+        family: "adv32",
+        plugin: "crysirror-adv32",
     },
     Engine {
         upstream: "CatSystem2",
-        family: abi::Bytes::from_static(b"catsystem2"),
-        plugin: abi::Bytes::from_static(b"crysirror-catsystem2"),
+        family: "catsystem2",
+        plugin: "crysirror-catsystem2",
     },
     Engine {
         upstream: "Majiro",
-        family: abi::Bytes::from_static(b"majiro"),
-        plugin: abi::Bytes::from_static(b"crysirror-majiro"),
+        family: "majiro",
+        plugin: "crysirror-majiro",
     },
     Engine {
         upstream: "System4",
-        family: abi::Bytes::from_static(b"system4"),
-        plugin: abi::Bytes::from_static(b"crysirror-system4"),
+        family: "system4",
+        plugin: "crysirror-system4",
     },
     Engine {
         upstream: "System-NNN",
-        family: abi::Bytes::from_static(b"system-nnn"),
-        plugin: abi::Bytes::from_static(b"crysirror-system-nnn"),
+        family: "system-nnn",
+        plugin: "crysirror-system-nnn",
     },
     Engine {
         upstream: "SugarPot",
-        family: abi::Bytes::from_static(b"sugarpot"),
-        plugin: abi::Bytes::from_static(b"crysirror-sugarpot"),
+        family: "sugarpot",
+        plugin: "crysirror-sugarpot",
     },
     Engine {
         upstream: "codeX RScript",
-        family: abi::Bytes::from_static(b"rscript"),
-        plugin: abi::Bytes::from_static(b"crysirror-rscript"),
+        family: "rscript",
+        plugin: "crysirror-rscript",
     },
     Engine {
         upstream: "N-System",
-        family: abi::Bytes::from_static(b"n-system"),
-        plugin: abi::Bytes::from_static(b"crysirror-n-system"),
+        family: "n-system",
+        plugin: "crysirror-n-system",
     },
     Engine {
         upstream: "N2System",
-        family: abi::Bytes::from_static(b"n2system"),
-        plugin: abi::Bytes::from_static(b"crysirror-n2system"),
+        family: "n2system",
+        plugin: "crysirror-n2system",
     },
     Engine {
         upstream: "Malie",
-        family: abi::Bytes::from_static(b"malie"),
-        plugin: abi::Bytes::from_static(b"crysirror-malie"),
+        family: "malie",
+        plugin: "crysirror-malie",
     },
     Engine {
         upstream: "WillPlus",
-        family: abi::Bytes::from_static(b"willplus"),
-        plugin: abi::Bytes::from_static(b"crysirror-willplus"),
+        family: "willplus",
+        plugin: "crysirror-willplus",
     },
     Engine {
         upstream: "CMVS",
-        family: abi::Bytes::from_static(b"cmvs"),
-        plugin: abi::Bytes::from_static(b"crysirror-cmvs"),
+        family: "cmvs",
+        plugin: "crysirror-cmvs",
     },
     Engine {
         upstream: "CVNS",
-        family: abi::Bytes::from_static(b"cvns"),
-        plugin: abi::Bytes::from_static(b"crysirror-cvns"),
+        family: "cvns",
+        plugin: "crysirror-cvns",
     },
     Engine {
         upstream: "ExHibit",
-        family: abi::Bytes::from_static(b"exhibit"),
-        plugin: abi::Bytes::from_static(b"crysirror-exhibit"),
+        family: "exhibit",
+        plugin: "crysirror-exhibit",
     },
     Engine {
         upstream: "minori",
-        family: abi::Bytes::from_static(b"musica"),
-        plugin: abi::Bytes::from_static(b"crysirror-musica"),
+        family: "musica",
+        plugin: "crysirror-musica",
     },
     Engine {
         upstream: "CM3D2",
-        family: abi::Bytes::from_static(b"cm3d2"),
-        plugin: abi::Bytes::from_static(b"crysirror-cm3d2"),
+        family: "cm3d2",
+        plugin: "crysirror-cm3d2",
     },
     Engine {
         upstream: "COM3D2",
-        family: abi::Bytes::from_static(b"com3d2"),
-        plugin: abi::Bytes::from_static(b"crysirror-com3d2"),
+        family: "com3d2",
+        plugin: "crysirror-com3d2",
     },
     Engine {
         upstream: "AmanatsuLocation",
-        family: abi::Bytes::from_static(b"amanatsu"),
-        plugin: abi::Bytes::from_static(b"crysirror-amanatsu"),
+        family: "amanatsu",
+        plugin: "crysirror-amanatsu",
     },
     Engine {
         upstream: "Ren'Py",
-        family: abi::Bytes::from_static(b"renpy"),
-        plugin: abi::Bytes::from_static(b"crysirror-renpy"),
+        family: "renpy",
+        plugin: "crysirror-renpy",
+    },
+    Engine {
+        upstream: "cocos2d-x",
+        family: "cocos2d-x",
+        plugin: "crysirror-cocos2d-x",
+    },
+    Engine {
+        upstream: "tyranoscript",
+        family: "tyranoscript",
+        plugin: "crysirror-tyranoscript",
+    },
+    Engine {
+        upstream: "Unity",
+        family: "unity",
+        plugin: "crysirror-unity",
+    },
+    Engine {
+        upstream: "Flash",
+        family: "flash",
+        plugin: "crysirror-flash",
+    },
+    Engine {
+        upstream: "Naughty Dog (Uncharted 2)",
+        family: "naughty-dog",
+        plugin: "crysirror-naughty-dog",
     },
 ];
+
+const PACKAGE_INDEX: usize = ENGINES.len();
+const PACKAGE_ID: abi::Bytes = abi::Bytes::from_static(b"CrySirror");
+const PACKAGE_FAMILY: abi::Bytes = abi::Bytes::from_static(b"crysirror");
+const PACKAGE_FORMATS: &[abi::Bytes] = &{
+    let mut formats = [abi::Bytes::EMPTY; ENGINES.len()];
+    let mut index = 0;
+    while index < ENGINES.len() {
+        formats[index] = abi::Bytes::from_static(ENGINES[index].family.as_bytes());
+        index += 1;
+    }
+    formats
+};
 const QLIE_DISC_CHECK: abi::ConfigField = abi::ConfigField {
     id: abi::Bytes::from_static(b"skip_disc_check"),
     label: abi::Bytes::from_static(b"Skip DVD verification"),
@@ -323,9 +361,15 @@ static APIS: [abi::CoreApi; ENGINES.len()] = [
     api::<25>(),
     api::<26>(),
     api::<27>(),
+    api::<28>(),
+    api::<29>(),
+    api::<30>(),
+    api::<31>(),
+    api::<32>(),
 ];
+static PACKAGE_API: abi::CoreApi = api::<PACKAGE_INDEX>();
 
-/// Query entry for a statically linked host.
+/// Query the package's primary ABI table.
 ///
 /// # Safety
 /// A non-null `output` must be writable for one table pointer.
@@ -340,7 +384,7 @@ pub unsafe extern "C" fn crysirror_query(
     if version != abi::ABI_VERSION {
         return abi::UNSUPPORTED;
     }
-    unsafe { output.write(&APIS[0]) };
+    unsafe { output.write(&PACKAGE_API) };
     abi::OK
 }
 
@@ -402,19 +446,37 @@ unsafe extern "C" fn describe<const INDEX: usize>(
         if output.is_null() {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
+        let (family, plugin, display_name, family_name, formats) = if INDEX == PACKAGE_INDEX {
+            (
+                PACKAGE_FAMILY,
+                PACKAGE_ID,
+                PACKAGE_ID,
+                PACKAGE_ID,
+                PACKAGE_FORMATS,
+            )
+        } else {
+            let engine = &ENGINES[INDEX];
+            (
+                abi::Bytes::from_static(engine.family.as_bytes()),
+                abi::Bytes::from_static(engine.plugin.as_bytes()),
+                abi::Bytes::from_static(engine.upstream.as_bytes()),
+                abi::Bytes::from_static(engine.upstream.as_bytes()),
+                &PACKAGE_FORMATS[INDEX..INDEX + 1],
+            )
+        };
         unsafe {
             output.write(abi::Descriptor {
                 header: abi::Header::of::<abi::Descriptor>(),
-                family_id: ENGINES[INDEX].family,
-                plugin_id: ENGINES[INDEX].plugin,
+                family_id: family,
+                plugin_id: plugin,
                 version: abi::Bytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
                 capabilities: abi::CAP_CPU_SURFACE,
-                formats: &ENGINES[INDEX].family,
-                format_count: 1,
+                formats: formats.as_ptr(),
+                format_count: formats.len(),
                 configuration: configuration::<INDEX>().as_ptr(),
                 configuration_count: configuration::<INDEX>().len(),
-                display_name: ENGINES[INDEX].plugin,
-                family_name: abi::Bytes::from_static(ENGINES[INDEX].upstream.as_bytes()),
+                display_name,
+                family_name,
                 render: abi::RenderExtentSupport::default(),
             });
         }
@@ -437,12 +499,22 @@ fn detect_plan(path: &Path) -> Result<crysirror_launch::detect::Plan, Failure> {
     })
 }
 
-fn detect<const INDEX: usize>(path: &Path) -> Result<crysirror_launch::detect::Plan, Failure> {
-    let plan = detect_plan(path)?;
-    if plan.engine != ENGINES[INDEX].upstream {
+fn detect<const INDEX: usize>(path: &Path) -> Result<usize, Failure> {
+    let engine = detect_plan(path)?.engine;
+    let detected = ENGINES
+        .iter()
+        .position(|entry| entry.upstream == engine)
+        .ok_or_else(|| {
+            Failure::new(
+                abi::UNSUPPORTED,
+                "CRYSIRROR_ENGINE",
+                "no session for this format",
+            )
+        })?;
+    if INDEX != PACKAGE_INDEX && detected != INDEX {
         return Err(Failure::new(abi::NO_MATCH, "", ""));
     }
-    Ok(plan)
+    Ok(detected)
 }
 
 thread_local! {
@@ -459,19 +531,20 @@ unsafe extern "C" fn probe<const INDEX: usize>(
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         let path = Path::new(unsafe { path.text(PATH_LIMIT) }.map_err(invalid)?);
-        detect::<INDEX>(path)?;
+        let detected = detect::<INDEX>(path)?;
         // The host copies this borrowed ID before calling the module again.
         let game_id = GAME_ID.with(|storage| {
             let mut id = storage.borrow_mut();
-            *id = path
-                .file_name()
-                .map_or("qlie".into(), |name| name.to_string_lossy().into_owned());
+            *id = path.file_name().map_or_else(
+                || ENGINES[detected].upstream.into(),
+                |name| name.to_string_lossy().into_owned(),
+            );
             abi::Bytes::new(id.as_bytes())
         });
         unsafe {
             output.write(abi::ProbeResult {
                 game_id,
-                format: ENGINES[INDEX].family,
+                format: PACKAGE_FORMATS[detected],
                 confidence_permyriad: 10_000,
                 reserved: 0,
             });
@@ -638,17 +711,7 @@ unsafe extern "C" fn select_game(
     unsafe { output.write(ptr::null()) };
     boundary(error, || {
         let path = Path::new(unsafe { path.text(PATH_LIMIT) }.map_err(invalid)?);
-        let plan = detect_plan(path)?;
-        let index = ENGINES
-            .iter()
-            .position(|engine| engine.upstream == plan.engine)
-            .ok_or_else(|| {
-                Failure::new(
-                    abi::UNSUPPORTED,
-                    "CRYSIRROR_ENGINE",
-                    "no game session for the detected format",
-                )
-            })?;
+        let index = detect::<PACKAGE_INDEX>(path)?;
         unsafe { output.write(&APIS[index]) };
         Ok(())
     })
@@ -665,9 +728,13 @@ unsafe extern "C" fn select_plugin(
     unsafe { output.write(ptr::null()) };
     boundary(error, || {
         let plugin = unsafe { plugin.text(128) }.map_err(invalid)?;
+        if unsafe { PACKAGE_ID.text(128) }.ok() == Some(plugin) {
+            unsafe { output.write(&PACKAGE_API) };
+            return Ok(());
+        }
         let index = ENGINES
             .iter()
-            .position(|engine| unsafe { engine.plugin.text(128) }.ok() == Some(plugin))
+            .position(|engine| engine.plugin == plugin)
             .ok_or_else(|| Failure::new(abi::NO_MATCH, "", ""))?;
         unsafe { output.write(&APIS[index]) };
         Ok(())
@@ -700,27 +767,85 @@ unsafe extern "C" fn extension(
 mod tests {
     use super::*;
 
+    fn describe_test_core(table: *const abi::CoreApi) -> abi::Descriptor {
+        let api = unsafe { table.as_ref() }.expect("non-null core");
+        api.validate().unwrap();
+        let mut descriptor = std::mem::MaybeUninit::uninit();
+        let mut error = abi::Error::default();
+        assert_eq!(
+            unsafe { api.describe.unwrap()(descriptor.as_mut_ptr(), &mut error) },
+            abi::OK
+        );
+        unsafe { descriptor.assume_init() }
+    }
+
+    #[test]
+    fn package_selects_cocos2d_and_tyrano_installations() {
+        let mut table = ptr::null();
+        assert_eq!(
+            unsafe { crysirror_query(abi::ABI_VERSION, &mut table) },
+            abi::OK
+        );
+        let package = describe_test_core(table);
+        assert_eq!(unsafe { package.plugin_id.text(128) }.unwrap(), "CrySirror");
+        assert_eq!(package.format_count, ENGINES.len());
+
+        let root = tempfile::tempdir().unwrap();
+        let cocos = root.path().join("cocos");
+        std::fs::create_dir_all(cocos.join("src")).unwrap();
+        std::fs::write(
+            cocos.join("config.json"),
+            br#"{"init_cfg":{"name":"Fixture","width":320,"height":240,"entry":"src/main.lua"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cocos.join("src/main.lua"),
+            b"local d = cc.Director:getInstance()\n",
+        )
+        .unwrap();
+        let tyrano = root.path().join("tyrano");
+        std::fs::create_dir_all(tyrano.join("data/scenario")).unwrap();
+        std::fs::create_dir_all(tyrano.join("tyrano/plugins/kag")).unwrap();
+        std::fs::write(tyrano.join("data/scenario/first.ks"), b"[s]\n").unwrap();
+        std::fs::write(tyrano.join("readme.txt"), b"TyranoScript Ver5.00\n").unwrap();
+        std::fs::write(
+            tyrano.join("tyrano/plugins/kag/kag.tag.js"),
+            b"tyrano.plugin.kag.tag.s = {};\n",
+        )
+        .unwrap();
+        for (folder, plugin) in [
+            (cocos, "crysirror-cocos2d-x"),
+            (tyrano, "crysirror-tyranoscript"),
+        ] {
+            let path = folder.to_str().unwrap();
+            let mut error = abi::Error::default();
+            let status =
+                unsafe { select_game(abi::Bytes::new(path.as_bytes()), &mut table, &mut error) };
+            assert_eq!(status, abi::OK, "failed to select {plugin}");
+            let descriptor = describe_test_core(table);
+            assert_eq!(unsafe { descriptor.plugin_id.text(128) }.unwrap(), plugin);
+        }
+    }
+
     #[test]
     fn all_logical_entries_can_be_selected_without_game_data() {
         let mut ids = std::collections::BTreeSet::new();
-        for engine in ENGINES {
+        for engine in &ENGINES {
             let mut table = ptr::null();
             assert_eq!(
-                unsafe { select_plugin(engine.plugin, &mut table, ptr::null_mut()) },
+                unsafe {
+                    select_plugin(
+                        abi::Bytes::from_static(engine.plugin.as_bytes()),
+                        &mut table,
+                        ptr::null_mut(),
+                    )
+                },
                 abi::OK
             );
-            let api = unsafe { &*table };
-            api.validate().unwrap();
-            let mut descriptor = std::mem::MaybeUninit::uninit();
-            let mut error = abi::Error::default();
-            assert_eq!(
-                unsafe { api.describe.unwrap()(descriptor.as_mut_ptr(), &mut error) },
-                abi::OK
-            );
-            let descriptor = unsafe { descriptor.assume_init() };
+            let descriptor = describe_test_core(table);
             let id = unsafe { descriptor.plugin_id.text(128) }.unwrap();
             assert!(ids.insert(id));
-            assert_eq!(id, unsafe { engine.plugin.text(128) }.unwrap());
+            assert_eq!(id, engine.plugin);
         }
     }
 }

@@ -360,6 +360,7 @@ impl Session {
 pub(super) enum InputChange {
     Pointer(i32, i32),
     Button(u64, bool),
+    ExtendedKey(u64, bool),
     Pulse(u64),
     Text(String),
 }
@@ -392,6 +393,7 @@ fn input_change(event: &abi::InputEvent) -> Option<InputChange> {
                 .strip_prefix("arrow")
                 .or_else(|| key.strip_prefix("key"))
                 .or_else(|| key.strip_prefix("digit"))
+                .or_else(|| key.strip_prefix("numpad"))
                 .unwrap_or(&key);
             let key = match key {
                 "shiftleft" | "shiftright" => "shift",
@@ -399,6 +401,22 @@ fn input_change(event: &abi::InputEvent) -> Option<InputChange> {
                 "altleft" | "altright" => "alt",
                 _ => key,
             };
+            use crysirror_core::service::extended_keys as extended;
+            let extended = match key {
+                "g" => extended::KEY_G,
+                "k" => extended::KEY_K,
+                "o" => extended::KEY_O,
+                "p" => extended::KEY_P,
+                "u" => extended::KEY_U,
+                "x" => extended::KEY_X,
+                "y" => extended::KEY_Y,
+                "minus" | "subtract" => extended::MINUS,
+                "equal" | "equals" | "add" => extended::PLUS,
+                _ => 0,
+            };
+            if extended != 0 {
+                return Some(InputChange::ExtendedKey(extended, event.pressed != 0));
+            }
             buttons::NAMES.iter().find(|(name, _)| *name == key)?.1
         }
         _ => return None,
@@ -413,19 +431,9 @@ fn run(
     ready: &SyncSender<abi::SurfaceInfo>,
     options: Options,
 ) -> anyhow::Result<()> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut identity = DefaultHasher::new();
-    game.canonicalize()?.hash(&mut identity);
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| game.join(".crysirror-state"));
-    let state_dir = base
-        .join("CrySirror")
-        .join(format!("{:016x}", identity.finish()));
     let (mut player, _) = core::boot_headless_game(
         game,
-        &state_dir,
+        None,
         None,
         None,
         |plan| {
@@ -453,6 +461,7 @@ fn run(
 
     let mut virtual_window = VirtualWindow::new(canvas);
     let mut input = InputFrame::default();
+    let mut extended_keys = 0;
     let mut generation = 0u64;
     let mut paused = false;
     let mut audio = (!options.null_audio).then(crysirror_audio::pcm_output::PcmOutput::default);
@@ -496,6 +505,7 @@ fn run(
                         keyboard_pointer: input,
                         controller_backend: false,
                         controllers: Vec::new(),
+                        extended_keys,
                     })?;
                 let delta = if options.steps_per_frame == 1 {
                     elapsed_ms
@@ -559,6 +569,8 @@ fn run(
                             input.buttons_down |= bit;
                         }
                         InputChange::Button(bit, false) => input.buttons_down &= !bit,
+                        InputChange::ExtendedKey(bit, true) => extended_keys |= bit,
+                        InputChange::ExtendedKey(bit, false) => extended_keys &= !bit,
                         InputChange::Pulse(bit) => input.buttons_pressed |= bit,
                         InputChange::Text(text) => core::commit_text(player.rt(), &text)?,
                     }

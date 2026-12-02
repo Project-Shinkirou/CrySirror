@@ -14,8 +14,14 @@ crate-type = ["rlib", "cdylib"]
 anyhow.workspace = true
 crysirror-core.workspace = true
 crysirror-audio = { workspace = true, features = ["cpal-output"] }
-crysirror-launch = { path = "../crysirror-launch" }
+crysirror-launch = { path = "../crysirror-launch", features = ["unity-player"] }
 crysirror-wgpu.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }
+
+[build-dependencies]
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }
+
+[dev-dependencies]
+tempfile = "3.12"

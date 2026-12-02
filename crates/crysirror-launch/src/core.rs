@@ -125,11 +125,44 @@ pub fn load_project(path: &Path) -> Result<Project> {
     }
     Ok(project)
 }
-/// Prepare an installed local game for an offscreen host using an explicit
-/// state directory. Returns the core and the font selected at startup.
+pub fn state_dir_base() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+        })
+    }
+    .unwrap_or_else(|| PathBuf::from(".crysirror-state"))
+}
+
+/// Installed copies use separate save roots. Preserve the desktop player's
+/// stable folder hash and exclude launch arguments from save identity.
+pub fn installed_state_dir(project: &Project, source: &str) -> Result<PathBuf> {
+    let folder = source.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let mut identity = project.clone();
+    for client in &mut identity.clients {
+        if client.adapter == "krkr" {
+            if let Some(config) = client.config.as_object_mut() {
+                config.remove("arguments");
+            }
+        }
+    }
+    let fingerprint = identity.fingerprint()?;
+    Ok(state_dir_base()
+        .join("CrySirror")
+        .join(format!("{}-{folder:016x}", &fingerprint[..8])))
+}
+
+/// Prepare an installed game for an offscreen host. Use the desktop player's
+/// save root unless the caller supplies an explicit directory.
 pub fn boot_headless_game(
     game: &Path,
-    state_dir: &Path,
+    state_override: Option<&Path>,
     font: Option<PathBuf>,
     nls: Option<&str>,
     configure: impl FnOnce(&mut Plan),
@@ -144,12 +177,19 @@ pub fn boot_headless_game(
     let local = dir.local_path().context("offscreen launch requires a local game directory")?.to_path_buf();
     let mut plan = detect::detect_source(&dir)?;
     ensure!(!cancelled(), "native launch cancelled");
+    let state_dir = match state_override {
+        Some(path) => path.to_owned(),
+        None => installed_state_dir(
+            &serde_json::from_value(plan.project.clone())?,
+            &dir.to_string_lossy(),
+        )?,
+    };
     configure(&mut plan);
     nls::apply(&mut plan.project, nls)?;
     let mut project: Project = serde_json::from_value(plan.project.clone())?;
-    std::fs::create_dir_all(state_dir)?;
-    integrated_roots::bind(&mut project, &local, state_dir, font.as_deref())?;
-    let mut rt = Runtime::with_asset_root(project, &local, state_dir, adapter_registry()?)?;
+    std::fs::create_dir_all(&state_dir)?;
+    integrated_roots::bind(&mut project, &local, &state_dir, font.as_deref())?;
+    let mut rt = Runtime::with_asset_root(project, &local, &state_dir, adapter_registry()?)?;
     desktop_provider::install(&mut rt, false)?;
     rt.assets
         .decoders
