@@ -552,29 +552,43 @@ impl QlieVm {
         if prepare.want_thumbnail && prepare.thumbnail.is_none() {
             if prepare.thumbnail_job.is_none() {
                 let priority = self.thumbnail_priority();
-                let Some(job) = self.begin_thumbnail(h, priority)? else {
-                    return Ok(false);
-                };
+                let thumbnail = self.begin_thumbnail(h, priority);
                 let SavePhase::Prepare(prepare) = &mut self.save_job.as_mut().unwrap().phase
                 else {
                     unreachable!()
                 };
-                prepare.thumbnail_job = Some(job);
+                match thumbnail {
+                    Ok(Some(job)) => prepare.thumbnail_job = Some(job),
+                    Ok(None) => return Ok(false),
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<crysirror_core::Error>(),
+                            Some(crysirror_core::Error::Limit("snapshot nesting"))
+                        ) =>
+                    {
+                        // IMOSAVE supports an empty JPEG. Preserve the checkpoint
+                        // when a frozen scene exhausts the snapshot budget.
+                        prepare.want_thumbnail = false;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let SavePhase::Prepare(prepare) = &mut self.save_job.as_mut().unwrap().phase else {
                 unreachable!()
             };
-            match prepare.thumbnail_job.as_mut().unwrap().poll()? {
-                ImageProcessState::Pending => return Ok(false),
-                ImageProcessState::Failed(error) => {
-                    self.end_thumbnail(h)?;
-                    self.save_job = None;
-                    bail!("QLIE save thumbnail capture: {error}")
-                }
-                ImageProcessState::Ready(image) => {
-                    prepare.thumbnail = Some(image);
-                    prepare.thumbnail_job = None;
-                    self.end_thumbnail(h)?;
+            if let Some(job) = prepare.thumbnail_job.as_mut() {
+                match job.poll()? {
+                    ImageProcessState::Pending => return Ok(false),
+                    ImageProcessState::Failed(error) => {
+                        self.end_thumbnail(h)?;
+                        self.save_job = None;
+                        bail!("QLIE save thumbnail capture: {error}")
+                    }
+                    ImageProcessState::Ready(image) => {
+                        prepare.thumbnail = Some(image);
+                        prepare.thumbnail_job = None;
+                        self.end_thumbnail(h)?;
+                    }
                 }
             }
         }

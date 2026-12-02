@@ -1884,7 +1884,10 @@ impl HostServices for SharedHost {
         let result = self
             .engine
             .submit(client, &batch)
-            .map_err(|e| Error::Io(format!("{e:#}")));
+            .map_err(|error| match error.downcast::<Error>() {
+                Ok(error) => error,
+                Err(error) => Error::Io(format!("{error:#}")),
+            });
         if result.is_err() {
             if let Some(ui) = prior {
                 self.engine.ui = ui;

@@ -1229,10 +1229,9 @@ fn validate_snapshot(size: [u32; 2], layers: &[LayerSpec]) -> Result<()> {
         "snapshot needs one local root"
     );
     let parents: BTreeSet<_> = layers.iter().filter_map(|s| s.parent).collect();
-    ensure!(
-        snapshot_nesting(layers) < MAX_SNAPSHOT_NESTING,
-        "snapshot nesting budget"
-    );
+    if snapshot_nesting(layers) >= MAX_SNAPSHOT_NESTING {
+        return Err(crysirror_core::Error::Limit("snapshot nesting").into());
+    }
     for layer in layers {
         ensure!(
             !matches!(layer.paint, Paint::Puppet { .. }),
@@ -2320,7 +2319,7 @@ impl LayerSystem {
                 // Compact an already-full bitmap before wrapping it, retaining
                 // the original live layer and the normal snapshot budget.
                 layer.paint = crate::canvas::flatten_snapshot(&layer.paint)
-                    .context("snapshot nesting budget")?;
+                    .ok_or(crysirror_core::Error::Limit("snapshot nesting"))?;
             }
             ensure!(
                 layer.paint.glyph_reveal_status().is_none_or(|r| r.complete),
