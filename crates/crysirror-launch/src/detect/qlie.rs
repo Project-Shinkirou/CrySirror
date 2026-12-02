@@ -2,7 +2,7 @@
 //! installer, external extractor, generated scenario or Windows DLL is run.
 use super::*;
 use crysirror_core::{service::AssetReader, state::ClientId};
-use crysirror_resource::{ArchiveFormat, DecodeContext};
+use crysirror_resource::{Archive, DecodeContext};
 use std::{
     io::{Read, Seek, SeekFrom},
     sync::{Arc, Mutex},
@@ -40,16 +40,18 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
     let local = listing(&root)?;
     let format =
         crysirror_formats_arc::legacy_archive("qlie/pack").context("QLIE shared format missing")?;
-    let mut files = with_ext(&local, "pack").cloned().collect::<Vec<_>>();
+    let mut files = with_ext(&local, "pack")
+        .chain(with_ext(&local, "pac"))
+        .cloned()
+        .collect::<Vec<_>>();
     ensure!(files.len() <= 128, "QLIE archive count budget");
     // Native dataN then update/patch archives, with numeric comparison.
     files.sort_by_key(|s| {
         let s = s.to_ascii_lowercase();
         let number = s
-            .trim_start_matches("data")
-            .trim_end_matches(".pack")
-            .parse::<u32>()
-            .ok();
+            .rsplit_once('.')
+            .and_then(|(stem, _)| stem.strip_prefix("data"))
+            .and_then(|suffix| suffix.parse::<u32>().ok());
         (number.is_none(), number.unwrap_or(0), s)
     });
     let mut mounts = Vec::new();
@@ -61,7 +63,16 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
     // Key companions remain scoped resources, not bytes serialized into the
     // launch plan. The same profile is retained by every runtime mount.
     let mut parameters = json!({});
-    let executable = main_exe(dir, names);
+    // FilePack can read key resources from a bounded PE companion. Large
+    // replacement launchers with embedded data are not eligible companions.
+    let companions: Vec<String> = names.iter().filter(|name| {
+        let is_executable = Path::new(name).extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+        !is_executable || dir.join(name).metadata().is_ok_and(|metadata| {
+            metadata.len() <= crysirror_resource::pe::MAX_PE_BYTES as u64
+        })
+    }).cloned().collect();
+    let executable = main_exe(dir, &companions);
     if let Some(executable) = &executable {
         parameters["executable"] = executable.clone().into();
     }
@@ -95,23 +106,21 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
             continue;
         }
         cx.source_name = Some(if prefix.is_empty() { file.clone() } else { format!("{prefix}/{file}") });
-        let archive = format.open(source, &cx)?;
+        let archive: Arc<dyn Archive> = format.open(source, &cx)
+            .with_context(|| format!("open QLIE volume {file}"))?.into();
         for e in archive.entries() {
             let path = e.path.replace('\\', "/");
             let logical = crysirror_qlie::program::canonical(&path)?;
             ensure!(assets.len() < 65536, "QLIE resource catalog limit");
-            assets.insert(logical.clone(), path);
-            if logical == "system/etc/game.txt" {
-                settings = Some(crysirror_qlie::program::decode_text(
-                    &crysirror_resource::read_all(archive.open(e.id, &cx)?.as_ref(), 65536)?,
-                )?);
-            } else if logical == "system/etc/game.dat" {
-                // Older FilePack3.0 titles use the same CP932 INI payload
-                // under game.dat. The archive cipher already decoded it.
-                legacy_settings = Some(crysirror_qlie::program::decode_text(
-                    &crysirror_resource::read_all(archive.open(e.id, &cx)?.as_ref(), 65536)?,
-                )?);
+            let target = match logical.as_str() {
+                "system/etc/game.txt" => Some(&mut settings),
+                "system/etc/game.dat" => Some(&mut legacy_settings),
+                _ => None,
+            };
+            if let Some(target) = target {
+                *target = Some((archive.clone(), e.id, cx.source_name.clone(), logical.clone()));
             }
+            assets.insert(logical, path);
         }
         mounts.push(ArchiveMount {
             fallback: false,
@@ -146,8 +155,16 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
         assets.contains_key("startup.s"),
         "QLIE original startup.s missing"
     );
-    let settings = settings.or(legacy_settings)
+    // Resolve the mounted configuration before decoding; earlier volumes may
+    // contain a superseded copy or an unrelated legacy game.dat.
+    let (archive, id, volume, resource) = settings.or(legacy_settings)
         .context("QLIE original system/etc/game.txt or game.dat missing")?;
+    cx.source_name = volume;
+    let data = archive.open(id, &cx)?;
+    let bytes = crysirror_resource::read_all(data.as_ref(), 1024 * 1024)
+        .with_context(|| format!("read QLIE configuration {resource}"))?;
+    let settings = crysirror_qlie::program::decode_text(&bytes)
+        .with_context(|| format!("decode QLIE configuration {resource}"))?;
     let values = settings
         .lines()
         .filter_map(|l| l.split_once('='))
@@ -171,7 +188,7 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
             name,
             [width, height],
             "qlie",
-            json!({"script":"startup.s","assets":assets,"canvas":[width,height],"executable":main_exe(dir,names)}),
+            json!({"script":"startup.s","assets":assets,"canvas":[width,height],"executable":executable}),
         ),
         mounts,
         profiles: std::collections::BTreeMap::from([(

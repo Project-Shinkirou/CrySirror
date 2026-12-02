@@ -891,7 +891,13 @@ pub(super) fn cpz(s: &dyn AssetReader, cx: &DecodeContext, v: u8) -> Result<Vec<
 const PACK_MAGIC: &[u8] = b"FilePackVer3.0\0\0";
 pub(super) fn probe_pack(s: &dyn AssetReader) -> Result<bool> {
     let n = length(s)?;
-    Ok(n >= 28 && (magic(s, n - 28, PACK_MAGIC)? || magic(s, n - 28, b"FilePackVer3.1\0\0")?))
+    let Some(footer) = n.checked_sub(28) else {
+        return Ok(false);
+    };
+    let signature = bytes(s, footer, 16, 16)?;
+    Ok(matches!(signature.as_slice(),
+        b"FilePackVer1.0\0\0" | b"FilePackVer2.0\0\0" | PACK_MAGIC | b"FilePackVer3.1\0\0"
+    ))
 }
 fn padd(a: u64, b: u64) -> u64 {
     u64::from((a as u32).wrapping_add(b as u32))
@@ -1090,6 +1096,62 @@ pub(super) fn pack_decompress(b: &[u8], size: usize) -> Result<Vec<u8>> {
     ensure!(out.len() == size, "QLiE decompressed size mismatch");
     Ok(out)
 }
+// FilePack 1.0 and 2.0 layout reference: GARbro's MIT-licensed
+// ArcFormats/Qlie/{ArcQLIE,Encryption}.cs by morkt.
+fn legacy_pack_rows(
+    table: &[u8],
+    index_start: u64,
+    count: usize,
+    length_key: bool,
+    row_hash: bool,
+) -> Result<Vec<Row>> {
+    let mut input = Cursor::new(table);
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = usize::from(input.le16()?);
+        ensure!((1..=256).contains(&length), "old QLIE name length");
+        let mut name = input.take(length)?.to_vec();
+        let key = 0xfau8.wrapping_add(if length_key { length as u8 } else { 0 });
+        for (index, byte) in name.iter_mut().enumerate() {
+            let position = (index as u8).wrapping_add(1);
+            *byte ^= (position ^ key).wrapping_add(position);
+        }
+        let path = sjis(&name)?;
+        let offset = input.le64()?;
+        let stored = u64::from(input.le32()?);
+        let expanded = u64::from(input.le32()?);
+        let compressed = input.le32()? != 0;
+        let encrypted = input.le32()? != 0;
+        if row_hash {
+            input.le32()?;
+        }
+        ensure!(
+            offset.checked_add(stored).is_some_and(|end| end <= index_start),
+            "old QLIE entry overlaps the index"
+        );
+        let size = if compressed { expanded } else { stored };
+        let plan = if compressed || encrypted {
+            decode(move |bytes, entry| {
+                let mut data = bytes.to_vec();
+                if encrypted {
+                    let seed = if length_key { 0 } else { 0u32.wrapping_sub(data.len() as u32) };
+                    crysirror_resource::lane_feedback::decrypt(&mut data, seed);
+                }
+                if compressed {
+                    pack_decompress(&data, entry.size as usize)
+                } else {
+                    Ok(data)
+                }
+            })
+        } else {
+            Plan::Raw
+        };
+        rows.push(Row::packed(path, offset, stored, size, plan));
+    }
+    ensure!(input.at == table.len(), "old QLIE index layout mismatch");
+    Ok(rows)
+}
+
 pub(super) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     if length(s)? >= 28 && magic(s, length(s)? - 28, b"FilePackVer3.1\0\0")? {
         return qlie31::open(s, cx);
@@ -1097,12 +1159,23 @@ pub(super) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     let tail = length(s)?
         .checked_sub(28)
         .context("truncated QLiE footer")?;
-    ensure!(magic(s, tail, PACK_MAGIC)?, "QLiE footer signature");
+    let signature = bytes(s, tail, 16, 16)?;
+    ensure!(matches!(signature.as_slice(), PACK_MAGIC | b"FilePackVer1.0\0\0" | b"FilePackVer2.0\0\0"),
+        "QLiE footer signature");
     let n = u32_at(s, tail + 16)? as usize;
     limits(cx, n)?;
     let at = u64::from_le_bytes(bytes(s, tail + 20, 8, 8)?.try_into().unwrap());
     let len = tail.checked_sub(at).context("QLiE table offset")?;
     let table = index(s, cx, at, len)?;
+    if signature.as_slice() == b"FilePackVer2.0\0\0" {
+        return legacy_pack_rows(&table, at, n, true, true);
+    }
+    if signature.as_slice() == b"FilePackVer1.0\0\0" {
+        return [(false, false), (true, false), (true, true)]
+            .into_iter()
+            .find_map(|(length_key, row_hash)| legacy_pack_rows(&table, at, n, length_key, row_hash).ok())
+            .context("unsupported FilePack 1.0 index layout");
+    }
     let mut c = Cursor::new(&table);
     for _ in 0..n {
         let ns = c.le16()? as usize;
@@ -1209,6 +1282,49 @@ pub(super) fn pack(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
         rows.push(Row::packed(path, at, stored, size, plan));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_filepack_reads_encrypted_entries_for_each_index_layout() {
+    use crysirror_core::{service::MemoryAssetReader, state::ClientId};
+    let payload = b"synthetic startup script";
+    let name = b"startup.s";
+    for (signature, length_key, row_hash) in [
+        (&b"FilePackVer1.0\0\0"[..], false, false),
+        (&b"FilePackVer1.0\0\0"[..], true, false),
+        (&b"FilePackVer1.0\0\0"[..], true, true),
+        (&b"FilePackVer2.0\0\0"[..], true, true),
+    ] {
+        let mut bytes = payload.to_vec();
+        let seed = if length_key { 0 } else { 0u32.wrapping_sub(bytes.len() as u32) };
+        crysirror_resource::lane_feedback::encrypt(&mut bytes, seed);
+        let index_start = bytes.len() as u64;
+        bytes.extend((name.len() as u16).to_le_bytes());
+        let key = 0xfau8.wrapping_add(if length_key { name.len() as u8 } else { 0 });
+        bytes.extend(name.iter().enumerate().map(|(i, byte)| {
+            let position = (i as u8).wrapping_add(1);
+            byte ^ (position ^ key).wrapping_add(position)
+        }));
+        bytes.extend(0u64.to_le_bytes());
+        for field in [payload.len() as u32, payload.len() as u32, 0, 1] {
+            bytes.extend(field.to_le_bytes());
+        }
+        if row_hash {
+            bytes.extend(0u32.to_le_bytes());
+        }
+        bytes.extend(signature);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(index_start.to_le_bytes());
+        let input = Arc::new(MemoryAssetReader(bytes.into()));
+        let format = crate::legacy_archive("qlie/pack").unwrap();
+        let context = DecodeContext::new(ClientId(1));
+        let archive = format.open(input, &context).unwrap();
+        let entry = &archive.entries()[0];
+        assert_eq!(entry.path, "startup.s");
+        let data = archive.open(entry.id, &context).unwrap();
+        assert_eq!(crysirror_resource::read_all(data.as_ref(), 128).unwrap(), payload);
+    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ pub(super) struct Track {
     pub channel: u8,
     pub frames: Vec<[i32; 115]>,
 }
+#[derive(Clone)]
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -75,6 +76,34 @@ impl Reader<'_> {
             .into())
     }
 }
+// Some ABMP headers put metadata directly after the viewport. The
+// extended layout adds a Z reference and two more fields in version 1.
+// Identify the layout by the start of the motion table.
+fn read_motion_header(
+    mut reader: Reader<'_>,
+    version: u32,
+    has_depth: bool,
+) -> Result<(Reader<'_>, u32, String, u8)> {
+    let depth = if has_depth { reader.int()? } else { 0 };
+    if has_depth && version == 1 {
+        reader.int()?;
+        reader.int()?;
+    }
+    let metadata = reader.text()?;
+    let count = reader.byte()?;
+    if count == 0 {
+        ensure!(reader.at == reader.b.len(), "ABMP empty motion table");
+    } else {
+        let mut first = reader.clone();
+        let tag = first.tag()?;
+        ensure!(
+            matches!(tag.as_str(), "abmotion10" | "abmotion11" | "abmotion12"),
+            "ABMP motion header"
+        );
+    }
+    Ok((reader, depth, metadata, count))
+}
+
 impl Animation {
     pub fn parse(bytes: &[u8], wide: bool) -> Result<Self> {
         let mut r = Reader {
@@ -87,17 +116,16 @@ impl Animation {
         ensure!(version <= 2, "ABMP data version {version}");
         let size = [r.int()?, r.int()?];
         ensure!(size.iter().all(|n| *n <= 8192), "ABMP viewport size");
-        let depth = r.int()?;
-        ensure!(depth <= 8192, "ABMP viewport depth");
-        if version == 1 {
-            r.int()?;
-            r.int()?;
-        }
-        let metadata = r.text()?;
+        let (next, depth, metadata, count) = read_motion_header(r.clone(), version, true)
+            .or_else(|with_depth_error| {
+                read_motion_header(r, version, false).with_context(|| {
+                    format!("ABMP header with a depth field: {with_depth_error}")
+                })
+            })?;
+        let mut r = next;
         let capture_both = metadata
             .lines()
             .any(|line| line.trim().eq_ignore_ascii_case("*CaptureFadein=1"));
-        let count = r.byte()?;
         let mut motions = Vec::new();
         let mut total = 0;
         for _ in 0..count {
@@ -245,6 +273,34 @@ impl Animation {
         })
     }
 }
+#[cfg(test)]
+#[test]
+fn abmp_header_reads_optional_depth_before_wide_metadata() {
+    let text: Vec<u16> = "\r\n*CaptureFadein=1\r\n".encode_utf16().collect();
+    for depth in [None, Some(64u32)] {
+        let mut bytes = Vec::new();
+        bytes.extend(0u16.to_le_bytes());
+        for value in [1u32, 1280, 720] {
+            bytes.extend(value.to_le_bytes());
+        }
+        if let Some(depth) = depth {
+            bytes.extend(depth.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+        }
+        bytes.extend((text.len() as u16).to_le_bytes());
+        for unit in &text {
+            bytes.extend(unit.to_le_bytes());
+        }
+        bytes.push(0);
+        let animation = Animation::parse(&bytes, true).unwrap();
+        assert_eq!(animation.size, [1280, 720]);
+        assert_eq!(animation.depth, depth.unwrap_or(0));
+        assert!(animation.capture_both);
+        assert!(animation.motions.is_empty());
+    }
+}
+
 pub(super) fn easing(mode: i32) -> Result<crysirror_scene::layer::Easing> {
     easing_with_strength(mode, 100)
 }

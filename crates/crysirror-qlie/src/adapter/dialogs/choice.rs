@@ -96,10 +96,9 @@ impl QlieVm {
             for (i, (caption, code)) in buttons.into_iter().enumerate() {
                 let id = root + 3 + i as u32;
                 let bx = width - 20. - (count - i as f32) * (button_width + 12.) + 12.;
-                ops.push(json!({"op":"put","widget":{"id":id,"parent":root,"rect":[bx,height-60.,button_width,44],"kind":"button","text":caption,"font":"default","text_size":20}}));
+                ops.push(json!({"op":"put","widget":{"id":id,"parent":root,"rect":[bx,height-60.,button_width,44],"kind":"button","text":caption,"font":"default","text_size":20,"keyboard_focusable":true}}));
                 ids.push((id, code));
             }
-            ops.push(json!({"op":"focus","id":ids[0].0}));
             self.submit(h, json!({ "ui": ops }))?;
             self.choice = Some(ChoiceDialog { root, buttons: ids, push });
             return Ok(false);
