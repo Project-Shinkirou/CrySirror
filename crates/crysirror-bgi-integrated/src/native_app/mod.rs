@@ -12134,6 +12134,12 @@ mod input_tests {
         assert_eq!((image.width, image.height), (2, 2));
         assert_eq!(image.rgba, [0x11, 0x22, 0x33, 0x44].repeat(4));
         assert!(!api.graph_object_properties[&window].properties.contains_key(&0x8a));
+        let enabled = api.graph_surfaces[&window].enabled;
+        let mut stack = vec![Value::Int(window), Value::Int(0)];
+        call_graph(&mut api, 0x90, 0x8c, &mut stack).unwrap();
+        assert!(!api.graph_surfaces[&window].backing_enabled);
+        assert_eq!(api.graph_surfaces[&window].enabled, enabled);
+        assert_eq!(api.graph_surfaces[&window].resource_id, Some(window));
     }
 
     #[test]
