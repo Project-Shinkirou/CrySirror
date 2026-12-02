@@ -60,7 +60,10 @@ pub(super) fn prepare(
     // slot. Query retained mount metadata; do not reread a package's bytes.
     for directory in container_dirs {
         for slot in 0..32 {
-            for name in [format!("data{slot}.pack"), format!("Data{slot}.pack")] {
+            for name in [
+                format!("data{slot}.pack"), format!("Data{slot}.pack"),
+                format!("data{slot}.pac"), format!("Data{slot}.pac"),
+            ] {
                 let source = if directory.is_empty() {
                     name
                 } else {
@@ -80,11 +83,11 @@ pub(super) fn prepare(
 }
 fn pack_slot(source: &str) -> Option<u32> {
     let source = source.rsplit('/').next()?.to_ascii_lowercase();
-    let slot = source
-        .strip_prefix("data")?
-        .strip_suffix(".pack")?
-        .parse::<u32>()
-        .ok()?;
+    let (stem, extension) = source.rsplit_once('.')?;
+    if !matches!(extension, "pack" | "pac") {
+        return None;
+    }
+    let slot = stem.strip_prefix("data")?.parse::<u32>().ok()?;
     (slot < 32).then_some(slot)
 }
 pub(super) struct Member {
