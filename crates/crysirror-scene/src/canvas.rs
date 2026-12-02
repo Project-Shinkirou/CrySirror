@@ -1226,10 +1226,35 @@ impl CanvasSystem {
     /// clipping and group isolation use the same snapshot contract as copies.
     pub fn capture_request(&self, client: ClientId, id: u32) -> Result<MaterializeRequest> {
         let surface = self.surface(client, id).context("Canvas not found")?;
-        let (paint, _) = region_paint(
-            &surface.nodes,
-            [0., 0., surface.width as f32, surface.height as f32],
-        )?;
+        let size = [surface.width, surface.height];
+        let rect = [0., 0., size[0] as f32, size[1] as f32];
+        // A full CopySubtree already is a frozen target. Rasterizing that
+        // original target preserves its internal clips and painter order
+        // without introducing a second offscreen pass and nesting level.
+        if let [CanvasNode::Draw { layer }] = surface.nodes.as_slice()
+            && let Paint::Snapshot { size: frozen_size, layers } = &layer.paint
+            && *frozen_size == size
+            && layer.rect == rect
+            && layer.visible
+            && layer.opacity == 255
+            && layer.blend == Blend::Normal
+            && layer.uv.is_none_or(|uv| uv == [0., 0., 1., 1.])
+            && layer.transform == SpriteTransform::default()
+            && layer.sampling == Default::default()
+            && layer.clip.is_none()
+            && layer.viewport_clip.is_none()
+            && layer.source_crop.is_none()
+            && layer.filter.is_none()
+            && layer.pose_copies.is_none()
+        {
+            return Ok(MaterializeRequest {
+                client: client.0,
+                surface: id,
+                size,
+                layers: layers.clone(),
+            });
+        }
+        let (paint, _) = region_paint(&surface.nodes, rect)?;
         let Paint::Snapshot { size, layers } = paint else {
             anyhow::bail!("Canvas snapshot contract")
         };
