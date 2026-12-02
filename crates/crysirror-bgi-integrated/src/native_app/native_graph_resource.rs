@@ -2,11 +2,44 @@ use super::*;
 use crate::native_vm::GraphApi;
 
 impl RuntimeTraceApi {
+    fn fill_window_backing(&mut self, window: i32, argb: i32) -> crate::native_vm::VmResult<()> {
+        self.graph92_require_window(window)?;
+        let surface = &self.graph_surfaces[&window];
+        let (width, height) = (surface.width as u32, surface.height as u32);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let pixel = [
+            (argb >> 16) as u8,
+            (argb >> 8) as u8,
+            argb as u8,
+            (argb >> 24) as u8,
+        ];
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        for dst in rgba.chunks_exact_mut(4) {
+            dst.copy_from_slice(&pixel);
+        }
+        let key = format!("runtime:surface:{window}:backing");
+        self.store_graph_image(key.clone(), DecodedImage { width, height, rgba });
+        self.graph_resources.insert(window, RuntimeGraphResource::whole(key));
+        self.graph_surfaces.get_mut(&window).unwrap().resource_id = Some(window);
+        Ok(())
+    }
+
     pub(super) fn dispatch_native_graph_resource(
         &mut self,
         call: &mut crate::native_vm::NativeCallFrame,
     ) -> Option<crate::native_vm::VmResult<crate::native_vm::Value>> {
         let (group, id) = (call.group(), call.id());
+        if (group, id) == (0x90, 0x8e) {
+            // Legacy Graph90:8E pops ARGB, then the window handle. The
+            // original fills the backing bitmap without resetting text.
+            let stack = call.args_mut();
+            let argb = pop_int_value(stack).unwrap_or_default();
+            let window = pop_int_value(stack).unwrap_or_default();
+            return Some(self.fill_window_backing(window, argb)
+                .map(|_| crate::native_vm::Value::None));
+        }
         if group != 0x92 {
             return None;
         }
@@ -22,37 +55,8 @@ impl RuntimeTraceApi {
                 // buffer is left alone.
                 let value = pop_int_value(stack).unwrap_or_default();
                 let object = pop_int_value(stack).unwrap_or_default();
-                if let Err(error) = self.graph92_require_window(object) {
+                if let Err(error) = self.fill_window_backing(object, value) {
                     return Some(Err(error));
-                }
-                // Itsusora 4168C0 -> 405F00 fills the independent format-2
-                // background, not the text bitmap. The high byte is alpha.
-                if let Some(surface) = self.graph_surfaces.get(&object) {
-                    let (width, height) = (surface.width as u32, surface.height as u32);
-                    if width != 0 && height != 0 {
-                        let pixel = [
-                            (value >> 16) as u8,
-                            (value >> 8) as u8,
-                            value as u8,
-                            (value >> 24) as u8,
-                        ];
-                        let mut rgba = vec![0; width as usize * height as usize * 4];
-                        for p in rgba.chunks_exact_mut(4) {
-                            p.copy_from_slice(&pixel);
-                        }
-                        let key = format!("runtime:surface:{object}:backing");
-                        self.store_graph_image(
-                            key.clone(),
-                            DecodedImage {
-                                width,
-                                height,
-                                rgba,
-                            },
-                        );
-                        self.graph_resources
-                            .insert(object, RuntimeGraphResource::whole(key));
-                        self.graph_surfaces.get_mut(&object).unwrap().resource_id = Some(object);
-                    }
                 }
                 self.graph_object_properties
                     .entry(object)

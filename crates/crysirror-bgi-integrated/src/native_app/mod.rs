@@ -12117,6 +12117,22 @@ mod input_tests {
     }
 
     #[test]
+    fn legacy_window_fill_updates_the_backing_buffer_without_touching_text_state() {
+        let manager =
+            crate::native_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(2, 2).unwrap();
+        let mut stack = vec![Value::Int(window), Value::Int(0x44112233)];
+        call_graph(&mut api, 0x90, 0x8e, &mut stack).unwrap();
+        assert!(stack.is_empty());
+        assert_eq!(api.graph_surfaces[&window].resource_id, Some(window));
+        let image = &api.graph_images[&api.graph_resources[&window].key];
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.rgba, [0x11, 0x22, 0x33, 0x44].repeat(4));
+        assert!(!api.graph_object_properties[&window].properties.contains_key(&0x8a));
+    }
+
+    #[test]
     fn sys90_global_policy_raster_and_font_contracts_use_recovered_fields() {
         let manager =
             crate::native_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();

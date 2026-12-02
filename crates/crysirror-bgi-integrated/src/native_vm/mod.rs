@@ -3194,7 +3194,8 @@ impl Vm {
                     steps += 1;
                     break;
                 }
-                Err(VmError::UnknownDispatch { .. }) => {
+                Err(error @ VmError::UnknownDispatch { .. }) => {
+                    self.push_trace(format!("error: {error}"));
                     self.halted = true;
                     stop_reason = VmStopReason::UnknownDispatch;
                     steps += 1;
