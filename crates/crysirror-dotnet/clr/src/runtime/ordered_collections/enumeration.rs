@@ -19,10 +19,13 @@ impl Runtime {
         object: ObjectRef,
         ty: &TypeHandle,
     ) -> VmResult<Value> {
-        let enum_ty = self.ordered_generic(
-            &(self.base_type_name(ty)? + "+Enumerator"),
-            &ty.generic_args,
-        );
+        let actual = self.base_type_name(ty)?;
+        let type_name = match actual.as_str() {
+            LIST_KEYS => "System.Collections.Generic.SortedDictionary`2+KeyCollection+Enumerator".into(),
+            LIST_VALUES => "System.Collections.Generic.SortedDictionary`2+ValueCollection+Enumerator".into(),
+            _ => actual.clone() + "+Enumerator",
+        };
+        let enum_ty = self.ordered_generic(&type_name, &ty.generic_args);
         let mode = i32::from(self.base_type_name(&e.owner)? == "System.Collections.IDictionary");
         let path = self.ordered_left_path(self.ordered_link(object, ROOT)?)?;
         let stack = self.make_array(TypeHandle::builtin(28), path)?;
@@ -38,7 +41,9 @@ impl Runtime {
             ]),
         };
         let value = Value::Struct(Box::new(record));
-        if e.owner == *ty {
+        let list_interface = matches!(actual.as_str(), LIST_KEYS | LIST_VALUES)
+            || (actual == LIST && matches!(e.signature.return_type, TypeSig::GenericInst { is_value_type: false, .. }));
+        if e.owner == *ty && !list_interface {
             Ok(value)
         } else {
             Ok(Value::Object(

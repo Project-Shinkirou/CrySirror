@@ -15,6 +15,7 @@ const COMPARER: u32 = 0xf960_0004;
 const KEYS: u32 = 0xf960_0005;
 const VALUES: u32 = 0xf960_0006;
 const SYNCROOT: u32 = 0xf960_0007;
+const CAPACITY: u32 = 0xf960_0008;
 const OWNER: u32 = 0xf960_0010;
 const NODE: u32 = 0xf960_0011;
 const POSITION: u32 = 0xf960_0012;
@@ -26,8 +27,12 @@ const LEFT: u32 = 0xf960_0022;
 const RIGHT: u32 = 0xf960_0023;
 const PARENT: u32 = 0xf960_0024;
 const HEIGHT: u32 = 0xf960_0025;
+const SUBTREE_COUNT: u32 = 0xf960_0026;
 const SET: &str = "System.Collections.Generic.SortedSet`1";
 const DICT: &str = "System.Collections.Generic.SortedDictionary`2";
+const LIST: &str = "System.Collections.Generic.SortedList`2";
+const LIST_KEYS: &str = "System.Collections.Generic.SortedList`2+KeyList";
+const LIST_VALUES: &str = "System.Collections.Generic.SortedList`2+ValueList";
 const PAIR: &str = "System.Collections.Generic.KeyValuePair`2";
 const ENTRY: &str = "System.Collections.DictionaryEntry";
 
@@ -41,9 +46,13 @@ enum Kind {
 fn kind(name: &str) -> Option<Kind> {
     match name {
         SET => Some(Kind::Set),
-        DICT => Some(Kind::Dictionary),
-        "System.Collections.Generic.SortedDictionary`2+KeyCollection" => Some(Kind::Keys),
-        "System.Collections.Generic.SortedDictionary`2+ValueCollection" => Some(Kind::Values),
+        DICT | LIST => Some(Kind::Dictionary),
+        "System.Collections.Generic.SortedDictionary`2+KeyCollection" | LIST_KEYS => {
+            Some(Kind::Keys)
+        }
+        "System.Collections.Generic.SortedDictionary`2+ValueCollection" | LIST_VALUES => {
+            Some(Kind::Values)
+        }
         _ => None,
     }
 }
@@ -216,6 +225,16 @@ impl Runtime {
         element: &TypeHandle,
     ) -> bool {
         let owner = self.base_type_name(&e.owner).unwrap_or_default();
+        let actual = self.base_type_name(ty).unwrap_or_default();
+        if e.owner == *ty && matches!(actual.as_str(), LIST | LIST_KEYS | LIST_VALUES) {
+            let interface = self.ordered_generic(
+                "System.Collections.Generic.IEnumerator`1",
+                std::slice::from_ref(element),
+            );
+            if self.ordered_signature(e, args, &[], &interface) {
+                return true;
+            }
+        }
         let result = if e.assembly == usize::MAX
             && e.signature.return_type == TypeSig::Object
             && matches!(
@@ -320,6 +339,36 @@ impl Runtime {
         };
         self.transient_roots.truncate(mark);
         Some(result)
+    }
+    pub(crate) fn sorted_list_game_call(
+        &mut self,
+        e: &ExternalMethod,
+        args: &[Value],
+    ) -> Option<VmResult<Option<Value>>> {
+        if !e.signature.has_this || !e.owner.is_builtin() {
+            return None;
+        }
+        let ty = self.value_type(&self.deref(args.first()?).ok()?).ok()?;
+        if !ty.is_builtin() {
+            return None;
+        }
+        let name = self.base_type_name(&ty).ok()?;
+        let name = name.strip_suffix("+Enumerator").unwrap_or(&name);
+        let list_view_enum = matches!(
+            name,
+            "System.Collections.Generic.SortedDictionary`2+KeyCollection"
+                | "System.Collections.Generic.SortedDictionary`2+ValueCollection"
+        ) && self.ordered_record(args.first()?).ok()
+            .and_then(|record| record.fields.get(&field(&ty, OWNER)).cloned())
+            .and_then(|owner| self.value_type(&owner).ok())
+            .filter(TypeHandle::is_builtin)
+            .and_then(|owner| self.base_type_name(&owner).ok())
+            .is_some_and(|owner| owner == LIST);
+        if matches!(name, LIST | LIST_KEYS | LIST_VALUES) || list_view_enum {
+            self.ordered_collections_call(e, args)
+        } else {
+            None
+        }
     }
     pub(crate) fn ordered_pair(&self, ty: &TypeHandle, key: Value, value: Value) -> Value {
         Value::Struct(Box::new(StructValue {

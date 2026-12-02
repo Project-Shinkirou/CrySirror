@@ -78,6 +78,9 @@ pub(super) fn call(
     }
     // These families validate the declared owner, receiver, and overload. Their
     // child callbacks use the normal restricted method dispatcher.
+    if let Some(result) = vm.sorted_list_game_call(e, args) {
+        return result;
+    }
     if let Some(result) = vm.dictionary_runtime_call(e, args) {
         return result;
     }

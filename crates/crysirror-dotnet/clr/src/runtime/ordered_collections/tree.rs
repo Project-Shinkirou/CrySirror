@@ -1,4 +1,5 @@
 use super::*;
+use std::cmp::Ordering;
 
 impl Runtime {
     pub(super) fn ordered_initialize(&mut self, object: ObjectRef, comparer: Value) -> Result<()> {
@@ -32,6 +33,7 @@ impl Runtime {
                 (RIGHT, Value::Null),
                 (PARENT, parent.map(Value::Object).unwrap_or(Value::Null)),
                 (HEIGHT, self.ordered_get(node, HEIGHT)?),
+                (SUBTREE_COUNT, self.ordered_get(node, SUBTREE_COUNT)?),
             ],
         )?;
         let _copy_root = self.heap.root(copy)?;
@@ -132,11 +134,59 @@ impl Runtime {
             .transpose()
             .map(|n| n.unwrap_or(0))
     }
-    fn ordered_update_height(&mut self, node: ObjectRef) -> Result<()> {
+    fn ordered_subtree_count(&self, node: Option<ObjectRef>) -> Result<i32> {
+        node.map(|n| self.ordered_number(n, SUBTREE_COUNT))
+            .transpose()
+            .map(|n| n.unwrap_or(0))
+    }
+    fn ordered_update_node(&mut self, node: ObjectRef) -> Result<()> {
+        let left = self.ordered_link(node, LEFT)?;
+        let right = self.ordered_link(node, RIGHT)?;
         let height = 1 + self
-            .ordered_height(self.ordered_link(node, LEFT)?)?
-            .max(self.ordered_height(self.ordered_link(node, RIGHT)?)?);
-        self.ordered_put(node, HEIGHT, Value::I32(height))
+            .ordered_height(left)?
+            .max(self.ordered_height(right)?);
+        let count = 1 + self.ordered_subtree_count(left)? + self.ordered_subtree_count(right)?;
+        self.ordered_put(node, HEIGHT, Value::I32(height))?;
+        self.ordered_put(node, SUBTREE_COUNT, Value::I32(count))
+    }
+    pub(super) fn ordered_node_at(&self, object: ObjectRef, mut index: i32) -> Result<ObjectRef> {
+        if !(0..self.ordered_number(object, COUNT)?).contains(&index) {
+            return Err(managed("System.ArgumentOutOfRangeException", "index"));
+        }
+        let mut node = self.ordered_link(object, ROOT)?;
+        while let Some(current) = node {
+            let left = self.ordered_link(current, LEFT)?;
+            let left_count = self.ordered_subtree_count(left)?;
+            match index.cmp(&left_count) {
+                Ordering::Less => node = left,
+                Ordering::Equal => return Ok(current),
+                Ordering::Greater => {
+                    index -= left_count + 1;
+                    node = self.ordered_link(current, RIGHT)?;
+                }
+            }
+        }
+        Err(invalid("ordered collection index is missing"))
+    }
+    pub(super) fn ordered_rank(&self, mut node: ObjectRef) -> Result<i32> {
+        let mut index = self.ordered_subtree_count(self.ordered_link(node, LEFT)?)?;
+        while let Some(parent) = self.ordered_link(node, PARENT)? {
+            let left = self.ordered_link(parent, LEFT)?;
+            if left != Some(node) {
+                index += self.ordered_subtree_count(left)? + 1;
+            }
+            node = parent;
+        }
+        Ok(index)
+    }
+    pub(super) fn validate_ordered_list_capacity(&self, capacity: i32, count: i32) -> Result<()> {
+        if capacity < count {
+            return Err(managed("System.ArgumentOutOfRangeException", "capacity"));
+        }
+        if self.resource_limits().heap.max_array_elements.is_some_and(|limit| capacity as usize > limit) {
+            return Err(Error::ResourceLimit("sorted list capacity exceeds managed element budget".into()));
+        }
+        Ok(())
     }
     fn ordered_balance(&self, node: ObjectRef) -> Result<i32> {
         Ok(self.ordered_height(self.ordered_link(node, LEFT)?)?
@@ -183,13 +233,13 @@ impl Runtime {
         }
         self.ordered_set_link(child, inner, Some(node))?;
         self.ordered_set_link(node, PARENT, Some(child))?;
-        self.ordered_update_height(node)?;
-        self.ordered_update_height(child)?;
+        self.ordered_update_node(node)?;
+        self.ordered_update_node(child)?;
         Ok(child)
     }
     fn ordered_rebalance(&mut self, object: ObjectRef, mut next: Option<ObjectRef>) -> Result<()> {
         while let Some(node) = next {
-            self.ordered_update_height(node)?;
+            self.ordered_update_node(node)?;
             let balance = self.ordered_balance(node)?;
             let top = if balance > 1 {
                 let child = self
@@ -222,9 +272,10 @@ impl Runtime {
         value: Value,
     ) -> VmResult<bool> {
         let count = self.ordered_number(object, COUNT)?;
+        let list = self.base_type_name(ty)? == LIST;
         // SortedSet invalidates a nonempty tree's enumerators even for duplicate
         // insertions and comparator errors. The AVL need not rotate to preserve it.
-        if count != 0 {
+        if count != 0 && !list {
             self.ordered_bump(object)?;
         }
         let (found, parent, direction) = self.ordered_find(object, &ty.generic_args[0], &key)?;
@@ -234,6 +285,22 @@ impl Runtime {
         let count = count
             .checked_add(1)
             .ok_or_else(|| managed("System.OutOfMemoryException", "ordered collection count"))?;
+        let capacity = if list {
+            let current = self.ordered_number(object, CAPACITY)?;
+            if current < count {
+                let desired = current.saturating_mul(2).max(4);
+                let limit = self.resource_limits().heap.max_array_elements
+                    .and_then(|limit| i32::try_from(limit).ok())
+                    .unwrap_or(i32::MAX);
+                let capacity = count.max(desired.min(limit));
+                self.validate_ordered_list_capacity(capacity, count)?;
+                Some(capacity)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let node_ty = self.ordered_generic(
             "UnityClr.OrderedNode`2",
             &[
@@ -254,6 +321,7 @@ impl Runtime {
                 (RIGHT, Value::Null),
                 (PARENT, parent.map(Value::Object).unwrap_or(Value::Null)),
                 (HEIGHT, Value::I32(1)),
+                (SUBTREE_COUNT, Value::I32(1)),
             ],
         )?;
         if let Some(parent) = parent {
@@ -262,7 +330,10 @@ impl Runtime {
             self.ordered_set_link(object, ROOT, Some(node))?;
         }
         self.ordered_put(object, COUNT, Value::I32(count))?;
-        if count == 1 {
+        if let Some(capacity) = capacity {
+            self.ordered_put(object, CAPACITY, Value::I32(capacity))?;
+        }
+        if count == 1 || list {
             self.ordered_bump(object)?;
         }
         self.ordered_rebalance(object, parent)?;
@@ -277,10 +348,24 @@ impl Runtime {
         if self.ordered_number(object, COUNT)? == 0 {
             return Ok(false);
         }
-        self.ordered_bump(object)?;
-        let Some(mut node) = self.ordered_find(object, &ty.generic_args[0], key)?.0 else {
+        let list = self.base_type_name(ty)? == LIST;
+        if !list {
+            self.ordered_bump(object)?;
+        }
+        let Some(node) = self.ordered_find(object, &ty.generic_args[0], key)?.0 else {
             return Ok(false);
         };
+        if list {
+            self.ordered_bump(object)?;
+        }
+        self.ordered_remove_node(object, node)?;
+        Ok(true)
+    }
+    pub(super) fn ordered_remove_node(
+        &mut self,
+        object: ObjectRef,
+        mut node: ObjectRef,
+    ) -> Result<()> {
         if self.ordered_link(node, LEFT)?.is_some() && self.ordered_link(node, RIGHT)?.is_some() {
             let successor = self
                 .ordered_edge(self.ordered_link(node, RIGHT)?, false)?
@@ -303,7 +388,7 @@ impl Runtime {
             Value::I32(self.ordered_number(object, COUNT)? - 1),
         )?;
         self.ordered_rebalance(object, parent)?;
-        Ok(true)
+        Ok(())
     }
     pub(super) fn ordered_clear(&mut self, object: ObjectRef) -> Result<()> {
         self.ordered_set_link(object, ROOT, None)?;

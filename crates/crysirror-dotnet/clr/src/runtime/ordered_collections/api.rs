@@ -12,6 +12,9 @@ fn slot(owner: &str, name: &str) -> bool {
         "System.Collections.Generic.IReadOnlyCollection`1" => {
             matches!(name, "get_Count" | "GetEnumerator")
         }
+        "System.Collections.Generic.IList`1" => matches!(
+            name, "get_Item" | "set_Item" | "IndexOf" | "Insert" | "RemoveAt"
+        ),
         "System.Collections.Generic.ICollection`1" => matches!(
             name,
             "get_Count"
@@ -116,6 +119,9 @@ impl Runtime {
             return Err(unsupported(e));
         }
         let view = matches!(which, Kind::Keys | Kind::Values);
+        let kind_name = self.base_type_name(ty)?;
+        let sorted_list = kind_name == LIST;
+        let list_view = matches!(kind_name.as_str(), LIST_KEYS | LIST_VALUES);
         let dict = which == Kind::Dictionary;
         let ngdict = owner == "System.Collections.IDictionary";
         let ngcollection = owner == "System.Collections.ICollection" || ngdict;
@@ -157,12 +163,16 @@ impl Runtime {
         };
         let valid = match e.name.as_str() {
             ".ctor" if own && view => {
-                let source = self.ordered_generic(DICT, &ty.generic_args);
+                let source = self.ordered_generic(if list_view { LIST } else { DICT }, &ty.generic_args);
                 self.ordered_signature(e, args, &[source], &void)
             }
             ".ctor" if own => {
                 self.ordered_signature(e, args, &[], &void)
                     || self.ordered_signature(e, args, std::slice::from_ref(&comparer), &void)
+                    || (sorted_list && (
+                        self.ordered_signature(e, args, std::slice::from_ref(&int), &void)
+                        || self.ordered_signature(e, args, &[int.clone(), comparer.clone()], &void)
+                    ))
                     || self.ordered_signature(
                         e,
                         args,
@@ -188,6 +198,25 @@ impl Runtime {
                     )
             }
             "get_Count" => self.ordered_signature(e, args, &[], &int),
+            "get_Capacity" if own && sorted_list => self.ordered_signature(e, args, &[], &int),
+            "set_Capacity" | "RemoveAt" if own && sorted_list => {
+                self.ordered_signature(e, args, std::slice::from_ref(&int), &void)
+            }
+            "IndexOfKey" if own && sorted_list => {
+                self.ordered_signature(e, args, std::slice::from_ref(&key), &int)
+            }
+            "get_Item" if list_view => {
+                self.ordered_signature(e, args, std::slice::from_ref(&int), &element)
+            }
+            "IndexOf" if list_view => {
+                self.ordered_signature(e, args, std::slice::from_ref(&element), &int)
+            }
+            "RemoveAt" if list_view => {
+                self.ordered_signature(e, args, std::slice::from_ref(&int), &void)
+            }
+            "set_Item" | "Insert" if list_view => {
+                self.ordered_signature(e, args, &[int.clone(), element.clone()], &void)
+            }
             "get_Comparer" if own && !view => self.ordered_signature(e, args, &[], &comparer),
             "get_Min" | "get_Max" if own && which == Kind::Set => {
                 self.ordered_signature(e, args, &[], &element)
@@ -262,7 +291,10 @@ impl Runtime {
                 &void,
             ),
             "get_Keys" | "get_Values" if dict => {
-                let result = if own {
+                let result = if own && sorted_list {
+                    let item = if e.name == "get_Keys" { key.clone() } else { value.clone() };
+                    self.ordered_generic("System.Collections.Generic.IList`1", &[item])
+                } else if own {
                     self.ordered_generic(
                         &(String::from(DICT)
                             + if e.name == "get_Keys" {
@@ -333,14 +365,18 @@ impl Runtime {
                 self.ordered_put(receiver, OWNER, args[1].clone())?;
                 return Ok(None);
             }
-            let source = if args.len() > 1
-                && self.resolve_sig(
+            let first_parameter = if let Some(parameter) = e.signature.params.first() {
+                Some(self.resolve_sig(
                     e.assembly,
-                    &e.signature.params[0],
+                    parameter,
                     &e.owner.generic_args,
                     &[],
-                )? != comparer
-            {
+                )?)
+            } else {
+                None
+            };
+            let has_capacity = sorted_list && first_parameter.as_ref() == Some(&int);
+            let source = if first_parameter.as_ref().is_some_and(|ty| *ty != comparer) && !has_capacity {
                 Some(args[1].clone())
             } else {
                 None
@@ -350,12 +386,19 @@ impl Runtime {
             }
             let comparison = if args.len() == 3 {
                 args[2].clone()
-            } else if args.len() == 2 && source.is_none() {
+            } else if args.len() == 2 && source.is_none() && !has_capacity {
                 args[1].clone()
             } else {
                 Value::Null
             };
+            let capacity = if has_capacity { args[1].as_i32()? } else { 0 };
+            if sorted_list {
+                self.validate_ordered_list_capacity(capacity, 0)?;
+            }
             self.ordered_initialize(receiver, comparison)?;
+            if sorted_list {
+                self.ordered_put(receiver, CAPACITY, Value::I32(capacity))?;
+            }
             if let Some(source) = source {
                 self.ordered_construct_source(receiver, ty, which, source)?;
             }
@@ -366,7 +409,7 @@ impl Runtime {
         } else {
             receiver
         };
-        if view && matches!(e.name.as_str(), "Add" | "Remove" | "Clear") {
+        if view && matches!(e.name.as_str(), "Add" | "Remove" | "Clear" | "Insert" | "RemoveAt" | "set_Item") {
             return Err(managed(
                 "System.NotSupportedException",
                 "dictionary views are read-only",
@@ -375,6 +418,39 @@ impl Runtime {
         }
         match e.name.as_str() {
             "get_Count" => Ok(Some(self.ordered_get(collection, COUNT)?)),
+            "get_Capacity" => Ok(Some(self.ordered_get(collection, CAPACITY)?)),
+            "set_Capacity" => {
+                let capacity = args[1].as_i32()?;
+                self.validate_ordered_list_capacity(capacity, self.ordered_number(collection, COUNT)?)?;
+                self.ordered_put(collection, CAPACITY, Value::I32(capacity))?;
+                Ok(None)
+            }
+            "RemoveAt" => {
+                let node = self.ordered_node_at(collection, args[1].as_i32()?)?;
+                self.ordered_bump(collection)?;
+                self.ordered_remove_node(collection, node)?;
+                Ok(None)
+            }
+            "get_Item" if list_view => {
+                let node = self.ordered_node_at(collection, args[1].as_i32()?)?;
+                Ok(Some(self.ordered_get(node, if which == Kind::Keys { KEY } else { VALUE })?))
+            }
+            "IndexOf" if list_view && which == Kind::Values => {
+                let values = self.ordered_snapshot(collection, ty, which)?;
+                let mark = self.transient_roots.len();
+                self.transient_roots.extend(values.iter().cloned());
+                let result = (|| {
+                    for (index, item) in values.iter().enumerate() {
+                        self.ordered_work()?;
+                        if self.linq_equal(&value, item, &args[1], &Value::Null)? {
+                            return Ok(Some(Value::I32(index as i32)));
+                        }
+                    }
+                    Ok(Some(Value::I32(-1)))
+                })();
+                self.transient_roots.truncate(mark);
+                result
+            }
             "get_Comparer" => self.ordered_comparer(collection, &key).map(Some),
             "get_Min" | "get_Max" => {
                 let node =
@@ -409,15 +485,13 @@ impl Runtime {
                 if !matches!(existing, Value::Null) {
                     return Ok(Some(existing));
                 }
-                let ty = self.ordered_generic(
-                    &(String::from(DICT)
-                        + if token == KEYS {
-                            "+KeyCollection"
-                        } else {
-                            "+ValueCollection"
-                        }),
-                    &ty.generic_args,
-                );
+                let view_type = match (sorted_list, token == KEYS) {
+                    (true, true) => LIST_KEYS,
+                    (true, false) => LIST_VALUES,
+                    (false, true) => "System.Collections.Generic.SortedDictionary`2+KeyCollection",
+                    (false, false) => "System.Collections.Generic.SortedDictionary`2+ValueCollection",
+                };
+                let ty = self.ordered_generic(view_type, &ty.generic_args);
                 let object = self.ordered_instance(ty, vec![(OWNER, Value::Object(collection))])?;
                 self.ordered_put(collection, token, Value::Object(object))?;
                 Ok(Some(Value::Object(object)))
@@ -510,6 +584,9 @@ impl Runtime {
                 }
                 let found = self.ordered_find(collection, &key, &item)?.0;
                 match e.name.as_str() {
+                    "IndexOfKey" | "IndexOf" => Ok(Some(Value::I32(
+                        found.map(|node| self.ordered_rank(node)).transpose()?.unwrap_or(-1),
+                    ))),
                     "Contains" | "ContainsKey" => {
                         let matches = if pair_collection {
                             if let Some(node) = found {
@@ -588,7 +665,8 @@ impl Runtime {
     ) -> VmResult<()> {
         let element = self.ordered_element(ty, which);
         if let Value::Object(source_object) = source {
-            if self.value_type(&source)? == *ty
+            if self.base_type_name(ty)? != LIST
+                && self.value_type(&source)? == *ty
                 && self.ordered_comparer(source_object, &ty.generic_args[0])?
                     == self.ordered_comparer(object, &ty.generic_args[0])?
             {

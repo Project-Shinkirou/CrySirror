@@ -3262,6 +3262,7 @@ impl Runtime {
             }
             "System.Collections.Generic.Dictionary`2"
             | "System.Collections.Generic.SortedDictionary`2"
+            | "System.Collections.Generic.SortedList`2"
                 if args.len() == 2 =>
             {
                 parents.push(("System.Collections.Generic.IDictionary`2", args.clone()));
@@ -3280,6 +3281,7 @@ impl Runtime {
             }
             "System.Collections.Generic.Dictionary`2+Enumerator"
             | "System.Collections.Generic.SortedDictionary`2+Enumerator"
+            | "System.Collections.Generic.SortedList`2+Enumerator"
                 if args.len() == 2 =>
             {
                 let mut pair = self.builtin_type("System.Collections.Generic.KeyValuePair`2");
@@ -3287,6 +3289,14 @@ impl Runtime {
                 parents.push(("System.ValueType", vec![]));
                 parents.push(("System.Collections.Generic.IEnumerator`1", vec![pair]));
                 parents.push(("System.Collections.IDictionaryEnumerator", vec![]));
+            }
+            "System.Collections.Generic.SortedList`2+KeyList"
+            | "System.Collections.Generic.SortedList`2+ValueList"
+                if args.len() == 2 =>
+            {
+                let element = args[usize::from(name.ends_with("+ValueList"))].clone();
+                parents.push(("System.Collections.Generic.IList`1", vec![element]));
+                parents.push(("System.Collections.ICollection", vec![]));
             }
             "System.Collections.Generic.Dictionary`2+KeyCollection"
             | "System.Collections.Generic.Dictionary`2+ValueCollection"
