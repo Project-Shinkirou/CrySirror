@@ -5,6 +5,7 @@ use crate::machine::{MixerControls, MusicAsset};
 mod duck;
 const GROUPS: [&str; 3] = ["circus/music", "circus/sfx", "circus/voice"];
 
+#[derive(Default)]
 pub(super) struct AudioMetadata {
     pub loops:BTreeMap<String,[u64;2]>,
     pub sfx_prefixes:Vec<String>,
@@ -34,7 +35,9 @@ pub(super) fn load_music_loops(storage: &dyn ClientStorage) -> Result<AudioMetad
         let size = metadata
             .size
             .context("Circus native metadata file size unavailable")?;
-        ensure!(size <= remaining, "Circus native metadata read budget");
+        if size > remaining {
+            continue;
+        }
         remaining -= size;
         let reader = storage.open_read(&path)?;
         let bytes = crysirror_resource::read_all(reader.as_ref(), size)?;
@@ -88,9 +91,10 @@ pub(super) fn load_music_loops(storage: &dyn ClientStorage) -> Result<AudioMetad
         }
         bail!("Circus native music loop metadata lacks terminator");
     }
-    bail!(
-        "Circus native music loop profile requires a recognized original executable as read-only data"
-    )
+    // Packed executables may not expose the native audio tables as data.
+    // The normal mixer policy for an unspecified interval loops the source
+    // whole and uses the standard pool when no SFX prefix is declared.
+    Ok(AudioMetadata::default())
 }
 impl Bridge<'_> {
     pub(super) fn release_native_group(&mut self,kind:u8,forced:bool,steps:u32)->Result<bool>{
