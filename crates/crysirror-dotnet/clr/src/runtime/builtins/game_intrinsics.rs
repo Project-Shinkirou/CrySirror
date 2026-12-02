@@ -78,6 +78,9 @@ pub(super) fn call(
     }
     // These families validate the declared owner, receiver, and overload. Their
     // child callbacks use the normal restricted method dispatcher.
+    if key.type_name == "System.Lazy`1" {
+        return vm.lazy_value_call(e, args);
+    }
     if let Some(result) = vm.sorted_list_game_call(e, args) {
         return result;
     }

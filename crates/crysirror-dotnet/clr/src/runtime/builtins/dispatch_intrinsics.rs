@@ -208,6 +208,9 @@ pub(super) fn call(
     if let Some(result) = vm.thread_local_call(e, args) {
         return result;
     }
+    if key.type_name == "System.Lazy`1" {
+        return vm.lazy_value_call(e, args);
+    }
     if let Some(result) = vm.decimal_virtual_call(e, args) {
         return result;
     }

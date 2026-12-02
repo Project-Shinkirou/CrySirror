@@ -81,6 +81,7 @@ mod synchronization_slim;
 mod tasks;
 mod text_primitives;
 mod thread_local;
+mod lazy_value;
 mod threading;
 mod time;
 mod wait_handles;
