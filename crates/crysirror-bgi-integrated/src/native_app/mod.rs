@@ -9009,7 +9009,7 @@ impl RuntimeTraceApi {
             // own) >> 8).
             if Self::is_window_surface_handle(surface.id) {
                 let (enabled, global) = self.graph_config.window_buffer;
-                if enabled == 0 {
+                if enabled == 0 || !surface.backing_enabled {
                     continue;
                 }
                 let own = properties.map_or(0, |properties| properties.transparency_parameter());

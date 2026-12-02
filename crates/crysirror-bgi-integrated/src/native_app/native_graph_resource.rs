@@ -31,6 +31,16 @@ impl RuntimeTraceApi {
         call: &mut crate::native_vm::NativeCallFrame,
     ) -> Option<crate::native_vm::VmResult<crate::native_vm::Value>> {
         let (group, id) = (call.group(), call.id());
+        if (group, id) == (0x90, 0x8c) {
+            return Some((|| {
+                let enabled = call.pop_i32("backing enabled")? != 0;
+                let window = call.pop_i32("window")?;
+                call.require_consumed()?;
+                self.graph92_require_window(window)?;
+                self.graph_surfaces.get_mut(&window).unwrap().backing_enabled = enabled;
+                Ok(crate::native_vm::Value::None)
+            })());
+        }
         if (group, id) == (0x90, 0x8e) {
             // Legacy Graph90:8E pops ARGB, then the window handle. The
             // original fills the backing bitmap without resetting text.

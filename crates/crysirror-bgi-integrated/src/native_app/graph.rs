@@ -374,6 +374,8 @@ pub(crate) struct RuntimeSurface {
     pub(crate) valid_right: i32,
     pub(crate) valid_bottom: i32,
     pub(crate) resource_id: Option<i32>,
+    /// Legacy window-buffer contribution. Child layers remain visible.
+    pub(crate) backing_enabled: bool,
     /// CDspObjWindow+0x3C0/+0x3C4/+0x3C8. The target stores one of six
     /// permutations of the three window composition passes.
     pub(crate) composition_order: [i32; 3],
@@ -414,6 +416,7 @@ impl RuntimeSurface {
             valid_right: width.max(1.0).round() as i32 - 1,
             valid_bottom: height.max(1.0).round() as i32 - 1,
             resource_id: None,
+            backing_enabled: true,
             composition_order: [0, 1, 2],
             blend_mode: 0,
             isolated_group: false,
