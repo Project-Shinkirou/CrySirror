@@ -24,6 +24,7 @@ pub struct NativeCallAbi {
 pub enum NativeAbiProfile {
     #[default]
     Tayutama,
+    LegacyGraph90,
     Amachoco,
     Anipani,
     HoukagoFd,
@@ -33,7 +34,24 @@ pub enum NativeAbiProfile {
     ModernFused,
 }
 
+impl NativeAbiProfile {
+    pub(crate) fn baseline_graph91(self) -> bool {
+        matches!(self, Self::Tayutama | Self::LegacyGraph90)
+    }
+
+    pub(crate) fn graph_dispatch(self, group: u8, id: u16) -> (u8, u16) {
+        match (self, group, id) {
+            (Self::LegacyGraph90, 0x90, 0x87) => (0x91, 0x88),
+            (Self::LegacyGraph90, 0x90, 0x89) => (0x91, 0x8a),
+            // The earlier window compositor stores this switch at +0x2bc.
+            (Self::LegacyGraph90, 0x90, 0x8b) => (0x90, 0x87),
+            _ => (group, id),
+        }
+    }
+}
+
 pub fn lookup_profile(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
+    let (group, id) = profile.graph_dispatch(group, id);
     if matches!(
         profile,
         NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
@@ -82,7 +100,7 @@ pub fn lookup_profile(profile: NativeAbiProfile, group: u8, id: u16) -> Option<N
         });
     }
     // 1.653 48A560 / 1.687 1400E3200 set the forced-present flag.
-    if profile != NativeAbiProfile::Tayutama && (group, id) == (0x91, 0x00) {
+    if !profile.baseline_graph91() && (group, id) == (0x91, 0x00) {
         return Some(NativeCallAbi {
             argc: 1,
             stack_outputs: 0,

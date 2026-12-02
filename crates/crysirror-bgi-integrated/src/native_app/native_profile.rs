@@ -10,6 +10,7 @@ struct Capabilities {
     display_modes: Option<[(i32, i32); 16]>,
     modern_tags: bool,
     fused_bp: bool,
+    legacy_window_font: bool,
     legacy_graph_extensions: bool,
     legacy_utf8_strings: bool,
 }
@@ -128,6 +129,14 @@ struct Executable<'a> {
 }
 
 impl<'a> Executable<'a> {
+    fn new(pe: pelite::PeFile<'a>) -> Self {
+        let (base, width) = match pe.optional_header() {
+            pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4),
+            pelite::Wrap::T64(h) => (h.ImageBase, 8),
+        };
+        Self { pe, base, width }
+    }
+
     fn code(&self, va: u64) -> Option<&'a [u8]> {
         let rva = u32::try_from(va.checked_sub(self.base)?).ok()?;
         let section = self.pe.section_headers().iter().find(|s| {
@@ -227,6 +236,29 @@ impl<'a> Executable<'a> {
                 .checked_add_signed(i64::from(displacement))?;
         }
         None
+    }
+
+    fn legacy_window_font(&self) -> bool {
+        if self.width != 4 {
+            return false;
+        }
+        self.tables(
+            &[0x78, 0x79, 0x80, 0x81, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+                0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x90],
+            &[0x82, 0x83, 0x8f, 0x91, 0x92, 0x93],
+        )
+        .iter()
+        .any(|table| {
+            // 90:85 and 90:87 both take seven operands in this table.
+            // The modern 90:87 is the unrelated two-operand compositing switch.
+            let window = self.calls(table[0x85]);
+            let font = self.calls(table[0x87]);
+            window.get(..7).is_some_and(|pop| {
+                pop.iter().all(|call| *call == pop[0])
+                    && font.get(..7) == Some(pop)
+                    && font.get(7).is_some_and(|call| *call != pop[0])
+            })
+        })
     }
 
     fn legacy_graph_extensions(&self) -> bool {
@@ -407,10 +439,8 @@ impl<'a> Executable<'a> {
     }
 }
 
-fn declared_image(bytes: &[u8]) -> Result<Option<(pelite::PeFile<'_>, NativeVersion)>> {
-    let Ok(pe) = pelite::PeFile::from_bytes(bytes) else {
-        return Ok(None);
-    };
+fn bounded_image(bytes: &[u8]) -> Option<pelite::PeFile<'_>> {
+    let pe = pelite::PeFile::from_bytes(bytes).ok()?;
     if pe.section_headers().as_slice().len() > 96
         || pe
             .section_headers()
@@ -419,8 +449,15 @@ fn declared_image(bytes: &[u8]) -> Result<Option<(pelite::PeFile<'_>, NativeVers
             .sum::<u64>()
             > bytes.len() as u64 * 2
     {
-        return Ok(None);
+        return None;
     }
+    Some(pe)
+}
+
+fn declared_image(bytes: &[u8]) -> Result<Option<(pelite::PeFile<'_>, NativeVersion)>> {
+    let Some(pe) = bounded_image(bytes) else {
+        return Ok(None);
+    };
     let Ok(resources) = pe.resources() else {
         return Ok(None);
     };
@@ -460,11 +497,7 @@ fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
 }
 
 fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capabilities> {
-    let (base, width) = match pe.optional_header() {
-        pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4),
-        pelite::Wrap::T64(h) => (h.ImageBase, 8),
-    };
-    let exe = Executable { pe, base, width };
+    let exe = Executable::new(pe);
     let tables = exe.tables(
         &[
             0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 16, 17, 20, 21, 22, 23, 128, 144, 145, 146, 160,
@@ -528,7 +561,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capa
         .iter()
         .all(|&i| exe.code(t[i]).is_some())
     });
-    let fused_bp = version.fused(width, complete, compact)?;
+    let fused_bp = version.fused(exe.width, complete, compact)?;
     if fused_bp && !modern_tags {
         return Err(unsupported(
             "fused dispatch conflicts with BP pointer layout",
@@ -541,6 +574,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capa
         display_modes: exe.display_modes(),
         modern_tags,
         fused_bp,
+        legacy_window_font: exe.legacy_window_font(),
         legacy_graph_extensions: exe.legacy_graph_extensions(),
         legacy_utf8_strings: exe.legacy_utf8_strings(),
     })
@@ -618,6 +652,7 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
     });
     names.sort();
     let mut detected = None;
+    let mut legacy_window_font = false;
     let mut declarations_without_layout = Vec::new();
     let mut remaining = 64 * 1024 * 1024u64;
     for name in names {
@@ -645,7 +680,11 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
         remaining = remaining.saturating_sub(bytes.len() as u64);
         let caps = match inspect(&bytes) {
             Ok(Some(caps)) => caps,
-            Ok(None) => continue,
+            Ok(None) => {
+                legacy_window_font |= bounded_image(&bytes)
+                    .is_some_and(|pe| Executable::new(pe).legacy_window_font());
+                continue;
+            }
             Err(EthornellError::UnsupportedFormat(message))
                 if message == POINTER_LAYOUT_UNAVAILABLE =>
             {
@@ -665,6 +704,9 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
     let Some(caps) = detected else {
         if !declarations_without_layout.is_empty() {
             return Err(EthornellError::UnsupportedFormat(POINTER_LAYOUT_UNAVAILABLE.into()));
+        }
+        if legacy_window_font && profile.abi == crate::native_vm::NativeAbiProfile::Tayutama {
+            profile.abi = crate::native_vm::NativeAbiProfile::LegacyGraph90;
         }
         tracing::warn!(
             abi = ?profile.abi,
@@ -701,6 +743,9 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
     }
     if caps.legacy_utf8_strings && profile.abi == crate::native_vm::NativeAbiProfile::Tayutama {
         profile.abi = crate::native_vm::NativeAbiProfile::Amachoco;
+    }
+    if (caps.legacy_window_font || legacy_window_font) && profile.abi == crate::native_vm::NativeAbiProfile::Tayutama {
+        profile.abi = crate::native_vm::NativeAbiProfile::LegacyGraph90;
     }
     if caps.modern_tags {
         profile.abi = if caps.fused_bp {

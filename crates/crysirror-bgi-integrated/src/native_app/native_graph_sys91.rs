@@ -1148,7 +1148,9 @@ impl RuntimeTraceApi {
                     .get_mut(&window)
                     .unwrap()
                     .message_variant = variant;
-                self.reset_window_text_cursor(window);
+                if self.bp_profile != crate::native_vm::NativeAbiProfile::LegacyGraph90 {
+                    self.reset_window_text_cursor(window);
+                }
                 crate::native_vm::Value::None
             }
             // sub_484DD0 -> sub_440D40 -> sub_42C960: 0..=2.

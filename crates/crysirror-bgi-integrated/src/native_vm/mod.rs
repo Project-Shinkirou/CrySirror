@@ -4775,8 +4775,20 @@ impl Vm {
                     self.note_stub("graph", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
-                let direct_version_result = self.try_version_graph(api, code, id, trace_events)?;
-                let result = if let Some(result) = direct_version_result {
+                let (native_group, native_id) = self.native_abi_profile.graph_dispatch(code, id);
+                let result = if (native_group, native_id) != (code, id) {
+                    // The guest's native slot may collide with a newer VM
+                    // operation. Take its profiled operands before dispatch.
+                    let args = self.take_dispatch_call_frame(code, id)?;
+                    let mut call = NativeCallFrame::new(
+                        NativeOpcode { group: native_group, id: native_id }, args,
+                    );
+                    let result = api.call_graph(&mut call)?;
+                    self.audit_native_args_consumed(
+                        "graph", code, id, call.into_args().len(), program_index, fail_on_stub,
+                    )?;
+                    result
+                } else if let Some(result) = self.try_version_graph(api, code, id, trace_events)? {
                     result
                 } else if (code, id) == (0x92, 0x0e)
                     && matches!(
@@ -4824,7 +4836,7 @@ impl Vm {
                         VmError::Runtime("無効なウィンドウハンドルが指定されました".into())
                     })?;
                     Value::Int(value)
-                } else if self.native_abi_profile != NativeAbiProfile::Tayutama
+                } else if !self.native_abi_profile.baseline_graph91()
                     && (code, id) == (0x91, 0x09)
                 {
                     // amachoco.exe sub_48AB80 -> sub_464380.
@@ -7415,6 +7427,8 @@ impl Vm {
             .unwrap_or_else(|| native_abi::installs_procedure(group, id))
     }
     fn effective_strict_support(&self, opcode: NativeOpcode) -> bool {
+        let (group, id) = self.native_abi_profile.graph_dispatch(opcode.group, opcode.id);
+        let opcode = NativeOpcode { group, id };
         if matches!(
             self.native_abi_profile,
             NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
@@ -7469,7 +7483,7 @@ impl Vm {
             return true;
         }
 
-        if self.native_abi_profile != NativeAbiProfile::Tayutama
+        if !self.native_abi_profile.baseline_graph91()
             && (opcode.group, opcode.id) == (0x91, 0)
         {
             return true;
