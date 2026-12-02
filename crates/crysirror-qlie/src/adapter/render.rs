@@ -1049,6 +1049,11 @@ impl Traversal<'_> {
                         (json!({"kind":"glyph_view","source":message.layer,"offset":[0.,0.]}),extent)
                     }
                 } else if let Some(child) = &member.nested {
+                    // An unresolved child motion produces no draw for this
+                    // key. Keep the other tracks and the parent clock alive.
+                    if child.animation.motions.get(sample.nested_motion).is_none() {
+                        continue;
+                    }
                     nested = Some(child.as_ref());
                     reference_z=child.animation.depth as f32;
                     (
