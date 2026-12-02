@@ -1,13 +1,61 @@
 //! Native capture policy uses engine snapshots and immutable media leases.
 use super::*;
-use crysirror_core::service::EngineQuery;
+use crysirror_core::{
+    image_processing::{ImageJob, ImageProcessState, ImageResource},
+    service::EngineQuery,
+};
+
+pub(super) struct SnapshotRaster {
+    paint: serde_json::Value,
+    phase: SnapshotRasterPhase,
+}
+
+enum SnapshotRasterPhase {
+    Pending(ImageJob),
+    Ready(std::sync::Arc<dyn ImageResource>),
+}
+
 impl QlieVm {
+    fn start_snapshot_raster(&mut self, h: &mut dyn HostServices, id: u32) -> Result<()> {
+        ensure!(
+            self.snapshot_rasters.len() < 64 && !self.snapshot_rasters.contains_key(&id),
+            "QLIE capture raster budget or repeated layer"
+        );
+        let layer: serde_json::Value =
+            serde_json::from_slice(&h.query_engine(self.client, EngineQuery::Layer(id))?)?;
+        let paint = layer["paint"].clone();
+        ensure!(paint["kind"] == "snapshot", "QLIE capture raster source changed");
+        let size = serde_json::from_value(paint["size"].clone())?;
+        let layers = paint["layers"].as_array().context("QLIE frozen layer specs")?;
+        let puts = layers.iter().map(|layer| json!({"op":"put","layer":layer})).collect::<Vec<_>>();
+        let job = h.begin_detached_layers_image(
+            self.client,
+            size,
+            [i32::MAX; 2],
+            &serde_json::to_vec(&puts)?,
+        )?;
+        self.snapshot_rasters.insert(id, SnapshotRaster {
+            paint,
+            phase: SnapshotRasterPhase::Pending(job),
+        });
+        Ok(())
+    }
+
     pub(super) fn capture_scene(
         &mut self,
         h: &mut dyn HostServices,
         commands: Vec<serde_json::Value>,
         priority: i32,
     ) -> Result<bool> {
+        for raster in self.snapshot_rasters.values_mut() {
+            if let SnapshotRasterPhase::Pending(job) = &mut raster.phase {
+                match job.poll()? {
+                    ImageProcessState::Pending => return Ok(false),
+                    ImageProcessState::Failed(error) => bail!("QLIE snapshot raster: {error}"),
+                    ImageProcessState::Ready(image) => raster.phase = SnapshotRasterPhase::Ready(image),
+                }
+            }
+        }
         let mut sources = BTreeMap::new();
         for o in self
             .objects
@@ -76,6 +124,26 @@ impl QlieVm {
             let mut paint = original.clone();
             paint["asset"] = json!(frozen[&path].path.relative());
             rebound.insert(id, (paint, original));
+        }
+        let mut stale = Vec::new();
+        let mut rasters = Vec::new();
+        for (&id, raster) in &self.snapshot_rasters {
+            let layer: serde_json::Value =
+                serde_json::from_slice(&h.query_engine(self.client, EngineQuery::Layer(id))?)?;
+            if layer["paint"] != raster.paint {
+                stale.push(id);
+                continue;
+            }
+            let SnapshotRasterPhase::Ready(resource) = &raster.phase else {
+                unreachable!("pending capture rasters yield before binding")
+            };
+            self.next_image = self.next_image.checked_add(1).context("QLIE capture raster id")?;
+            let image = h.publish_image_resource(self.client, self.next_image, resource.clone())?;
+            rebound.insert(id, (json!({"kind":"image","asset":image.path.relative()}), raster.paint.clone()));
+            rasters.push(image);
+        }
+        for stale in stale {
+            self.snapshot_rasters.remove(&stale);
         }
         // QLIE multiplies object/state alpha into each draw, before blend
         // (5A7BA4), rather than isolating the whole object's composed screen.
@@ -180,14 +248,24 @@ impl QlieVm {
             self.submit(h, json!({"layers":restore}))
         };
         let mut retired = Ok(());
-        for image in frozen.values() {
+        for image in frozen.values().chain(&rasters) {
             if let Err(e) = h.release_image_resource(self.client, image.path.relative()) {
                 retired = Err(e)
             }
         }
-        captured?;
         restored?;
         retired?;
+        if let Err(error) = captured {
+            if let Some(crysirror_core::Error::SnapshotRasterRequired(id)) =
+                error.downcast_ref::<crysirror_core::Error>()
+            {
+                self.start_snapshot_raster(h, *id)?;
+                return Ok(false);
+            }
+            self.snapshot_rasters.clear();
+            return Err(error);
+        }
+        self.snapshot_rasters.clear();
         Ok(true)
     }
 }

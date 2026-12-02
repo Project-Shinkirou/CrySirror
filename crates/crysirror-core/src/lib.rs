@@ -32,6 +32,7 @@ pub enum Error {
     NotFound,
     ReadOnly,
     Limit(&'static str),
+    SnapshotRasterRequired(u32),
     SnapshotMismatch(&'static str),
     CorruptSnapshot,
     Io(alloc::string::String),
@@ -45,6 +46,9 @@ impl fmt::Display for Error {
             Self::NotFound => f.write_str("not found"),
             Self::ReadOnly => f.write_str("read-only mount"),
             Self::Limit(s) => write!(f, "limit exceeded: {s}"),
+            Self::SnapshotRasterRequired(layer) => {
+                write!(f, "layer {layer} needs rasterization before another snapshot")
+            }
             Self::SnapshotMismatch(s) => write!(f, "snapshot mismatch: {s}"),
             Self::CorruptSnapshot => f.write_str("corrupt snapshot"),
             Self::Io(message) => write!(f, "I/O: {message}"),

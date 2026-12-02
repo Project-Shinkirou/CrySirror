@@ -2319,7 +2319,7 @@ impl LayerSystem {
                 // Compact an already-full bitmap before wrapping it, retaining
                 // the original live layer and the normal snapshot budget.
                 layer.paint = crate::canvas::flatten_snapshot(&layer.paint)
-                    .ok_or(crysirror_core::Error::Limit("snapshot nesting"))?;
+                    .ok_or(crysirror_core::Error::SnapshotRasterRequired(id))?;
             }
             ensure!(
                 layer.paint.glyph_reveal_status().is_none_or(|r| r.complete),

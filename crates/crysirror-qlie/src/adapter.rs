@@ -200,6 +200,7 @@ pub struct QlieVm {
     /// Button clicked while a btn wait runs.
     button_clicked: Option<String>,
     thread_image: Option<(String, u32, crysirror_core::image_processing::ImageJob)>,
+    snapshot_rasters: BTreeMap<u32, capture::SnapshotRaster>,
     file_hash: Option<(String, Task<Option<String>>)>,
     pack_slots: BTreeSet<u32>,
     filter_job: Option<filters::Preparation>,
@@ -320,6 +321,7 @@ impl QlieVm {
             frame_waits: BTreeMap::new(),
             button_clicked: None,
             thread_image: None,
+            snapshot_rasters: Default::default(),
             file_hash: None,
             pack_slots: BTreeSet::new(),
             filter_job: None,
@@ -502,6 +504,7 @@ impl QlieVm {
                 && self.glyph_sheet.is_none()
                 && self.sound_scan.is_none()
                 && self.thread_image.is_none()
+                && self.snapshot_rasters.is_empty()
                 && self.file_hash.is_none()
                 && self.filter_job.is_none()
                 && self.audio_ticket.is_none()
