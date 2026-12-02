@@ -27,6 +27,8 @@ fn unsupported(message: impl Into<String>) -> EthornellError {
     EthornellError::UnsupportedFormat(format!("native BGI profile: {}", message.into()))
 }
 
+const POINTER_LAYOUT_UNAVAILABLE: &str = "native BGI profile: unrecognized BP pointer layout";
+
 fn version_parts<const N: usize>(text: &str) -> Option<[u16; N]> {
     let mut result = [0; N];
     let mut count = 0;
@@ -95,13 +97,15 @@ impl NativeVersion {
     }
 
     fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
-        // NSM 1.686.4 omits D4..DF, unlike Triple Pairing 1.687. Both have
-        // the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family and the same
-        // audited native contracts. No import name or game-name whitelist.
-        let audited = matches!(self.engine, Some([1, 686, 4, 0] | [1, 687, 0, 0]));
+        // 1.685.3 and 1.686.4 omit D4..DF. They share the x64 compact
+        // E2/E8..EA/F0..F2/F4/F5/F7..FB fused dispatch family with 1.687.
+        let audited = matches!(
+            self.engine,
+            Some([1, 685, 3, 0] | [1, 686, 4, 0] | [1, 687, 0, 0])
+        );
         if audited && (width != 8 || !compact || self.compatibility.is_some_and(|c| c != [1, 72])) {
             return Err(unsupported(
-                "declared 1.686.4/1.687 conflicts with native dispatch layout",
+                "declared compact ABI version conflicts with native dispatch layout",
             ));
         }
         if width == 8 && compact && !complete && !audited {
@@ -403,7 +407,7 @@ impl<'a> Executable<'a> {
     }
 }
 
-fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
+fn declared_image(bytes: &[u8]) -> Result<Option<(pelite::PeFile<'_>, NativeVersion)>> {
     let Ok(pe) = pelite::PeFile::from_bytes(bytes) else {
         return Ok(None);
     };
@@ -445,6 +449,13 @@ fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
         }
     }
     let declared = declared.unwrap_or(NativeVersion::read(fixed, None)?);
+    Ok(Some((pe, declared)))
+}
+
+fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
+    let Some((pe, declared)) = declared_image(bytes)? else {
+        return Ok(None);
+    };
     inspect_layout(pe, declared).map(Some)
 }
 
@@ -484,7 +495,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capa
     });
     let modern_tags = tags
         .next()
-        .ok_or_else(|| unsupported("unrecognized BP pointer layout"))?;
+        .ok_or_else(|| EthornellError::UnsupportedFormat(POINTER_LAYOUT_UNAVAILABLE.into()))?;
     if tags.any(|other| other != modern_tags) {
         return Err(unsupported("conflicting BP pointer layouts"));
     }
@@ -607,6 +618,7 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
     });
     names.sort();
     let mut detected = None;
+    let mut declarations_without_layout = Vec::new();
     let mut remaining = 64 * 1024 * 1024u64;
     for name in names {
         let bytes = if let Some(policy) = &policy {
@@ -631,8 +643,19 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
         };
         let Some(bytes) = bytes else { continue };
         remaining = remaining.saturating_sub(bytes.len() as u64);
-        let Some(caps) = inspect(&bytes)? else {
-            continue;
+        let caps = match inspect(&bytes) {
+            Ok(Some(caps)) => caps,
+            Ok(None) => continue,
+            Err(EthornellError::UnsupportedFormat(message))
+                if message == POINTER_LAYOUT_UNAVAILABLE =>
+            {
+                let Some((_, declaration)) = declared_image(&bytes)? else {
+                    return Err(EthornellError::UnsupportedFormat(message));
+                };
+                declarations_without_layout.push(declaration);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         if detected.is_some_and(|previous| previous != caps) {
             return Err(unsupported("conflicting native executable configurations"));
@@ -640,12 +663,24 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
         detected = Some(caps);
     }
     let Some(caps) = detected else {
+        if !declarations_without_layout.is_empty() {
+            return Err(EthornellError::UnsupportedFormat(POINTER_LAYOUT_UNAVAILABLE.into()));
+        }
         tracing::warn!(
             abi = ?profile.abi,
             "BGI runtime metadata unavailable; retaining legacy resource/default profile; Compatibility remains unknown"
         );
         return Ok(());
     };
+    // A packaged launcher can carry Ethornell's declaration while its code
+    // is unavailable as PE sections. Use its separately installed verified
+    // runtime only when both declarations identify the same version.
+    if declarations_without_layout
+        .iter()
+        .any(|declaration| *declaration != caps.version)
+    {
+        return Err(unsupported("conflicting native executable version declarations"));
+    }
     if caps.version.compatibility.is_none() {
         tracing::info!(
             engine = ?caps.version.engine,
