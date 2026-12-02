@@ -12,45 +12,55 @@ use crysirror_dotnet::{
 };
 use std::{collections::VecDeque, sync::Arc};
 
-/// Mono remaps its desktop framework assemblies to the installed runtime
-/// profile. Apply this subset when the game's Managed folder supplies v4.
+/// Mono remaps desktop framework assemblies to its installed profile. Use the
+/// version supplied by the game's Managed folder for these known identities.
 /// See Mono's framework_assemblies and mono_assembly_remap_version.
-fn mono_v4_identity(requested: &AssemblyIdentity) -> Option<AssemblyIdentity> {
+fn mono_framework_identity(requested: &AssemblyIdentity) -> Option<AssemblyIdentity> {
     const V4: [u16; 4] = [4, 0, 0, 0];
     const ECMA: [u8; 8] = [0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89];
     const MSFINAL: [u8; 8] = [0xb0, 0x3f, 0x5f, 0x7f, 0x11, 0xd5, 0x0a, 0x3a];
-    if requested.version[0] == 0
-        || requested.version >= V4
-        || !requested.culture.is_empty()
-        || requested.content_type != 0
-        || !matches!(requested.public_key_token, Some(ECMA | MSFINAL))
-        || !matches!(
-            requested.name.as_str(),
-            "system"
-                | "system.configuration"
-                | "system.core"
-                | "system.data"
-                | "system.data.datasetextensions"
-                | "system.design"
-                | "system.directoryservices"
-                | "system.drawing"
-                | "system.drawing.design"
-                | "system.enterpriseservices"
-                | "system.numerics"
-                | "system.runtime.serialization"
-                | "system.security"
-                | "system.transactions"
-                | "system.web"
-                | "system.web.services"
-                | "system.windows.forms"
-                | "system.xml"
-                | "system.xml.linq"
-        )
-    {
+    const MONO: [u8; 8] = [0x07, 0x38, 0xeb, 0x9f, 0x13, 0x2e, 0xd7, 0x56];
+    let matches_framework = match requested.name.as_str() {
+        // Unity's desktop Mono profile ships v4 framework companions.
+        "mono.posix" | "mono.webbrowser" => requested.public_key_token == Some(MONO),
+        "accessibility"
+        | "system"
+        | "system.configuration"
+        | "system.core"
+        | "system.data"
+        | "system.data.datasetextensions"
+        | "system.design"
+        | "system.directoryservices"
+        | "system.drawing"
+        | "system.drawing.design"
+        | "system.enterpriseservices"
+        | "system.numerics"
+        | "system.runtime.serialization"
+        | "system.security"
+        | "system.transactions"
+        | "system.web"
+        | "system.web.services"
+        | "system.windows.forms"
+        | "system.xml"
+        | "system.xml.linq" => matches!(requested.public_key_token, Some(ECMA | MSFINAL)),
+        _ => false,
+    };
+    if !requested.culture.is_empty() || requested.content_type != 0 || !matches_framework {
         return None;
     }
     let mut target = requested.clone();
-    target.version = V4;
+    target.version = if requested.name == "system.windows.forms"
+        && requested.version == V4
+        && requested.public_key_token == Some(ECMA)
+    {
+        // Some Unity desktop distributions retain the v2 Windows Forms
+        // companion even though other shipped framework DLLs request v4.
+        [2, 0, 0, 0]
+    } else if requested.version != [0; 4] && requested.version < V4 {
+        V4
+    } else {
+        return None;
+    };
     Some(target)
 }
 
@@ -136,7 +146,7 @@ pub(crate) fn load_player_domain(
                 continue;
             }
             let identity = reference.identity()?;
-            let framework = mono_v4_identity(&identity);
+            let framework = mono_framework_identity(&identity);
             if let Some(target) = &framework
                 && vm
                     .assemblies()
@@ -183,11 +193,25 @@ mod tests {
         };
         let mut target = requested.clone();
         target.version = [4, 0, 0, 0];
-        assert_eq!(mono_v4_identity(&requested), Some(target));
+        assert_eq!(mono_framework_identity(&requested), Some(target));
+        requested.name = "mono.webbrowser".into();
+        requested.version = [0, 5, 0, 0];
+        requested.public_key_token = Some([0x07, 0x38, 0xeb, 0x9f, 0x13, 0x2e, 0xd7, 0x56]);
+        assert_eq!(
+            mono_framework_identity(&requested).unwrap().version,
+            [4, 0, 0, 0]
+        );
+        requested.name = "system.windows.forms".into();
+        requested.version = [4, 0, 0, 0];
+        requested.public_key_token = Some([0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89]);
+        assert_eq!(
+            mono_framework_identity(&requested).unwrap().version,
+            [2, 0, 0, 0]
+        );
         requested.public_key_token = Some([0x33; 8]);
-        assert_eq!(mono_v4_identity(&requested), None);
+        assert_eq!(mono_framework_identity(&requested), None);
         requested.name = "game.script".into();
-        assert_eq!(mono_v4_identity(&requested), None);
+        assert_eq!(mono_framework_identity(&requested), None);
     }
 
     #[test]
