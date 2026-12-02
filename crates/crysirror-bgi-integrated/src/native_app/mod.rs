@@ -11368,6 +11368,7 @@ mod input_tests {
         assert_eq!(SysApi::query_input_event_bits(&mut api, 1808), 0);
     }
 
+    #[cfg(feature = "desktop-window")]
     #[test]
     fn keys_reach_the_scripts_as_windows_virtual_keys() {
         use winit::keyboard::KeyCode;
