@@ -29143,7 +29143,7 @@ impl crate::native_vm::GraphApi for RuntimeTraceApi {
                     "GraphDrawFormattedText"
                 );
             }
-            (0x92, 0x89) => {
+            (0x90, 0x8d) | (0x92, 0x89) => {
                 // Source order `(object, x, y, resource, mode, parameter)`,
                 // the final pair as in Graph90:18: the system scripts pass
                 // `(1, 0)` to blend and `(128, 0)` to copy. scrmsg._bp
@@ -29158,6 +29158,11 @@ impl crate::native_vm::GraphApi for RuntimeTraceApi {
                 let work_surface = pop_int_value(stack).unwrap_or_default();
                 // sub_486C10: validators, then sub_440F40 -> sub_42B7F0.
                 self.graph92_check_window_draw(work_surface, resource, x, y, mode, parameter)?;
+                if group == 0x90 {
+                    // The legacy opcode addresses a live window and blits
+                    // into the same backing surface as its fill operation.
+                    self.graph92_require_window(work_surface)?;
+                }
                 let composited = self
                     .composite_graph_bitmap(work_surface, resource, x, y, mode, parameter)
                     .is_some();
@@ -29165,7 +29170,7 @@ impl crate::native_vm::GraphApi for RuntimeTraceApi {
                     self.refresh_bitmap_nodes(work_surface);
                 }
                 let message_surface = work_surface.saturating_sub(1);
-                if self.graph_surfaces.contains_key(&message_surface) {
+                if group == 0x92 && self.graph_surfaces.contains_key(&message_surface) {
                     self.native_message_surface_target = Some(message_surface);
                 }
                 tracing::debug!(

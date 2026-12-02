@@ -9826,6 +9826,11 @@ pub mod opcodes {
         group: 0x90,
         id: 0x89,
     };
+    /// `90:8D` blits a resource to the legacy window backing bitmap.
+    pub const GRAPH90_BLIT_WINDOW_BACKING: NativeOpcode = NativeOpcode {
+        group: 0x90,
+        id: 0x8D,
+    };
     /// `90:8E` in the legacy dispatcher fills the independent window bitmap.
     /// It takes the live window handle and packed ARGB value in BP order.
     pub const GRAPH90_FILL_WINDOW_BACKING: NativeOpcode = NativeOpcode {
@@ -36046,6 +36051,14 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         notes: "sub_47EA50 -> sub_4630C0: valid region into four DWORDs; unknown window fatal.",
     },
     NativeOpcodeSpec {
+        opcode: opcodes::GRAPH90_BLIT_WINDOW_BACKING,
+        symbol: "Graph90_8D_BlitWindowBacking",
+        parameters: GRAPH92_TEXT_OBJECT_COMPOSITE_PARAMETERS,
+        returns: "void or script error",
+        scheduling: NativeSchedulingEffect::Continue,
+        notes: "legacy 439F40 -> 4130E0 blits a bitmap into the window using x, y, mode and level.",
+    },
+    NativeOpcodeSpec {
         opcode: opcodes::GRAPH90_FILL_WINDOW_BACKING,
         symbol: "Graph90_8E_FillWindowBacking",
         parameters: GRAPH92_TEXT_OBJECT_VALUE_PARAMETERS,
@@ -39239,6 +39252,7 @@ const TARGET_CONFIRMED_OPCODES: &[NativeOpcode] = &[
     opcodes::GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION,
     opcodes::GRAPH90_SET_WINDOW_VALID_REGION,
     opcodes::GRAPH90_GET_WINDOW_VALID_REGION,
+    opcodes::GRAPH90_BLIT_WINDOW_BACKING,
     opcodes::GRAPH90_FILL_WINDOW_BACKING,
     opcodes::GRAPH90_START_WINDOW_MESSAGE_PROCEDURE,
     opcodes::GRAPH90_CONFIGURE_MESSAGE_CARET_FRAMES,
@@ -39591,6 +39605,7 @@ const PORTABLE_EQUIVALENT_OPCODES: &[NativeOpcode] = &[
     opcodes::GRAPH90_SET_WINDOW_DRAW_ENABLED,
     opcodes::GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION,
     opcodes::GRAPH90_GET_WINDOW_VALID_REGION,
+    opcodes::GRAPH90_BLIT_WINDOW_BACKING,
     opcodes::GRAPH90_FILL_WINDOW_BACKING,
     opcodes::GRAPH90_SET_MESSAGE_CARET_FRAME_DELAY,
     opcodes::GRAPH90_SET_MESSAGE_CARET_POSITION,
