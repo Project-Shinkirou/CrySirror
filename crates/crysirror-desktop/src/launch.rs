@@ -121,10 +121,7 @@ pub fn offscreen(
             }
         }
         let completion_deadline = std::time::Instant::now() + std::time::Duration::from_millis(16);
-        let step = crysirror_tasks::with_completion_deadline(completion_deadline, || match &mut core {
-            app::Core::Plain(rt) => rt.tick(dt, frame_input),
-            app::Core::Scripted(engine) => engine.frame(dt, frame_input),
-        });
+        let step = crysirror_tasks::with_completion_deadline(completion_deadline, || core.tick(dt, frame_input));
         if let Err(error) = step {
             // Preserve the real VM frontier once, before propagating its
             // failure. No image is presented as a completed capture here.

@@ -10,6 +10,7 @@ pub(super) struct Prepared {
 pub(super) fn prepare(
     storage: Arc<dyn ClientStorage>,
     assets: &BTreeMap<String, String>,
+    skip_disc_check: bool,
     cancel: &crysirror_tasks::Cancellation,
 ) -> Result<Prepared> {
     let mut programs = BTreeMap::new();
@@ -44,13 +45,12 @@ pub(super) fn prepare(
             "QLIE script/text preparation budget"
         );
         if logical.ends_with(".s") {
-            programs.insert(
-                logical.clone(),
-                Arc::new(
-                    Program::parse(logical, &bytes)
-                        .with_context(|| format!("QLIE source {logical}"))?,
-                ),
-            );
+            let mut script = Program::parse(logical, &bytes)
+                .with_context(|| format!("QLIE source {logical}"))?;
+            if skip_disc_check {
+                script.skip_optical_media_check()?;
+            }
+            programs.insert(logical.clone(), Arc::new(script));
         } else {
             text.insert(logical.clone(), crate::program::decode_text(&bytes)?);
         }

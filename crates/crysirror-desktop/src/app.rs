@@ -331,24 +331,7 @@ fn capture_ready_with_renderer(
     font: Option<&Path>,
     path: &Path,
 ) -> Result<serde_json::Value> {
-    rt.finish_vfx_offline()?;
-    let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
-    renderer.set_profiler(rt.profiler.clone(), snapshot.frame);
-    renderer.set_scene3d(snapshot.simple.as_ref())?;
-    renderer.set_pbr_scene(snapshot.pbr)?;
-    renderer.set_engine_frame(snapshot.layers)?;
-    renderer.set_transition(snapshot.transition)?;
-    load_fonts(rt, font)?;
-    let scale = rt.host.engine.ui.capture_scale.map_or(1, |(_, scale)| scale);
-    let image = rt.assets.with_frame_surfaces(snapshot.surfaces, |assets| {
-        renderer.capture_scaled(
-            &snapshot.scene,
-            assets,
-            rt.project.canvas,
-            rt.project.background,
-            scale,
-        )
-    })?;
+    let image = crysirror_launch::core::capture_offline(renderer, rt, font)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -465,34 +448,7 @@ impl App {
         }
     }
     fn committed_text(rt: &mut Runtime, text: &str) -> Result<()> {
-        // winit KeyEvent.text also contains control-key text (Enter is "\r",
-        // Backspace is U+0008). Those keys are delivered through InputFrame;
-        // inserting them first would reject the UI batch and close the game.
-        // Apply the same boundary to IME commits without weakening the shared
-        // single-line UI contract or dropping printable text in a mixed commit.
-        let multiline=rt.host.engine.ui.focused_multiline_field();
-        // Enter's KeyEvent is handled by the input clock. Multicharacter IME
-        // commits/paste may contain actual paragraphs; keep those in editors.
-        let text: String = text.chars().filter(|c| !c.is_control()||multiline&&text.chars().count()>1&&matches!(c,'\n'|'\r'|'\t')).collect();
-        if text.is_empty() {
-            return Ok(());
-        }
-        if let Some(id) = rt.host.engine.ui.focus {
-            if rt.host.engine.ui.focused_text_field() {
-                crysirror_core::service::HostServices::submit_engine(
-                    &mut rt.host,
-                    crysirror_core::state::ClientId(id.owner),
-                    1,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"ui":[{"op":"insert_text","text":text}]}),
-                    )?,
-                )
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-                return Ok(());
-            }
-        }
-        rt.host.text_input.commit(&text)?;
-        Ok(())
+        crysirror_launch::core::commit_text(rt, text)
     }
     fn init(&mut self, el: &ActiveEventLoop) -> Result<()> {
         if self.window.is_some() {

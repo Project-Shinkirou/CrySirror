@@ -76,6 +76,8 @@ pub struct Config {
     /// The original executable in the game folder (ParamStr(0)), if found.
     #[serde(default)]
     pub executable: Option<String>,
+    #[serde(default)]
+    pub skip_disc_check: bool,
 }
 #[derive(Default)]
 struct EmbeddedMedia {
@@ -446,9 +448,10 @@ impl QlieVm {
             if self.boot.is_none() {
                 let storage = h.storage(self.client)?;
                 let assets = self.config.assets.clone();
+                let skip_disc_check = self.config.skip_disc_check;
                 self.boot = Some(
                     self.pool
-                        .spawn(move |cancel| resources::prepare(storage, &assets, &cancel))?,
+                        .spawn(move |cancel| resources::prepare(storage, &assets, skip_disc_check, &cancel))?,
                 );
             }
             let Some(prepared) = self.boot.as_mut().unwrap().try_take()? else {

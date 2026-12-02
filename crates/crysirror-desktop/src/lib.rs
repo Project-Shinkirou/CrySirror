@@ -385,40 +385,13 @@ fn engine_core(rt: Runtime, scripts: &[PathBuf], client: &str) -> Result<app::Co
     app.start()?;
     Ok(app::Core::Scripted(Box::new(app)))
 }
-/// Boot an installed local game headless, exactly as `play --headless` does,
-/// with an explicit state directory. Returns the core and the font in use.
 pub(crate) fn boot_headless_game(
     game: &Path,
     state_dir: &Path,
     font: Option<PathBuf>,
     nls: Option<&str>,
 ) -> Result<(app::Core, Option<PathBuf>)> {
-    let mut dir = source_path::SourcePath::from_input(game)?;
-    if dir.metadata()?.is_file() {
-        dir = dir.parent().context("game file without a folder")?;
-    }
-    let dir = dir.canonicalize().context("game source directory")?;
-    let local = dir.local_path().context("showcase games must be local folders")?.to_path_buf();
-    let mut plan = detect::detect_source(&dir)?;
-    log::info!("showcase: detected {} game in {}", plan.engine, local.display());
-    nls::apply(&mut plan.project, nls)?;
-    let mut project: Project = serde_json::from_value(plan.project.clone())?;
-    std::fs::create_dir_all(state_dir)?;
-    integrated_roots::bind(&mut project, &local, state_dir, font.as_deref())?;
-    let mut rt = Runtime::with_asset_root(project, &local, state_dir, adapter_registry()?)?;
-    desktop_provider::install(&mut rt, false)?;
-    rt.assets
-        .decoders
-        .register("g00", Arc::new(crysirror_siglus::SiglusImageDecoder))?;
-    rt.set_audio_nonblocking(false);
-    let font = font.or_else(|| {
-        (!rt.project.fonts.contains_key("default"))
-            .then(detect::system_font)
-            .flatten()
-    });
-    app::load_fonts(&mut rt, font.as_deref())?;
-    virtual_window::VirtualWindow::new(rt.project.canvas).publish(&mut rt);
-    Ok((launch::bootstrap(rt, &plan)?, font))
+    crysirror_launch::core::boot_headless_game(game, state_dir, font, nls, |_| {}, || false)
 }
 /// `crysirror play`: engine detection, then the ordinary scripted host with
 /// the game folder as the explicit asset root.

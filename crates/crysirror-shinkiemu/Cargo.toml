@@ -1,0 +1,21 @@
+[package]
+name = "crysirror-shinkiemu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "shinki_emu_crysirror"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-audio = { workspace = true, features = ["cpal-output"] }
+crysirror-launch = { path = "../crysirror-launch" }
+crysirror-wgpu.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }

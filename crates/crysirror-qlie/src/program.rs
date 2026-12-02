@@ -141,6 +141,40 @@ pub fn canonical(path: &str) -> Result<String> {
         .to_ascii_lowercase())
 }
 impl Program {
+    /// Opt-in for the common QLIE DVD verification module. Leave its labels
+    /// and instruction positions intact so other script references remain valid.
+    pub(crate) fn skip_optical_media_check(&mut self) -> Result<()> {
+        if self.path.rsplit('/').next() != Some("dvdmediacheck.s")
+            || !self.labels.contains_key("@@!dvdmediacheck_mediafile")
+            || !self.labels.contains_key("@@!dvdmediacheck_file")
+        {
+            return Ok(());
+        }
+
+        for (label, needs_result) in [
+            ("@@!dvdmediacheck", false),
+            ("@@!dvdmediacheck_checkauthvalue", true),
+            ("@@!dvdmediacheck_checkauthfile", true),
+        ] {
+            let Some(&start) = self.labels.get(label) else { continue };
+            let count = if needs_result { 2 } else { 1 };
+            let body = self.code.get_mut(start..start + count)
+                .context("QLIE DVD verification entry has no body")?;
+            for instruction in &mut *body {
+                instruction.args.clear();
+                instruction.end = None;
+                instruction.alternate = None;
+                instruction.preprocess = false;
+            }
+            if needs_result {
+                body[0].op = "cal".into();
+                body[0].args.push("ResultInt[0]=1".into());
+            }
+            body[count - 1].op = "ret".into();
+        }
+        Ok(())
+    }
+
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
         Self::parse_text(path, &decode_text(bytes)?)
     }
@@ -311,4 +345,32 @@ impl Program {
         ensure!(blocks.is_empty(), "QLIE unclosed block in {path}");
         Ok(p)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn disc_override_keeps_labels_and_only_changes_the_dvd_module() {
+    let source = r#"@@!DVDMediaCheck
+\draw
+\ret
+@@!DVDMediaCheck_CheckAuthFile
+\draw
+\ret
+@@!DVDMediaCheck_MediaFile
+\ret
+@@!DVDMediaCheck_File
+\ret"#;
+    let mut p = Program::parse_text("script/dvdmediacheck/dvdmediacheck.s", source).unwrap();
+    let labels = p.labels.clone();
+    let count = p.code.len();
+    p.skip_optical_media_check().unwrap();
+    assert_eq!(p.labels, labels);
+    assert_eq!(p.code.len(), count);
+    assert_eq!(p.code[labels["@@!dvdmediacheck"]].op, "ret");
+    let check = labels["@@!dvdmediacheck_checkauthfile"];
+    assert_eq!(p.code[check].args, ["ResultInt[0]=1"]);
+    assert_eq!(p.code[check + 1].op, "ret");
+    let mut other = Program::parse_text("script/other.s", source).unwrap();
+    other.skip_optical_media_check().unwrap();
+    assert_eq!(other.code[labels["@@!dvdmediacheck"]].op, "draw");
 }
