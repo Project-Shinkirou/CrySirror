@@ -1124,20 +1124,9 @@ impl RuntimeTraceApi {
             0x89 => {
                 let spacing = pop_int_value(stack).unwrap_or_default();
                 let window = pop_int_value(stack).unwrap_or_default();
-                if !self.graph91_is_window(window) {
-                    return Some(Err(crate::native_vm::VmError::Runtime(
-                        WINDOW_HANDLE.into(),
-                    )));
+                if let Err(error) = self.set_window_line_spacing(window, spacing) {
+                    return Some(Err(error));
                 }
-                if spacing as u32 > 800 {
-                    return Some(Err(crate::native_vm::VmError::Runtime(format!(
-                        "指定された隙間係数 [ {spacing} ] は無効です"
-                    ))));
-                }
-                self.graph_surfaces
-                    .get_mut(&window)
-                    .unwrap()
-                    .line_spacing_percent = spacing;
                 crate::native_vm::Value::None
             }
             // sub_484D50 -> sub_440D00 -> sub_42C930: 0 or 1, then
@@ -3205,5 +3194,24 @@ impl RuntimeTraceApi {
             output.to_image(target_format == 1)
         };
         self.graph91_store_bitmap(target, image, target_format);
+    }
+}
+
+impl RuntimeTraceApi {
+    pub(super) fn set_window_line_spacing(
+        &mut self,
+        window: i32,
+        spacing: i32,
+    ) -> crate::native_vm::VmResult<()> {
+        if !self.graph91_is_window(window) {
+            return Err(crate::native_vm::VmError::Runtime(WINDOW_HANDLE.into()));
+        }
+        if !(0..=800).contains(&spacing) {
+            return Err(crate::native_vm::VmError::Runtime(format!(
+                "指定された隙間係数 [ {spacing} ] は無効です"
+            )));
+        }
+        self.graph_surfaces.get_mut(&window).unwrap().line_spacing_percent = spacing;
+        Ok(())
     }
 }

@@ -9826,6 +9826,11 @@ pub mod opcodes {
         group: 0x90,
         id: 0x89,
     };
+    /// `90:8A` sets legacy window line spacing as a percentage.
+    pub const GRAPH90_SET_WINDOW_LINE_SPACING: NativeOpcode = NativeOpcode {
+        group: 0x90,
+        id: 0x8A,
+    };
     /// `90:8C` enables the backing bitmap's contribution to a window.
     pub const GRAPH90_ENABLE_WINDOW_BACKING: NativeOpcode = NativeOpcode {
         group: 0x90,
@@ -36056,6 +36061,14 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         notes: "sub_47EA50 -> sub_4630C0: valid region into four DWORDs; unknown window fatal.",
     },
     NativeOpcodeSpec {
+        opcode: opcodes::GRAPH90_SET_WINDOW_LINE_SPACING,
+        symbol: "Graph90_8A_SetWindowLineSpacing",
+        parameters: GRAPH91_WINDOW_LINE_SPACING_PARAMETERS,
+        returns: "void or script error",
+        scheduling: NativeSchedulingEffect::Continue,
+        notes: "legacy 439E40 -> 413B00 stores the window line gap percentage (0..800).",
+    },
+    NativeOpcodeSpec {
         opcode: opcodes::GRAPH90_ENABLE_WINDOW_BACKING,
         symbol: "Graph90_8C_EnableWindowBacking",
         parameters: GRAPH92_TEXT_OBJECT_VALUE_PARAMETERS,
@@ -39265,6 +39278,7 @@ const TARGET_CONFIRMED_OPCODES: &[NativeOpcode] = &[
     opcodes::GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION,
     opcodes::GRAPH90_SET_WINDOW_VALID_REGION,
     opcodes::GRAPH90_GET_WINDOW_VALID_REGION,
+    opcodes::GRAPH90_SET_WINDOW_LINE_SPACING,
     opcodes::GRAPH90_ENABLE_WINDOW_BACKING,
     opcodes::GRAPH90_BLIT_WINDOW_BACKING,
     opcodes::GRAPH90_FILL_WINDOW_BACKING,
@@ -39619,6 +39633,7 @@ const PORTABLE_EQUIVALENT_OPCODES: &[NativeOpcode] = &[
     opcodes::GRAPH90_SET_WINDOW_DRAW_ENABLED,
     opcodes::GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION,
     opcodes::GRAPH90_GET_WINDOW_VALID_REGION,
+    opcodes::GRAPH90_SET_WINDOW_LINE_SPACING,
     opcodes::GRAPH90_ENABLE_WINDOW_BACKING,
     opcodes::GRAPH90_BLIT_WINDOW_BACKING,
     opcodes::GRAPH90_FILL_WINDOW_BACKING,

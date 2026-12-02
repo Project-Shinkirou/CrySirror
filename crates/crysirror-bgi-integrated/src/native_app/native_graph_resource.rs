@@ -31,6 +31,15 @@ impl RuntimeTraceApi {
         call: &mut crate::native_vm::NativeCallFrame,
     ) -> Option<crate::native_vm::VmResult<crate::native_vm::Value>> {
         let (group, id) = (call.group(), call.id());
+        if (group, id) == (0x90, 0x8a) {
+            return Some((|| {
+                let spacing = call.pop_i32("line spacing")?;
+                let window = call.pop_i32("window")?;
+                call.require_consumed()?;
+                self.set_window_line_spacing(window, spacing)?;
+                Ok(crate::native_vm::Value::None)
+            })());
+        }
         if (group, id) == (0x90, 0x8c) {
             return Some((|| {
                 let enabled = call.pop_i32("backing enabled")? != 0;

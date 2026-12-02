@@ -403,7 +403,7 @@ pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
         // Tayutama2_trial_TG.exe. These entries correct older inferred ABI.
         (0x80, 0x1a) => 1,
         (0x90, 0x1f) => 6,
-        (0x90, 0x8c) => 2,
+        (0x90, 0x8a | 0x8c) => 2,
         (0x90, 0x8d) => 6,
         (0x90, 0x8e) => 2,
         (0x90, 0x20) => 6,
