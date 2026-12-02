@@ -24,6 +24,7 @@ const QUEUE_CAPACITY: usize = 32;
 
 pub(super) struct Options {
     pub(super) skip_disc_check: bool,
+    pub(super) simplified_chinese: bool,
     pub(super) null_audio: bool,
     pub(super) steps_per_frame: usize,
 }
@@ -32,6 +33,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             skip_disc_check: false,
+            simplified_chinese: false,
             null_audio: false,
             steps_per_frame: 1,
         }
@@ -431,10 +433,18 @@ fn run(
     ready: &SyncSender<abi::SurfaceInfo>,
     options: Options,
 ) -> anyhow::Result<()> {
+    let font = if options.simplified_chinese {
+        Some(
+            crysirror_launch::detect::simplified_chinese_system_font()
+                .ok_or_else(|| anyhow::anyhow!("No installed Simplified Chinese system font"))?,
+        )
+    } else {
+        None
+    };
     let (mut player, _) = core::boot_headless_game(
         game,
         None,
-        None,
+        font,
         None,
         |plan| {
             if options.skip_disc_check {

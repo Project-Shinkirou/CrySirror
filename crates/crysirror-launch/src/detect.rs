@@ -1454,6 +1454,28 @@ pub fn system_font() -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
+pub fn simplified_chinese_system_font() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let fonts = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+        return ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
+            .into_iter()
+            .map(|name| fonts.join(name))
+            .find(|path| path.is_file());
+    }
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        return [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/Core/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file());
+    }
+    system_font()
+}
+
 #[cfg(test)]
 #[path = "detect/krkr_overlay_tests.rs"]
 mod krkr_overlay_tests;

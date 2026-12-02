@@ -271,7 +271,32 @@ const SIMULATION_STEPS: abi::ConfigField = abi::ConfigField {
     ..QLIE_DISC_CHECK
 };
 const COMMON_CONFIGURATION: &[abi::ConfigField] = &[AUDIO_DEVICE, SIMULATION_STEPS];
-const QLIE_CONFIGURATION: &[abi::ConfigField] = &[AUDIO_DEVICE, SIMULATION_STEPS, QLIE_DISC_CHECK];
+const FONT_LOCALES: [abi::Bytes; 2] = [
+    abi::Bytes::from_static(b"default"),
+    abi::Bytes::from_static(b"zh-Hans"),
+];
+const FONT_LOCALE_LABELS: [abi::Bytes; 2] = [
+    abi::Bytes::from_static(b"Default"),
+    abi::Bytes::from_static(b"Simplified Chinese"),
+];
+const FONT_LOCALE: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"font_locale"),
+    label: abi::Bytes::from_static(b"Font language"),
+    group: abi::Bytes::from_static(b"Display"),
+    default_value: abi::ConfigValue {
+        kind: abi::VALUE_ENUM,
+        text: FONT_LOCALES[0],
+        ..QLIE_DISC_CHECK.default_value
+    },
+    choices: FONT_LOCALES.as_ptr(),
+    choice_count: FONT_LOCALES.len(),
+    choice_labels: FONT_LOCALE_LABELS.as_ptr(),
+    description: abi::Bytes::from_static(b"Select the system font for localized QLIE text."),
+    ..QLIE_DISC_CHECK
+};
+const QLIE_CONFIGURATION: &[abi::ConfigField] = &[
+    AUDIO_DEVICE, SIMULATION_STEPS, QLIE_DISC_CHECK, FONT_LOCALE,
+];
 
 fn configuration<const INDEX: usize>() -> &'static [abi::ConfigField] {
     if INDEX == 0 {
@@ -297,6 +322,10 @@ unsafe fn session_options<const INDEX: usize>(
         }
         match id {
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
+            "font_locale" => {
+                options.simplified_chinese =
+                    unsafe { entry.value.text.text(128) }.map_err(invalid)? == "zh-Hans";
+            }
             "headless_audio_device" => {
                 options.null_audio =
                     unsafe { entry.value.text.text(128) }.map_err(invalid)? == "nullaudiodevice";
