@@ -12122,6 +12122,9 @@ mod input_tests {
             crate::native_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(2, 2).unwrap();
+        let opcode = crate::native_vm::native_call::opcodes::GRAPH90_FILL_WINDOW_BACKING;
+        assert!(crate::native_vm::native_call::is_strictly_supported(opcode));
+        assert_eq!(crate::native_script::calls::known_call_arg_count(0x90, 0x8e), Some(2));
         let mut stack = vec![Value::Int(window), Value::Int(0x44112233)];
         call_graph(&mut api, 0x90, 0x8e, &mut stack).unwrap();
         assert!(stack.is_empty());

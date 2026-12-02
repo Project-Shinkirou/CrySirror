@@ -34,11 +34,13 @@ impl RuntimeTraceApi {
         if (group, id) == (0x90, 0x8e) {
             // Legacy Graph90:8E pops ARGB, then the window handle. The
             // original fills the backing bitmap without resetting text.
-            let stack = call.args_mut();
-            let argb = pop_int_value(stack).unwrap_or_default();
-            let window = pop_int_value(stack).unwrap_or_default();
-            return Some(self.fill_window_backing(window, argb)
-                .map(|_| crate::native_vm::Value::None));
+            return Some((|| {
+                let argb = call.pop_i32("argb")?;
+                let window = call.pop_i32("window")?;
+                call.require_consumed()?;
+                self.fill_window_backing(window, argb)?;
+                Ok(crate::native_vm::Value::None)
+            })());
         }
         if group != 0x92 {
             return None;
