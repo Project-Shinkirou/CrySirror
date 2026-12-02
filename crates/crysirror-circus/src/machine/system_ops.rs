@@ -1,7 +1,7 @@
 //! DC4PH native system command policy (40A2E0/4284B0). Shared engine services
 //! own windows, civil clock sampling, UI, resources, and optional remote I/O.
 use super::*;
-use crate::settings::{SETTINGS_BYTES, SystemData};
+use crate::settings::{DEFAULT_PROTAGONIST_NAMES, SETTINGS_BYTES, SystemData};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemRequest {
@@ -40,7 +40,6 @@ pub enum SystemRequest {
         page: i32,
     },
     Catalogue,
-    DefaultNames,
     HistoryNames,
     ResumePanel {mode:u8},
     RevealCursor,
@@ -99,7 +98,6 @@ pub enum SystemReply {
     },
     Cancelled,
     Catalogue(Vec<u16>),
-    DefaultNames([Vec<u8>;2]),
     HistoryNames(Vec<String>),
     Selection(text_ops::panel::PanelDeclarations),
     CharacterRow([i32; 12]),
@@ -1033,17 +1031,10 @@ impl Machine {
                         .native_flags
                         .insert(272085, i32::from(self.state.system_ops.edit_active));
                 }
-                51 if a[1]==1 => {
-                    let Some(reply)=host.system(SystemRequest::DefaultNames)? else{return Ok(Some(CommandResult::Retry))};
-                    let SystemReply::DefaultNames(defaults)=reply else{bail!("Circus default-name metadata reply")};
-                    let mut unchanged=true;
-                    for (name,default) in self.state.protagonist_names.iter().zip(defaults.iter()) {
-                        let (encoded,_,error)=encoding_rs::SHIFT_JIS.encode(name);
-                        ensure!(!error,"Circus protagonist name encoding");
-                        unchanged &= encoded.len()==4 && encoded.as_ref()==default.as_slice();
-                    }
-                    self.state.native_flags.insert(66516,i32::from(!unchanged));
-                    self.state.native_live.protagonist_difference(!unchanged);
+                51 if a[1] == 1 => {
+                    let different = self.state.protagonist_names != DEFAULT_PROTAGONIST_NAMES;
+                    self.state.native_flags.insert(66516, i32::from(different));
+                    self.state.native_live.protagonist_difference(different);
                 }
                 51 => {self.state.system_ops.panel_mode=6;return Ok(None)},
                 19 => return Ok(None),

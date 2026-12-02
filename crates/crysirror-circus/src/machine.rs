@@ -661,7 +661,7 @@ impl State {
             transition_color: None,
             native_flags: BTreeMap::from([(15632,1)]), //427E20 enables Ctrl skip by default.
             protagonist_names: [String::new(), String::new()], // sub_40EC50 zeroes these native name buffers.
-            configured_names: ["常坂".into(), "一登".into()],
+            configured_names: crate::settings::DEFAULT_PROTAGONIST_NAMES.map(String::from),
             animation_prefix: String::new(),
             callbacks: BTreeMap::new(),
             builder_offset: [0; 2],
@@ -1393,11 +1393,15 @@ impl Machine {
                 if a[0] == 0 {
                     self.state.bytes.retain(|key, _| *key >= 1100);
                 }
-                if self.state.configured_names[0].is_empty() {
-                    self.state.configured_names[0] = "常坂".into();
-                }
-                if self.state.configured_names[1].is_empty() {
-                    self.state.configured_names[1] = "一登".into();
+                for (name, default) in self
+                    .state
+                    .configured_names
+                    .iter_mut()
+                    .zip(crate::settings::DEFAULT_PROTAGONIST_NAMES)
+                {
+                    if name.is_empty() {
+                        *name = default.into();
+                    }
                 }
                 self.state.protagonist_names = self.state.configured_names.clone();
                 self.state

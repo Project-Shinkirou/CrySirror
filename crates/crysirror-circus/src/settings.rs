@@ -2,6 +2,7 @@
 //! Buffers contain only game values; file/device pointers never enter this type.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+pub(crate) const DEFAULT_PROTAGONIST_NAMES: [&str; 2] = ["常坂", "一登"];
 pub const SETTINGS_BYTES: usize = 0x4b80;
 pub const SYSTEM_BYTES: usize = SETTINGS_BYTES + 0x7f8;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,10 +36,10 @@ impl Default for SystemData {
             result.set_dword(index, value);
         }
         result
-            .set_name(184, "常坂")
+            .set_name(184, DEFAULT_PROTAGONIST_NAMES[0])
             .expect("bounded native default name");
         result
-            .set_name(200, "一登")
+            .set_name(200, DEFAULT_PROTAGONIST_NAMES[1])
             .expect("bounded native default name");
         for (index, value) in [(92, 0), (93, 5), (94, 2), (95, 4)] {
             result.set_dword(index, value);

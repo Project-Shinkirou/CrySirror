@@ -22,7 +22,6 @@ mod gestures;
 #[derive(Clone)]
 struct NativeMetadata {
     cloud:cloud_codec::CloudMetadata,
-    default_names: [Vec<u8>; 2],
     history_names:Vec<String>,
     save_crops: [[i16; 4]; 3],
     save_titles: Vec<(String, String)>,
@@ -753,12 +752,6 @@ impl Bridge<'_> {
                         }
                         characters.push(row);
                     }
-                    //40A2E0 compares inline constants, not DWORD pointers.
-                    //VM order is family/name at265288 then265268.
-                    let default_names = [
-                        pe.va_slice(0x48b934, 4)?.to_vec(),
-                        pe.va_slice(0x48b92c, 4)?.to_vec(),
-                    ];
                     let read_string = |address: u64| -> Result<String> {
                         let mut bytes = Vec::new();
                         for n in 0..260 {
@@ -807,7 +800,6 @@ impl Bridge<'_> {
                     Ok(NativeMetadata {
                         history_names,
                         cloud:cloud_codec::CloudMetadata::from_pe(&pe)?,
-                        default_names,
                         save_crops,
                         save_titles,
                         catalogue,
@@ -1192,9 +1184,6 @@ impl Bridge<'_> {
                 }
                 Ok(Some(SystemReply::Done))
             }
-            SystemRequest::DefaultNames => Ok(self
-                .system_metadata()?
-                .map(|metadata| SystemReply::DefaultNames(metadata.default_names))),
             SystemRequest::HistoryNames => Ok(self.system_metadata()?.map(|metadata|SystemReply::HistoryNames(metadata.history_names))),
             SystemRequest::Catalogue => Ok(self
                 .system_metadata()?
