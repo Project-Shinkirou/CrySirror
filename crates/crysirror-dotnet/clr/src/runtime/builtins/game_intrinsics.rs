@@ -69,6 +69,29 @@ pub(super) fn call(
         }
         return Err(denied().into());
     }
+    if matches!(
+        (key.type_name.as_str(), e.name.as_str()),
+        ("System.Array", "Empty")
+            | (
+                "System.Collections.IEnumerable" | "System.Collections.Generic.IEnumerable`1",
+                "GetEnumerator",
+            )
+            | ("System.Collections.Generic.IEnumerator`1", "get_Current")
+            | ("System.Collections.IEnumerator", "MoveNext" | "get_Current" | "Reset")
+            | ("System.IDisposable", "Dispose")
+    ) && let Some(result) = vm.array_completion_call(e, args)
+    {
+        return result;
+    }
+    if key.type_name == "System.Linq.Enumerable"
+        && e.name == "FirstOrDefault"
+        && !sig.has_this
+        && sig.generic_arity == 1
+        && e.method_args.len() == 1
+        && let Some(result) = vm.linq_call(e, args)
+    {
+        return result;
+    }
     if sig.generic_arity != 0 || !e.method_args.is_empty() {
         return Err(denied().into());
     }
@@ -78,6 +101,19 @@ pub(super) fn call(
     }
     // These families validate the declared owner, receiver, and overload. Their
     // child callbacks use the normal restricted method dispatcher.
+    if e.owner.is_builtin()
+        && (key.type_name == "System.Text.StringBuilder"
+            || (key.type_name == "System.String" && e.name == "Format"))
+    {
+        return vm.modern_call(e, args);
+    }
+    if e.name == "ToString"
+        && sig.has_this
+        && matches!(e.owner.token, 4..=13 | 24 | 25)
+        && let Some(result) = vm.numeric_types_call(e, args)
+    {
+        return result;
+    }
     if key.type_name == "System.Lazy`1" {
         return vm.lazy_value_call(e, args);
     }
@@ -215,6 +251,13 @@ pub(super) fn call(
             }
             vm.string_call(e, args, key)
         }
+        (
+            "System.Boolean" | "System.Char",
+            "ToString",
+            true,
+            [],
+            String,
+        ) => vm.scalar_call(e, args, key),
         ("System.Math" | "System.MathF", _, false, _, _) if pure_math_signature(key, sig) => {
             vm.math_call(e, args, key)
         }
