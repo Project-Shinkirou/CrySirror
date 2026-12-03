@@ -158,8 +158,6 @@ pub(super) struct EffectState {
     zoom_count: u8,
     #[serde(default)]
     immediate_stage_pc: Option<u32>,
-    #[serde(default)]
-    resource_stage_reset_waiting: bool,
     origin: [i32; 2],
     angles: [i32; 2],
     radial_ticks: i32,
@@ -184,7 +182,6 @@ impl Default for EffectState {
             zoom: None,
             zoom_count: 0,
             immediate_stage_pc: None,
-            resource_stage_reset_waiting: false,
             origin: [0; 2],
             angles: [0, 0],
             radial_ticks: 0,
@@ -485,35 +482,19 @@ impl Machine {
         Ok(true)
     }
     pub(crate) fn reset_resource_stage(&mut self, host: &mut dyn NativeHost) -> Result<bool> {
-        let mut active = false;
-        for object in [10, 20, 30, 40, 50] {
-            let record = self.state.native_live.object_record(object)?;
-            active |= f32::from_le_bytes(record[728..732].try_into().unwrap()) != 100.
-                || f32::from_le_bytes(record[28..32].try_into().unwrap()) != 1.
-                || u32::from_le_bytes(record[732..736].try_into().unwrap()) != 0;
-        }
-        if active && !self.state.effect_ops.resource_stage_reset_waiting {
-            self.state.effect_ops.pending.clear();
-            self.state.effect_ops.zoom_count = 0;
-            self.state.effect_ops.zoom = Some(StageOperation {
-                mode: 0,
-                selector: 255,
-                offset: [0, 0],
-                zoom: 100,
-                restore_scale: true,
-                restore_position: true,
-                apply_view: true,
-            });
-            if !self.prepare_effects_frame(host)? {
+        if !self.state.native_live.stage_zoom_idle()? {
+            let objects: Vec<_> = [0, 1]
+                .into_iter()
+                .chain([10, 20, 30, 40, 50].into_iter().flat_map(|base| base..base + 5))
+                .collect();
+            // A background replacement resets the viewport to its identity.
+            // A regular 100% zoom still fits the old texture to the canvas.
+            if !host.effect_control(&EffectRequest::FinishObjects {
+                objects: objects.clone(),
+            })? || !host.effect_control(&EffectRequest::ResetObjects { objects })?
+            {
                 return Ok(false);
             }
-            self.state.effect_ops.resource_stage_reset_waiting = true;
-        }
-        if self.state.effect_ops.resource_stage_reset_waiting {
-            if !host.effect_control(&EffectRequest::Finish)? {
-                return Ok(false);
-            }
-            self.state.effect_ops.resource_stage_reset_waiting = false;
         }
         self.state.effect_ops.pending.clear();
         self.state.effect_ops.zoom_count = 0;
