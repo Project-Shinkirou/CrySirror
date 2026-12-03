@@ -87,6 +87,23 @@ pub fn install(vm: &mut Runtime, identity: PlayerIdentity) -> PlayerClock {
         |_, _| Ok(Some(Value::I32(0))),
     );
 
+    // The embedded player runs with profiling disabled. A null marker
+    // keeps scoped managed instrumentation inert without native pointers.
+    vm.bind(
+        MethodKey::new(
+            "Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility",
+            "CreateMarker",
+            &[
+                "System.String",
+                "System.UInt16",
+                "Unity.Profiling.LowLevel.MarkerFlags",
+                "System.Int32",
+            ],
+            true,
+        ),
+        |_, _| Ok(Some(Value::NativeInt(0))),
+    );
+
     let clock = PlayerClock::default();
     let getters: &[(&str, fn(FrameTime) -> Value)] = &[
         ("get_frameCount", |t| Value::I32(t.frame_count)),
