@@ -19,7 +19,10 @@ use crysirror_dotnet::clr::{MethodHandle, ResourceLimits, Runtime, RuntimeConfig
 use crysirror_il2cpp::LoadedModule;
 use crysirror_tasks::{Cancellation, Task, TaskPool};
 use serde::Deserialize;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -233,13 +236,14 @@ struct Live {
     receiver_count: usize,
     startup_callbacks: usize,
     clock: PlayerClock,
+    focus: Arc<AtomicBool>,
     scripts: SceneScripts,
     started: u64,
     previous: u64,
     frame: i32,
 }
 impl Live {
-    fn start(boot: Boot, now: u64) -> Result<Self> {
+    fn start(boot: Boot, now: u64, focused: bool) -> Result<Self> {
         let (p, aot_callbacks, native_module) = match boot {
             Boot::Mono(p) => (p, 0, None),
             Boot::Il2cpp {
@@ -297,6 +301,7 @@ impl Live {
         crate::burst::install(&mut vm);
         crate::scene_utility::install(&mut vm, p.build_scenes);
         let clock = player_bindings::install(&mut vm, p.identity);
+        let focus = player_bindings::install_focus(&mut vm, focused);
         clock.publish(frame_time(0, 0, 0))?;
         let run = |vm: &mut Runtime, c: &Callback| {
             initialize(vm, c).with_context(|| {
@@ -326,13 +331,15 @@ impl Live {
             receiver_count: p.scene.behaviours.len(),
             startup_callbacks: p.callbacks.len() + aot_callbacks,
             clock,
+            focus,
             scripts,
             started: now,
             previous: now,
             frame: 0,
         })
     }
-    fn update(&mut self, now: u64) -> Result<String> {
+    fn update(&mut self, now: u64, focused: bool) -> Result<String> {
+        self.focus.store(focused, Ordering::Relaxed);
         self.frame = self.frame.wrapping_add(1);
         self.clock.publish(frame_time(
             self.frame,
@@ -388,15 +395,16 @@ impl Player {
             }
             State::Prepared(_) | State::Live(_) => {
                 let now = host.now_ms();
+                let focused = host.window_focused(self.client)?.unwrap_or(false);
                 if matches!(self.state, State::Prepared(_)) {
                     let State::Prepared(p) = std::mem::replace(&mut self.state, State::Failed)
                     else {
                         unreachable!()
                     };
-                    self.state = State::Live(Live::start(p, now)?);
+                    self.state = State::Live(Live::start(p, now, focused)?);
                 }
                 if let State::Live(live) = &mut self.state {
-                    let output = live.update(now)?;
+                    let output = live.update(now, focused)?;
                     for line in output.lines() {
                         host.append_log(self.client, line)?;
                     }

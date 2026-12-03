@@ -216,6 +216,7 @@ fn native_name(id: i32) -> Option<&'static str> {
 #[derive(Default)]
 struct Live {
     loaded: HashMap<PPtr, RootedObject>,
+    created: Vec<RootedObject>,
     loading: HashSet<PPtr>,
     constructing: HashSet<ObjectRef>,
 }
@@ -259,6 +260,42 @@ fn resource_field(vm: &mut Runtime, field: &FieldHandle, r: &mut Reader<'_>) -> 
     field_value(vm, field, r)
 }
 
+fn construct_scriptable(
+    vm: &mut Runtime,
+    ty: &TypeHandle,
+    live: &Mutex<Live>,
+) -> Result<RootedObject> {
+    let base = managed_type(vm, "UnityEngine.ScriptableObject", None)?;
+    ensure!(derives(vm, ty, &base)?, "type is not a Unity ScriptableObject");
+    let object = vm.new_object(ty)?;
+    let root = vm.root(object)?;
+    let ctor = message(vm, ty, ".ctor")?.context("missing ScriptableObject constructor")?;
+    state(live)?.constructing.insert(object);
+    let result = vm.invoke(ctor, &[Value::Object(object)]);
+    state(live)?.constructing.remove(&object);
+    result.context("ScriptableObject constructor")?;
+    Ok(root)
+}
+
+fn enable_scriptable(vm: &mut Runtime, ty: &TypeHandle, object: ObjectRef) -> Result<()> {
+    for name in ["Awake", "OnEnable"] {
+        if let Some(method) = message(vm, ty, name)? {
+            vm.invoke(method, &[Value::Object(object)])?;
+        }
+    }
+    Ok(())
+}
+
+fn reflected_type(vm: &Runtime, value: &Value) -> crysirror_dotnet::clr::Result<TypeHandle> {
+    match vm.heap.get(value.as_object()?)? {
+        ObjectData::Reflection {
+            target: RuntimeToken::Type(ty),
+            ..
+        } => Ok(ty.clone()),
+        _ => Err(Error::InvalidProgram("Unity API expected System.Type".into())),
+    }
+}
+
 fn materialize(
     vm: &mut Runtime,
     s: &ScriptAsset,
@@ -277,19 +314,8 @@ fn materialize(
         );
     }
     let result = (|| -> Result<RootedObject> {
-        let base = managed_type(vm, "UnityEngine.ScriptableObject", None)?;
-        ensure!(
-            derives(vm, ty, &base)?,
-            "resource class {} is not a ScriptableObject",
-            s.class
-        );
-        let object = vm.new_object(ty)?;
-        let root = vm.root(object)?;
-        let ctor = message(vm, ty, ".ctor")?.context("missing ScriptableObject constructor")?;
-        state(live)?.constructing.insert(object);
-        let ctor_result = vm.invoke(ctor, &[Value::Object(object)]);
-        state(live)?.constructing.remove(&object);
-        ctor_result.context("asset constructor")?;
+        let root = construct_scriptable(vm, ty, live)?;
+        let object = root.object();
         let mut r = Reader::new(&s.fields);
         for field in serialized_field_handles(vm, ty)? {
             let a = vm.assembly(field.assembly)?;
@@ -319,11 +345,7 @@ fn materialize(
                 )
             }
         }
-        for name in ["Awake", "OnEnable"] {
-            if let Some(method) = message(vm, ty, name)? {
-                vm.invoke(method, &[Value::Object(object)])?;
-            }
-        }
+        enable_scriptable(vm, ty, object)?;
         Ok(root)
     })();
     let mut state = state(live)?;
@@ -422,6 +444,73 @@ pub fn install(vm: &mut Runtime, resources: PlayerResources) {
     let resource_state = live.clone();
     vm.bind(
         MethodKey::new(
+            "UnityEngine.ResourcesAPIInternal",
+            "FindObjectsOfTypeAll",
+            &["System.Type"],
+            true,
+        ),
+        move |vm, args| {
+            let requested = reflected_type(vm, &args[0])?;
+            let mut find = || -> Result<Value> {
+                let base = managed_type(vm, "UnityEngine.ScriptableObject", None)?;
+                ensure!(derives(vm, &requested, &base)?, "unsupported Unity object search type");
+                let element_type = managed_type(vm, "UnityEngine.Object", None)?;
+                let objects = {
+                    let state = state(&resource_state)?;
+                    state.loaded.values().chain(&state.created)
+                        .map(RootedObject::object)
+                        .collect::<Vec<_>>()
+                };
+                let mut matches = Vec::new();
+                for id in objects {
+                    let ObjectData::Instance { ty, .. } = vm.heap.get(id)? else {
+                        continue;
+                    };
+                    let ty = ty.clone();
+                    if derives(vm, &ty, &requested)? {
+                        matches.push(id);
+                    }
+                }
+                matches.sort_unstable_by_key(|id| id.slot);
+                let array = vm.heap.allocate(ObjectData::Array {
+                    element_type,
+                    lengths: vec![matches.len()],
+                    lower_bounds: vec![0],
+                    elements: matches.into_iter().map(Value::Object).collect(),
+                })?;
+                Ok(Value::Object(array))
+            };
+            find().map(Some).map_err(|e| Error::Unsupported(format!("{e:#}")))
+        },
+    );
+    let resource_state = live.clone();
+    vm.bind(
+        MethodKey::new(
+            "UnityEngine.ScriptableObject",
+            "CreateScriptableObjectInstanceFromType",
+            &["System.Type", "System.Boolean"],
+            true,
+        ),
+        move |vm, args| {
+            let ty = reflected_type(vm, &args[0])?;
+            if args[1].as_i32()? == 0 {
+                return Err(Error::Unsupported(
+                    "creating a Unity ScriptableObject without defaults".into(),
+                ));
+            }
+            let mut create = || -> Result<Value> {
+                let root = construct_scriptable(vm, &ty, &resource_state)?;
+                let object = root.object();
+                enable_scriptable(vm, &ty, object)?;
+                state(&resource_state)?.created.push(root);
+                Ok(Value::Object(object))
+            };
+            create().map(Some).map_err(|e| Error::Unsupported(format!("{e:#}")))
+        },
+    );
+    let resource_state = live;
+    vm.bind(
+        MethodKey::new(
             "UnityEngine.Resources",
             "Load",
             &["System.String", "System.Type"],
@@ -430,16 +519,7 @@ pub fn install(vm: &mut Runtime, resources: PlayerResources) {
         move |vm, args| {
             let path = String::from_utf16(&vm.string_value(&args[0])?)
                 .map_err(|_| Error::InvalidProgram("invalid Unity resource path string".into()))?;
-            let ObjectData::Reflection {
-                target: RuntimeToken::Type(ty),
-                ..
-            } = vm.heap.get(args[1].as_object()?)?
-            else {
-                return Err(Error::InvalidProgram(
-                    "Resources.Load expected System.Type".into(),
-                ));
-            };
-            let ty = ty.clone();
+            let ty = reflected_type(vm, &args[1])?;
             resources
                 .load(vm, &path, &ty, &resource_state)
                 .map(Some)

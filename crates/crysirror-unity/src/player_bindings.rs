@@ -3,7 +3,10 @@
 //! The player owns the clock and publishes one snapshot for each callback phase.
 use anyhow::{Context, Result, ensure};
 use crysirror_dotnet::clr::{Error, Runtime, Value, runtime::MethodKey};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub struct PlayerIdentity {
     pub company_name: String,
@@ -128,6 +131,17 @@ pub fn install(vm: &mut Runtime, identity: PlayerIdentity) -> PlayerClock {
         );
     }
     clock
+}
+
+/// Keep the managed focus getter tied to the host's window observation.
+pub fn install_focus(vm: &mut Runtime, focused: bool) -> Arc<AtomicBool> {
+    let focus = Arc::new(AtomicBool::new(focused));
+    let observed = Arc::clone(&focus);
+    vm.bind(
+        MethodKey::new("UnityEngine.Application", "get_isFocused", &[], true),
+        move |_, _| Ok(Some(Value::I32(i32::from(observed.load(Ordering::Relaxed))))),
+    );
+    focus
 }
 
 /// The logical game render target, shared by window presentation and headless capture.
