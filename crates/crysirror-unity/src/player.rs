@@ -303,7 +303,7 @@ impl Live {
         crate::scene_utility::install(&mut vm, p.build_scenes);
         let clock = player_bindings::install(&mut vm, p.identity);
         let focus = player_bindings::install_focus(&mut vm, focused);
-        let input_discovery = player_bindings::install_input_discovery(&mut vm);
+        let input_discovery = player_bindings::install_input_discovery(&mut vm, &clock);
         clock.publish(frame_time(0, 0, 0))?;
         let run = |vm: &mut Runtime, c: &Callback| {
             initialize(vm, c).with_context(|| {

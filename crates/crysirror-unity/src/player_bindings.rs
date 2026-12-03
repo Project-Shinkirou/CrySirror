@@ -113,6 +113,8 @@ pub fn install(vm: &mut Runtime, identity: PlayerIdentity) -> PlayerClock {
         ("get_time", |t| Value::F32(t.time as f32)),
         ("get_deltaTime", |t| Value::F32(t.delta_time)),
         ("get_unscaledTime", |t| Value::F32(t.unscaled_time as f32)),
+        ("get_realtimeSinceStartup", |t| Value::F32(t.unscaled_time as f32)),
+        ("get_realtimeSinceStartupAsDouble", |t| Value::F64(t.unscaled_time)),
         ("get_unscaledDeltaTime", |t| {
             Value::F32(t.unscaled_delta_time)
         }),
@@ -173,7 +175,10 @@ impl InputDiscovery {
     }
 }
 
-pub(crate) fn install_input_discovery(vm: &mut Runtime) -> Option<InputDiscovery> {
+pub(crate) fn install_input_discovery(
+    vm: &mut Runtime,
+    clock: &PlayerClock,
+) -> Option<InputDiscovery> {
     let assembly = vm
         .assemblies()
         .find(|(id, assembly)| {
@@ -194,6 +199,32 @@ pub(crate) fn install_input_discovery(vm: &mut Runtime) -> Option<InputDiscovery
             requested.store(args[0].as_i32()? != 0, Ordering::Relaxed);
             Ok(None)
         },
+    );
+    // Keyboard and mouse are supplied by the host. Only polled hardware uses
+    // Unity's requested device polling frequency.
+    vm.bind(
+        MethodKey::new(INPUT_SYSTEM, "SetPollingFrequency", &["System.Single"], true),
+        |_, args| {
+            if !matches!(args, [Value::F32(hertz)] if hertz.is_finite() && *hertz > 0.0) {
+                return Err(Error::Host("Unity input polling frequency must be positive".into()));
+            }
+            Ok(None)
+        },
+    );
+    let clock = clock.clone();
+    vm.bind(
+        MethodKey::new(INPUT_SYSTEM, "get_currentTime", &[], true),
+        move |_, _| Ok(Some(Value::F64(clock.sample()?.unscaled_time))),
+    );
+    // Both input timestamps and Time.realtimeSinceStartup use the player clock.
+    vm.bind(
+        MethodKey::new(
+            INPUT_SYSTEM,
+            "get_currentTimeOffsetToRealtimeSinceStartup",
+            &[],
+            true,
+        ),
+        |_, _| Ok(Some(Value::F64(0.0))),
     );
     Some(InputDiscovery {
         enabled,
