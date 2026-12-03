@@ -401,7 +401,11 @@ impl ImageEffect {
     /// Maximum output pixels given the operation's working set and per-pixel cost.
     pub fn pixel_limit(&self) -> u64 {
         match self {
-            Self::LumaLookup { .. } | Self::RgbLookup { .. } => crate::MAX_DECODED_BYTES as u64 / 4,
+            Self::LumaLookup { .. }
+            | Self::RgbLookup { .. }
+            | Self::IntegerColorMatrix { .. }
+            | Self::IntegerColorModulation { .. }
+            | Self::RgbaColorMatrix { .. } => crate::MAX_DECODED_BYTES as u64 / 4,
             Self::BoxBlurClamped { spec } => spec.pixel_limit(),
             _ => MAX_EFFECT_PIXELS,
         }
