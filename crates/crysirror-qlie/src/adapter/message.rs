@@ -5,7 +5,7 @@ use crysirror_core::image_processing::GlyphCoverageQuality;
 use crysirror_scene::layer::{
     GlyphOutline, GlyphOutlineKernel, GlyphShadow, LayerSpec, PositionedGlyph, PositionedGlyphStyle,
 };
-use crysirror_text::grid::{layout_cells_with_breaks, CellCursor, CellLayoutOptions};
+use crysirror_text::grid::{layout_cells_with_width, CellCursor, CellLayoutOptions};
 //5051A4 ->4FF2B4 builds the original sixteen face/style passes. The
 //eight radius-one neighbours plus four radius-two cardinals are exactly
 //the shared integer Disk2 kernel, rather than a square radius-two border.
@@ -187,7 +187,7 @@ fn integer(a: &[Value], i: usize, default: i32) -> Result<i32> {
         .map(|v| v.unwrap_or(default))
 }
 fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()> {
-    let size = message.style.size[1];
+    let [width, size] = message.style.size;
     let options = CellLayoutOptions {
         bounds: [
             (message.area[2] - message.area[0] - message.margin[0] * 2).clamp(1, 32767),
@@ -197,7 +197,7 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
         spacing: message.style.pitch,
         half_width: true,
         half_spacing: false,
-        hanging: message.kinsoku_length.max(0).saturating_mul(size / 2),
+        hanging: message.kinsoku_length.max(0).saturating_mul(width / 2),
         forbidden_line_start: message.kinsoku_begin.clone(),
         indent_pairs: if message.indent_enabled {
             message
@@ -218,11 +218,12 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
     let mut remaining = text;
     while !remaining.is_empty() {
         let cursor = message.cursor.clone();
-        let layout = layout_cells_with_breaks(
+        let layout = layout_cells_with_width(
             remaining,
             &options,
             &mut message.cursor,
             &message.kinsoku_end,
+            width,
         )
         .with_context(|| format!("QLIE message layout {remaining:?} at {cursor:?}"))?;
         for glyph in layout.glyphs {
@@ -255,7 +256,9 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
         }
         remaining = &remaining[layout.consumed..];
         if !remaining.is_empty() {
-            ensure!(message.auto_scroll, "QLIE message text area overflow");
+            if !message.auto_scroll {
+                break;
+            }
             let shift = (size + message.style.pitch[1]).max(1);
             for g in &mut message.glyphs {
                 g.baseline[1] -= shift as f32;

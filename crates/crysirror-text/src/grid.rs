@@ -241,7 +241,18 @@ pub fn layout_cells_with_breaks(
     cursor: &mut CellCursor,
     forbidden_line_end: &str,
 ) -> Result<CellLayout> {
-    layout_cells_impl(text, options, cursor, forbidden_line_end, false)
+    layout_cells_with_width(text, options, cursor, forbidden_line_end, options.size)
+}
+
+/// Place fixed cells with independent width and line height.
+pub fn layout_cells_with_width(
+    text: &str,
+    options: &CellLayoutOptions,
+    cursor: &mut CellCursor,
+    forbidden_line_end: &str,
+    width: i32,
+) -> Result<CellLayout> {
+    layout_cells_impl(text, options, cursor, forbidden_line_end, width, false)
 }
 
 /// Append fixed cells, returning to the first row when the vertical cursor
@@ -255,7 +266,7 @@ pub fn layout_cells_cyclic(
     cursor: &mut CellCursor,
     forbidden_line_end: &str,
 ) -> Result<CellLayout> {
-    layout_cells_impl(text, options, cursor, forbidden_line_end, true)
+    layout_cells_impl(text, options, cursor, forbidden_line_end, options.size, true)
 }
 
 fn layout_cells_impl(
@@ -263,8 +274,10 @@ fn layout_cells_impl(
     options: &CellLayoutOptions,
     cursor: &mut CellCursor,
     forbidden_line_end: &str,
+    width: i32,
     cyclic: bool,
 ) -> Result<CellLayout> {
+    ensure!((1..=512).contains(&width), "cell layout width");
     ensure!(
         forbidden_line_end.len() <= 4096,
         "cell line-end policy limit"
@@ -326,15 +339,15 @@ fn layout_cells_impl(
             .iter()
             .find(|(c, _)| *c == character)
             .map(|(_, w)| *w);
-        let cell = if let Some(width) = explicit {
-            width
+        let cell = if let Some(cell_width) = explicit {
+            cell_width
         } else if half {
-            (options.size / 2).max(1)
+            (width / 2).max(1)
         } else {
-            options.size
+            width
         };
         let advance = if explicit.is_none() && half && options.half_spacing {
-            (options.size + options.spacing[0]) / 2
+            (width + options.spacing[0]) / 2
         } else {
             cell + options.spacing[0]
         };
@@ -351,9 +364,9 @@ fn layout_cells_impl(
                 let next_half = options.half_width
                     && (next_character.is_ascii() || ('｡'..='ﾟ').contains(next_character));
                 let next_advance = if next_half {
-                    (options.size / 2).max(1)
+                    (width / 2).max(1)
                 } else {
-                    options.size
+                    width
                 } + options.spacing[0];
                 next.saturating_add(next_advance) > options.bounds[0]
             });
