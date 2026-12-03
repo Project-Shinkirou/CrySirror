@@ -233,6 +233,8 @@ pub(super) fn call(
         | ("System.String", "get_Chars", true, [I4], Char)
         | ("System.String", "Substring", true, [I4] | [I4, I4], String)
         | ("System.String", "op_Equality" | "op_Inequality", false, [String, String], Bool)
+        | ("System.String", "IsNullOrEmpty", false, [String], Bool)
+        | ("System.String", "Intern" | "IsInterned", false, [String], String)
         | (
             "System.String",
             "Concat",
