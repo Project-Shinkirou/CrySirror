@@ -1,0 +1,10 @@
+{
+  "adapter_branch": "codex/shinkiemu-all-engines",
+  "release_sequence": 1,
+  "upstream_identity": {
+    "repo": "https://github.com/xmoezzz/CrySirror",
+    "ref_kind": "branch",
+    "ref_name": "main",
+    "commit": "f15fe4f1d84a921350b6ede15b718c940c54f922"
+  }
+}

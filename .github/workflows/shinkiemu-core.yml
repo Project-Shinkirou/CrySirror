@@ -1,0 +1,25 @@
+name: Build CrySirror for ShinkiEMU
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload the staged package as a CI artifact
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@ed344e07b3e4a29cbaca168a135050327300060a
+    with:
+      corekit-rev: ed344e07b3e4a29cbaca168a135050327300060a
+      runner: windows-2022
+      target: x86_64-pc-windows-msvc
+      mode: standalone
+      plugin-id: CrySirror
+      producer: crysirror-shinkiemu
+      attribution: .shinki/attribution.json
+      upload: ${{ inputs.upload }}
