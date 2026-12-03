@@ -57,6 +57,7 @@ pub(super) fn call(
         (
             "System.Type",
             "get_IsNested"
+            | "get_IsAbstract"
             | "get_IsGenericParameter"
             | "get_IsGenericType"
             | "get_IsGenericTypeDefinition"
