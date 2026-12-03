@@ -3,7 +3,7 @@
 use crate::{
     SerializedFile, class_id, classes,
     managed_runtime::load_player_domain,
-    player_bindings::{self, FrameTime, PlayerClock, PlayerIdentity},
+    player_bindings::{self, FrameTime, InputDiscovery, PlayerClock, PlayerIdentity},
     player_init::{self, Callback},
     player_scene::{SceneScripts, StartupScene},
 };
@@ -237,6 +237,7 @@ struct Live {
     startup_callbacks: usize,
     clock: PlayerClock,
     focus: Arc<AtomicBool>,
+    input_discovery: Option<InputDiscovery>,
     scripts: SceneScripts,
     started: u64,
     previous: u64,
@@ -302,6 +303,7 @@ impl Live {
         crate::scene_utility::install(&mut vm, p.build_scenes);
         let clock = player_bindings::install(&mut vm, p.identity);
         let focus = player_bindings::install_focus(&mut vm, focused);
+        let input_discovery = player_bindings::install_input_discovery(&mut vm);
         clock.publish(frame_time(0, 0, 0))?;
         let run = |vm: &mut Runtime, c: &Callback| {
             initialize(vm, c).with_context(|| {
@@ -332,6 +334,7 @@ impl Live {
             startup_callbacks: p.callbacks.len() + aot_callbacks,
             clock,
             focus,
+            input_discovery,
             scripts,
             started: now,
             previous: now,
@@ -348,6 +351,9 @@ impl Live {
         ))?;
         self.previous = now;
         let mut vm = self.domain.lock()?;
+        if let Some(discovery) = &mut self.input_discovery {
+            discovery.publish(&mut vm)?;
+        }
         self.scripts.start_and_update(&mut vm)?;
         Ok(vm.take_output())
     }

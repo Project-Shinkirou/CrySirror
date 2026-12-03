@@ -144,6 +144,64 @@ pub fn install_focus(vm: &mut Runtime, focused: bool) -> Arc<AtomicBool> {
     focus
 }
 
+const INPUT_SYSTEM: &str = "UnityEngineInternal.Input.NativeInputSystem";
+const DESKTOP_INPUT_DEVICES: &[&str] = &["Keyboard", "Mouse"];
+
+pub(crate) struct InputDiscovery {
+    enabled: Arc<AtomicBool>,
+    assembly: usize,
+    next_device: usize,
+}
+
+impl InputDiscovery {
+    pub(crate) fn publish(&mut self, vm: &mut Runtime) -> Result<()> {
+        while self.enabled.load(Ordering::Relaxed)
+            && let Some(device) = DESKTOP_INPUT_DEVICES.get(self.next_device)
+        {
+            let descriptor = serde_json::json!({"type": device}).to_string();
+            let descriptor = Value::Object(vm.string(&descriptor)?);
+            let id = i32::try_from(self.next_device + 1)?;
+            vm.invoke_static(
+                self.assembly,
+                INPUT_SYSTEM,
+                "NotifyDeviceDiscovered",
+                &[Value::I32(id), descriptor],
+            )?;
+            self.next_device += 1;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn install_input_discovery(vm: &mut Runtime) -> Option<InputDiscovery> {
+    let assembly = vm
+        .assemblies()
+        .find(|(id, assembly)| {
+            assembly.name == "UnityEngine.InputModule"
+                && vm.find_type(*id, INPUT_SYSTEM).is_ok()
+        })?
+        .0;
+    let enabled = Arc::new(AtomicBool::new(false));
+    let requested = Arc::clone(&enabled);
+    vm.bind(
+        MethodKey::new(
+            INPUT_SYSTEM,
+            "set_hasDeviceDiscoveredCallback",
+            &["System.Boolean"],
+            true,
+        ),
+        move |_, args| {
+            requested.store(args[0].as_i32()? != 0, Ordering::Relaxed);
+            Ok(None)
+        },
+    );
+    Some(InputDiscovery {
+        enabled,
+        assembly,
+        next_device: 0,
+    })
+}
+
 /// The logical game render target, shared by window presentation and headless capture.
 pub fn install_screen(vm: &mut Runtime, canvas: [u32; 2]) -> Result<()> {
     for (getter, extent) in [("get_width", canvas[0]), ("get_height", canvas[1])] {
