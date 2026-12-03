@@ -513,6 +513,12 @@ impl QlieVm {
                 || saved.properties.contains_key("save/message_created");
             let camera = matches!(saved.kind.as_str(), "cam" | "camex");
             layer_states.insert(id.clone(), (saved.layer, saved.overlay));
+            // Preserve the sampled animation when this session's clock is younger
+            // than the saved object. A backwards clock would restart its tracks.
+            let (started, offset) = match saved.animation_clocks.get(&resources::ROOT_BUNDLE_ID) {
+                Some(clock) if saved.age > game_now => (game_now, clock.playback_time()),
+                _ => (game_now.saturating_sub(saved.age), saved.offset),
+            };
             let o = Object {
                 thread: ThreadKind::Game,
                 kind: saved.kind,
@@ -527,8 +533,8 @@ impl QlieVm {
                 regex_rules: rules.remove(&id).unwrap_or_default(),
                 asset: saved.asset,
                 motion: saved.motion,
-                started: game_now.saturating_sub(saved.age),
-                offset: saved.offset,
+                started,
+                offset,
                 gain: saved.gain,
                 skip_flags,
                 jump_targets: saved.jump_targets,

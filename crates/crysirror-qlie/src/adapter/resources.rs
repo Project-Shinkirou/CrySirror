@@ -153,9 +153,12 @@ pub(super) fn load(
         cancel,
         0,
         &mut slots,
-        usize::MAX,
+        ROOT_BUNDLE_ID,
     )?))
 }
+
+pub(super) const ROOT_BUNDLE_ID: usize = usize::MAX;
+
 fn bundle(
     input: Arc<[u8]>,
     client: ClientId,

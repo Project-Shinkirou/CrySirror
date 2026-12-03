@@ -94,6 +94,10 @@ pub(super) struct Frame {
 /// enable); a motion has at most 255 tracks.
 pub(super) const TRACK_SLOTS: usize = 256;
 impl Clock {
+    pub(super) fn playback_time(&self) -> u64 {
+        self.input
+    }
+
     /// Observe an already initialized paused reader without re-evaluating
     /// control events, audio gates or random branches on an unchanged clock.
     pub(super) fn frozen_frame(&self, requested_motion: usize) -> Option<Frame> {
