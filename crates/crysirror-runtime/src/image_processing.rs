@@ -21,7 +21,7 @@ pub(crate) mod spectrum;
 const BUDGET: usize = 1024 * 1024 * 1024;
 /// Resource decoding/composition has a separate bounded budget from expensive
 /// image effects. Native sprite sheets routinely exceed a4MP effect target.
-const MAX_RESOURCE_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_RESOURCE_PIXELS: u64 = crysirror_image::MAX_SURFACE_BYTES as u64 / 4;
 // Bounded scanline maps need more than64KiB even for a native600-row canvas.
 // Rectangle counts and total pixel writes retain their independent limits.
 const MAX_EFFECT_SPEC_BYTES: usize = 256 * 1024;

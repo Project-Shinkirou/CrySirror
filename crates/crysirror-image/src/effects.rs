@@ -405,7 +405,7 @@ impl ImageEffect {
             | Self::RgbLookup { .. }
             | Self::IntegerColorMatrix { .. }
             | Self::IntegerColorModulation { .. }
-            | Self::RgbaColorMatrix { .. } => crate::MAX_DECODED_BYTES as u64 / 4,
+            | Self::RgbaColorMatrix { .. } => crate::MAX_SURFACE_BYTES as u64 / 4,
             Self::BoxBlurClamped { spec } => spec.pixel_limit(),
             _ => MAX_EFFECT_PIXELS,
         }

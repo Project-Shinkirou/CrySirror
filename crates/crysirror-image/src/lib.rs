@@ -22,7 +22,10 @@ mod formats;
 mod standard_encoding;
 pub use formats::{ImageDecodeContext, ImageFormat, ImageSource};
 
+/// Default codec budget for encoded inputs and format-specific working storage.
 pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+/// Shared RGBA storage may outgrow its encoded input, including 24-bit BMPs.
+pub const MAX_SURFACE_BYTES: usize = 128 * 1024 * 1024;
 pub mod nvsg;
 pub mod sqz;
 pub mod padding;
@@ -35,7 +38,7 @@ pub mod layer_ex;
 pub mod resample_byte256;
 pub mod resample_byte255;
 /// Longest decoded image edge. Original sprite sheets exceed 8192 (Little
-/// Busters! `EF_RPW_RP08.g00` is 1200x12000); `MAX_DECODED_BYTES` bounds memory
+/// Busters! `EF_RPW_RP08.g00` is 1200x12000); `MAX_SURFACE_BYTES` bounds memory
 /// and the renderer validates uploads against the actual device limit.
 pub const MAX_IMAGE_DIMENSION: u32 = 16384;
 pub fn rgba_len(width: u32, height: u32) -> Result<usize> {
@@ -45,8 +48,9 @@ pub fn rgba_len(width: u32, height: u32) -> Result<usize> {
     );
     let n = u64::from(width) * u64::from(height) * 4;
     ensure!(
-        n <= MAX_DECODED_BYTES as u64,
-        "decoded image exceeds 64 MiB"
+        n <= MAX_SURFACE_BYTES as u64,
+        "decoded image exceeds {} MiB",
+        MAX_SURFACE_BYTES / (1024 * 1024)
     );
     Ok(n as usize)
 }
@@ -216,7 +220,7 @@ pub fn decode_standard(bytes: &[u8]) -> Result<ImageSurface> {
     let mut limits = image::io::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
+    limits.max_alloc = Some(MAX_SURFACE_BYTES as u64);
     reader.limits(limits);
     let image = reader.decode()?.to_rgba8();
     let surface = ImageSurface {
