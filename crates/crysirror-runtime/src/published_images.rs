@@ -113,10 +113,7 @@ impl PublishedImages {
         }
         let size = resource.size();
         let rgba = resource.rgba();
-        if !(1..=8192).contains(&size[0])
-            || !(1..=8192).contains(&size[1])
-            || rgba.len() as u64 != u64::from(size[0]) * u64::from(size[1]) * 4
-        {
+        if crysirror_image::rgba_len(size[0], size[1]).ok() != Some(rgba.len()) {
             return Err(Error::Invalid("published image geometry/layout"));
         }
         let opaque = resource.opaque();
