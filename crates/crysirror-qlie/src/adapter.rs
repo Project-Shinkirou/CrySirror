@@ -500,6 +500,11 @@ impl QlieVm {
             .cloned()
             .unwrap_or_default();
         let result = (|| {
+            if self.system_request.as_ref().is_some_and(thread::Callback::is_engine_reset) {
+                let callback = self.system_request.take().unwrap();
+                self.reset_engine(h, &mut m, &callback.label, &callback.file)?;
+                return Ok(VmYield::BudgetExhausted);
+            }
             if m.executed >= self.next_object_collection && m.object_types.len() > 256 {
                 self.collect_objects(h, &mut m)?;
                 self.next_object_collection = m.executed.saturating_add(16384);
@@ -554,11 +559,7 @@ impl QlieVm {
                         None
                     }
                 } else if let Some(callback) = self.system_request.take() {
-                    if callback.action == "engine_reset" {
-                        self.reset_engine(h, &mut m, &callback.label, &callback.file)?;
-                    } else {
-                        self.dispatch_system_request(h, &mut m, callback)?;
-                    }
+                    self.dispatch_system_request(h, &mut m, callback)?;
                     None
                 } else if let Some(callback) = self.key_callback(&m)? {
                     Some(callback)
@@ -631,6 +632,10 @@ impl QlieVm {
                     m.frame.pc += 1;
                 }
                 m.executed += 1;
+                // The reset replaces the reader at the next input pass.
+                if self.system_request.as_ref().is_some_and(thread::Callback::is_engine_reset) {
+                    return Ok(VmYield::BudgetExhausted);
+                }
                 if self.wait.is_some() {
                     return Ok(match self.wait {
                         Some(Wait::Clock(t) | Wait::FixedClock(t)) => {
@@ -1228,53 +1233,50 @@ impl QlieVm {
             }
             "fmt" => {
                 let mut output = String::new();
-                let mut i = 0;
-                while i < a.len() {
-                    let format = m.eval(&a[i])?.text();
-                    i += 1;
-                    let chars = format.chars().collect::<Vec<_>>();
-                    let mut at = 0;
-                    while at < chars.len() {
-                        if chars[at] == '%' && at + 1 < chars.len() {
-                            if chars[at + 1] == '%' {
-                                output.push('%');
-                                at += 2;
-                                continue;
-                            }
-                            let start = at;
-                            at += 1;
-                            while at < chars.len() && !chars[at].is_ascii_alphabetic() {
-                                at += 1;
-                            }
-                            ensure!(at < chars.len() && i < a.len(), "QLIE format arguments");
-                            let spec = chars[start..=at].iter().collect::<String>();
-                            let value = m.eval(&a[i])?;
-                            i += 1;
-                            use crysirror_text::printf32::{
-                                Printf32Argument, format_printf32_bytes,
-                            };
-                            let text = value.text();
-                            let argument = if chars[at] == 's' {
-                                ensure!(
-                                    spec == "%s",
-                                    "QLIE Unicode string field formatting profile is not installed"
-                                );
-                                Printf32Argument::Bytes(text.as_bytes())
-                            } else {
-                                Printf32Argument::Word(value.integer()? as u32)
-                            };
-                            let formatted = format_printf32_bytes(
-                                spec.as_bytes(),
-                                &[argument],
-                                1024 * 1024 - output.len(),
-                            )?;
-                            output += &String::from_utf8(formatted.bytes)
-                                .context("QLIE formatted Unicode output")?;
-                            at += 1;
-                        } else {
-                            output.push(chars[at]);
-                            at += 1
+                let format = m.eval(a.first().context("QLIE format string")?)?.text();
+                let mut i = 1;
+                let chars = format.chars().collect::<Vec<_>>();
+                let mut at = 0;
+                while at < chars.len() {
+                    if chars[at] == '%' && at + 1 < chars.len() {
+                        if chars[at + 1] == '%' {
+                            output.push('%');
+                            at += 2;
+                            continue;
                         }
+                        let start = at;
+                        at += 1;
+                        while at < chars.len() && !chars[at].is_ascii_alphabetic() {
+                            at += 1;
+                        }
+                        ensure!(at < chars.len() && i < a.len(), "QLIE format arguments");
+                        let spec = chars[start..=at].iter().collect::<String>();
+                        let value = m.eval(&a[i])?;
+                        i += 1;
+                        use crysirror_text::printf32::{
+                            Printf32Argument, format_printf32_bytes,
+                        };
+                        let text = value.text();
+                        let argument = if chars[at] == 's' {
+                            ensure!(
+                                spec == "%s",
+                                "QLIE Unicode string field formatting profile is not installed"
+                            );
+                            Printf32Argument::Bytes(text.as_bytes())
+                        } else {
+                            Printf32Argument::Word(value.integer()? as u32)
+                        };
+                        let formatted = format_printf32_bytes(
+                            spec.as_bytes(),
+                            &[argument],
+                            1024 * 1024 - output.len(),
+                        )?;
+                        output += &String::from_utf8(formatted.bytes)
+                            .context("QLIE formatted Unicode output")?;
+                        at += 1;
+                    } else {
+                        output.push(chars[at]);
+                        at += 1
                     }
                 }
                 m.result_text(0, output);

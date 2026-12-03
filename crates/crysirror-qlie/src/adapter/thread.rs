@@ -145,6 +145,10 @@ impl Callback {
             _ => 0,
         }
     }
+    pub(super) fn is_engine_reset(&self) -> bool {
+        self.action == "engine_reset"
+    }
+
     pub(super) fn has_entry(&self) -> bool {
         !self.label.is_empty()
             || self.default_label().is_some()
