@@ -80,6 +80,7 @@ impl Bridge<'_> {
         let handle=if let Some((expected,expected_steps,handle))=self.services.sound_release_pending {
             ensure!(expected==channel&&expected_steps==steps,"Circus sound release continuation changed");handle
         }else{
+            self.poll_native_release_queues(false)?;
             let dc3=self.services.native_profile==Some(crate::Profile::Dc3WithYou);
             let handle=self.host.begin_audio_release(self.client,AudioReleaseSpec{source_channel:channel,tail_channel:channel,threshold_db100:if dc3{-10000}else{-3000},target_above_db100:if dc3{-10000}else{-3000},target_below_db100:-10000,steps,pan:None,playback_rate:None,freeze_group_gain:true,release_tail_when_source_missing:true})?;
             self.services.sound_release_pending=Some((channel,steps,handle));handle
@@ -200,6 +201,7 @@ impl Bridge<'_> {
         let handle = if let Some(handle) = self.services.music_release_pending {
             handle
         } else {
+            self.poll_native_release_queues(false)?;
             let handle = self.host.begin_audio_release(
                 self.client,
                 AudioReleaseSpec {
@@ -244,32 +246,35 @@ impl Bridge<'_> {
         self.services.audio_update_due = false;
         self.advance_native_balance()?;
         self.advance_native_duck()?;
-        self.advance_native_release_queues()?;
+        self.poll_native_release_queues(true)?;
         self.declare_native_duck(policy)?;
         Ok(())
     }
-    ///Advance engine-owned releases once per admitted native frame, without
-    ///borrowing another generation's auto-dialogue/duck policy.
-    pub(super) fn advance_native_release_queues(&mut self)->Result<()> {
+    /// Reclaim retired handles even during batches that admit several audio
+    /// commands before an update. Only an admitted frame advances the fades.
+    pub(super) fn poll_native_release_queues(&mut self, advance: bool) -> Result<()> {
         use crysirror_core::service::AudioReleasePhase as Phase;
-        let mut active = Vec::new();
-        for (handle, updates) in self.services.music_releases.drain(..) {
+        let mut index = 0;
+        while let Some(&(handle, updates)) = self.services.music_releases.get(index) {
             let info = self.host.audio_release_info(self.client, handle)?;
             if matches!(info.phase, Phase::Complete | Phase::Cancelled) {
+                self.host.release_audio_release(self.client, handle)?;
+                self.services.music_releases.remove(index);
                 if let Some(channel)=self.services.sound_release_channels.remove(&handle.generation) {
                     if info.phase==Phase::Complete {self.services.stopped_audio.push(channel);}
                 }
-                self.host.release_audio_release(self.client, handle)?;
-            } else {
+                continue;
+            }
+            if advance {
                 let updates = updates
                     .checked_add(1)
                     .context("Circus audio update overflow")?;
                 self.host
                     .advance_audio_release(self.client, handle, updates)?;
-                active.push((handle, updates));
+                self.services.music_releases[index].1 = updates;
             }
+            index += 1;
         }
-        self.services.music_releases = active;
         Ok(())
     }
 
