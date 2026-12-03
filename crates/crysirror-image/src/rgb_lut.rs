@@ -121,10 +121,6 @@ impl RgbLookup {
         if let RgbLookupProfile::StraightPrefix{pixels}=self.profile{
             ensure!(u64::from(pixels)<=u64::from(input.width)*u64::from(input.height),"RGB lookup prefix extent");
         }
-        ensure!(
-            u64::from(input.width) * u64::from(input.height) <= crate::effects::MAX_EFFECT_PIXELS,
-            "RGB lookup pixel budget"
-        );
         check()?;
         let mut out = input.clone();
         let tables = [&self.red, &self.green, &self.blue];

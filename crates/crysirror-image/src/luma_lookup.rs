@@ -1,5 +1,5 @@
 //! Immutable256-entry colour maps indexed by stored alpha or integer luminance.
-use crate::{effects::MAX_EFFECT_PIXELS, ImageSurface};
+use crate::ImageSurface;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -94,10 +94,6 @@ impl LumaLookup {
     ) -> Result<ImageSurface> {
         self.validate()?;
         input.validate()?;
-        ensure!(
-            u64::from(input.width) * u64::from(input.height) <= MAX_EFFECT_PIXELS,
-            "colour-map pixel budget"
-        );
         check()?;
         let mut output = input.clone();
         for row in output.rgba.chunks_exact_mut(input.width as usize * 4) {

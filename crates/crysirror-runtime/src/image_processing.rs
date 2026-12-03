@@ -166,11 +166,6 @@ pub(crate) fn begin(
     let input_extent = input_size(owner, &input, 0, &mut graph_nodes, &mut graph_bytes)?;
     let size = effect_output_size(input_extent, &effects)?;
     let scratch_bytes = effect_scratch_bytes(input_extent, &effects)?;
-    if !effects.is_empty()
-        && u64::from(size[0]) * u64::from(size[1]) > crysirror_image::effects::MAX_EFFECT_PIXELS
-    {
-        return Err(Error::Limit("image effect pixel budget"));
-    }
     validate_effect_context(&input, &effects)?;
     let bytes =
         crysirror_image::rgba_len(size[0], size[1]).map_err(|e| Error::Io(e.to_string()))?;
@@ -316,7 +311,7 @@ fn effect_output_size(mut size: [u32; 2], effects: &[ImageEffect]) -> Result<[u3
             _ => (),
         }
         crysirror_image::rgba_len(size[0], size[1]).map_err(|e| Error::Io(e.to_string()))?;
-        if u64::from(size[0]) * u64::from(size[1]) > crysirror_image::effects::MAX_EFFECT_PIXELS {
+        if u64::from(size[0]) * u64::from(size[1]) > effect.pixel_limit() {
             return Err(Error::Limit("image effect output pixel budget"));
         }
     }
@@ -806,11 +801,6 @@ pub(crate) fn input_size(
             let scratch = effect_scratch_bytes(size, &effects)?;
             let size = effect_output_size(size, &effects)?;
             if !effects.is_empty() {
-                if u64::from(size[0]) * u64::from(size[1])
-                    > crysirror_image::effects::MAX_EFFECT_PIXELS
-                {
-                    return Err(Error::Limit("nested image effect pixel budget"));
-                }
                 *bytes = bytes
                     .checked_add(scratch)
                     .filter(|n| *n <= 256 * 1024 * 1024)

@@ -398,6 +398,15 @@ pub enum ImageEffect {
     },
 }
 impl ImageEffect {
+    /// Maximum output pixels given the operation's working set and per-pixel cost.
+    pub fn pixel_limit(&self) -> u64 {
+        match self {
+            Self::LumaLookup { .. } | Self::RgbLookup { .. } => crate::MAX_DECODED_BYTES as u64 / 4,
+            Self::BoxBlurClamped { spec } => spec.pixel_limit(),
+            _ => MAX_EFFECT_PIXELS,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::NinePatch{width,height}=>{crate::rgba_len(*width,*height)?;ensure!(u64::from(*width)*u64::from(*height)<=MAX_EFFECT_PIXELS,"nine-patch output");},
@@ -593,7 +602,7 @@ impl ImageSurface {
         self.validate()?;
         effect.validate()?;
         ensure!(
-            u64::from(self.width) * u64::from(self.height) <= MAX_EFFECT_PIXELS,
+            u64::from(self.width) * u64::from(self.height) <= effect.pixel_limit(),
             "image effect pixel budget"
         );
         check()?;

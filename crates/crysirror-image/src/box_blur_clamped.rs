@@ -18,6 +18,13 @@ impl BoxBlurClamped {
         ensure!((1..=8).contains(&self.passes), "clamped blur pass limit");
         Ok(())
     }
+    pub fn pixel_limit(&self) -> u64 {
+        // A pass uses two RGBA buffers and a column sum array. Bound total
+        // pixel visits while admitting full-size decoded images for short chains.
+        (crate::MAX_DECODED_BYTES as u64 / 4)
+            .min(MAX_EFFECT_PIXELS * 8 / u64::from(self.passes.max(1)))
+    }
+
     pub fn apply(
         &self,
         input: &ImageSurface,
@@ -26,7 +33,7 @@ impl BoxBlurClamped {
         self.validate()?;
         input.validate()?;
         ensure!(
-            u64::from(input.width) * u64::from(input.height) <= MAX_EFFECT_PIXELS,
+            u64::from(input.width) * u64::from(input.height) <= self.pixel_limit(),
             "clamped blur pixel budget"
         );
         check()?;
