@@ -35,7 +35,7 @@ pub const MAX_MEDIA_PER_CLIENT: usize = 16;
 pub const VIDEO_QUEUE_FRAMES: usize = 4;
 pub const MAX_ENCODED_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_QUEUED_VIDEO_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_AUDIO_SAMPLES: usize = 16 * 1024 * 1024;
+const AUDIO_RESERVATION_FRAMES: usize = 256 * 1024;
 pub const MAX_RETAINED_AUDIO_BYTES: usize = 128 * 1024 * 1024;
 
 /// Presentation time source. External samples select a caller-owned monotonic
@@ -548,7 +548,6 @@ impl Workers {
                             return Ok(());
                         }
                         let mut builder = None;
-                        let mut input_samples = 0usize;
                         let mut reservation = audio_budget.reserve(0)?;
                         let mut format = None;
                         let mut first_pts_ms = 0;
@@ -566,14 +565,24 @@ impl Workers {
                                     sample_rate, channels,
                                     crysirror_core::service::MAX_PCM_FRAMES)?);
                             }
-                            input_samples = input_samples.checked_add(samples.len())
-                                .context("media audio sample counter")?;
-                            ensure!(input_samples <= MAX_AUDIO_SAMPLES,
-                                "media full-track audio sample budget exceeded; streaming audio required for longer tracks");
                             ensure!(samples.len() % channels as usize == 0,
                                 "media partial audio frame");
-                            reservation.grow(samples.len() / channels as usize * 8)?;
-                            samples.append(builder.as_mut().unwrap())?;
+                            let builder = builder.as_mut().unwrap();
+                            let required = builder.frame_count()
+                                .checked_add(samples.len() / channels as usize)
+                                .context("media audio frame count")?;
+                            let limit = crysirror_core::service::MAX_PCM_FRAMES;
+                            ensure!(required <= limit, "media audio frame budget");
+                            let capacity = builder.capacity_frames();
+                            if required > capacity {
+                                let requested = required.next_multiple_of(AUDIO_RESERVATION_FRAMES)
+                                    .min(limit);
+                                let frame_bytes = std::mem::size_of::<[f32; 2]>();
+                                reservation.grow((requested - capacity) * frame_bytes)?;
+                                builder.reserve_frames(requested)?;
+                                reservation.grow((builder.capacity_frames() - requested) * frame_bytes)?;
+                            }
+                            samples.append(builder)?;
                             Ok(true)
                         };
                         if mgv::is_input(&mut reader)? {
@@ -599,12 +608,10 @@ impl Workers {
                             return Ok(());
                         }
                         let track = if let Some(builder) = builder {
-                            // Arc conversion may coexist with the staging allocation.
-                            // The final lease follows mixer/update clones, not the slot.
-                            let final_reservation = audio_budget.reserve(builder.byte_len())?;
+                            // The finished PCM shares the decoder's allocation.
+                            // Keep its reservation alive with every mixer clone.
                             let mut pcm = builder.finish()?;
-                            pcm.retain_storage(Arc::new(final_reservation));
-                            drop(reservation);
+                            pcm.retain_storage(Arc::new(reservation));
                             Some(AudioTrack { pcm, first_pts_ms })
                         } else {
                             None

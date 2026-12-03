@@ -119,7 +119,7 @@ pub struct PcmAudioInfo {
 #[derive(Clone)]
 pub struct PcmAudio {
     rate: u32,
-    frames: Arc<[[f32; 2]]>,
+    frames: Arc<Vec<[f32; 2]>>,
     storage: Option<Arc<dyn Send + Sync>>,
 }
 impl PcmAudio {
@@ -139,7 +139,7 @@ impl PcmAudio {
         }
         Ok(Self {
             rate,
-            frames: frames.into(),
+            frames: Arc::new(frames),
             storage: None,
         })
     }
