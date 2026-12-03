@@ -269,6 +269,33 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
     ensure!(message.glyphs.len() <= 65536, "QLIE message glyph budget");
     Ok(())
 }
+fn inline_tag(source: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let mut brackets = 0;
+    for (index, character) in source.char_indices() {
+        match character {
+            '"' => quoted = !quoted,
+            '[' if !quoted => brackets += 1,
+            ']' if !quoted && brackets == 0 => {
+                return Some((&source[..index], &source[index + 1..]));
+            }
+            ']' if !quoted => brackets -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn inline_tag_keeps_quoted_and_nested_brackets() {
+    assert_eq!(
+        inline_tag("pc,\"中文 [名称]\",50]正文"),
+        Some(("pc,\"中文 [名称]\",50", "正文"))
+    );
+    assert_eq!(inline_tag("i,value[0]]text"), Some(("i,value[0]", "text")));
+    assert_eq!(inline_tag("literal opening bracket"), None);
+}
+
 fn markup(
     h: &dyn HostServices,
     message: &mut Message,
@@ -277,7 +304,7 @@ fn markup(
 ) -> Result<()> {
     let mut rest = text;
     while let Some((prefix, after_open)) = rest.split_once('[') {
-        let Some((body, after_tag)) = after_open.split_once(']') else {
+        let Some((body, after_tag)) = inline_tag(after_open) else {
             break;
         };
         glyphs(h, message, prefix)?;
