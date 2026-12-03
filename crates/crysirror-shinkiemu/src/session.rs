@@ -458,7 +458,8 @@ fn run(
         },
         || shared.services.is_cancelled(),
     )?;
-    let instance = wgpu::Instance::default();
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let gpu = Arc::new(pollster::block_on(Gpu::request_for(
         &instance,
         None,

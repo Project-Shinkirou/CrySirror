@@ -134,7 +134,8 @@ impl Gpu {
             instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     apply_limit_buckets: false,
-                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    power_preference: wgpu::PowerPreference::from_env()
+                        .unwrap_or(wgpu::PowerPreference::HighPerformance),
                     compatible_surface: surface,
                     force_fallback_adapter: false,
                 })
