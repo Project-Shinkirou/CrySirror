@@ -22,4 +22,5 @@ jobs:
       plugin-id: CrySirror
       producer: crysirror-shinkiemu
       attribution: .shinki/attribution.json
+      about-config: .shinki/about.toml
       upload: ${{ inputs.upload }}
