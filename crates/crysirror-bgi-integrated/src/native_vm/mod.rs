@@ -4784,8 +4784,10 @@ impl Vm {
                         NativeOpcode { group: native_group, id: native_id }, args,
                     );
                     let result = api.call_graph(&mut call)?;
+                    let mut args = call.into_args();
+                    let result = self.settle_native_call_outputs(code, id, &mut args, result);
                     self.audit_native_args_consumed(
-                        "graph", code, id, call.into_args().len(), program_index, fail_on_stub,
+                        "graph", code, id, args.len(), program_index, fail_on_stub,
                     )?;
                     result
                 } else if let Some(result) = self.try_version_graph(api, code, id, trace_events)? {

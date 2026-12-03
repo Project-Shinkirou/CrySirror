@@ -45,6 +45,7 @@ impl NativeAbiProfile {
             (Self::LegacyGraph90, 0x90, 0x89) => (0x91, 0x8a),
             // The earlier window compositor stores this switch at +0x2bc.
             (Self::LegacyGraph90, 0x90, 0x8b) => (0x90, 0x87),
+            (Self::LegacyGraph90, 0x91, 0x8f) => (0x91, 0x8d),
             _ => (group, id),
         }
     }
