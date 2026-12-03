@@ -218,8 +218,8 @@ pub fn decode_standard(bytes: &[u8]) -> Result<ImageSurface> {
     }
     let mut reader = image::io::Reader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::io::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_SURFACE_BYTES as u64);
     reader.limits(limits);
     let image = reader.decode()?.to_rgba8();
