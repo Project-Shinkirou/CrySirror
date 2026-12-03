@@ -9,6 +9,7 @@ mod parser;
 mod reader;
 mod references;
 mod serializer;
+mod unity;
 #[cfg(test)]
 mod tests;
 mod writer;

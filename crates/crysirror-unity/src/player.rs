@@ -300,6 +300,7 @@ impl Live {
         let scene_name = p.build_scenes[0].clone();
         player_bindings::install_screen(&mut vm, p.canvas)?;
         crate::burst::install(&mut vm);
+        vm.install_unity_json_bindings();
         crate::scene_utility::install(&mut vm, p.build_scenes);
         let clock = player_bindings::install(&mut vm, p.identity);
         let focus = player_bindings::install_focus(&mut vm, focused);

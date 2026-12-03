@@ -751,6 +751,63 @@ pub(super) fn validate_type_policy(vm: &mut Runtime, ty: &TypeHandle) -> VmResul
     Ok(())
 }
 
+/// Unity serializes fields directly, including private fields marked SerializeField.
+pub(super) fn unity_members(vm: &mut Runtime, ty: &TypeHandle) -> VmResult<Vec<Member>> {
+    let mut members = Vec::new();
+    let mut names = HashSet::new();
+    for declaring in hierarchy(vm, ty)? {
+        let fields = vm.assembly(declaring.assembly)?.type_def(declaring.token)?.fields.clone();
+        for token in fields {
+            charge(vm, 1)?;
+            let field = vm.assembly(declaring.assembly)?.field(token)?.clone();
+            // Static, readonly, literal and nonserialized fields have no Unity data.
+            if field.flags & 0xf0 != 0 {
+                continue;
+            }
+            if field.flags & 7 != 6 {
+                let mut serialized = false;
+                let attributes: Vec<_> = vm.assembly(declaring.assembly)?
+                    .custom_attributes_for(token).cloned().collect();
+                for attribute in attributes {
+                    charge(vm, 1)?;
+                    let (owner, _, _, _, _, _) =
+                        attribute_constructor(vm, declaring.assembly, &attribute)?;
+                    if !owner.is_builtin()
+                        && vm.base_type_name(&owner)? == "UnityEngine.SerializeField"
+                        && matches!(vm.assembly(owner.assembly)?.name.as_str(),
+                            "UnityEngine" | "UnityEngine.CoreModule")
+                    {
+                        serialized = true;
+                        break;
+                    }
+                }
+                if !serialized {
+                    continue;
+                }
+            }
+            let ty =
+                vm.resolve_sig(declaring.assembly, &field.ty, &declaring.generic_args, &[])?;
+            if invalid_member_type(vm, &ty)? || !names.insert(field.name.clone()) {
+                continue;
+            }
+            members.push(Member {
+                name: field.name.clone(),
+                clr_name: field.name,
+                ty,
+                getter: None,
+                setter: None,
+                field: Some(FieldHandle::new(declaring.assembly, token, declaring.clone())),
+                serialize: false,
+                deserialize: true,
+                ignore: None,
+                numbers: None,
+                order: 0,
+            });
+        }
+    }
+    Ok(members)
+}
+
 pub(super) fn members(
     vm: &mut Runtime,
     ty: &TypeHandle,

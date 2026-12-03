@@ -6,6 +6,7 @@ pub(super) struct Options {
     pub indent: bool,
     pub insensitive: bool,
     pub fields: bool,
+    pub unity_fields: bool,
     pub ignore: i32,
     pub naming: Value,
     pub dictionary_naming: Value,
@@ -23,6 +24,7 @@ pub(super) fn read(vm: &mut Runtime, value: &Value, freeze: bool) -> Result<Opti
         indent: !none && int(vm, value, INDENT)? != 0,
         insensitive: !none && int(vm, value, CASE_INSENSITIVE)? != 0,
         fields: !none && int(vm, value, INCLUDE_FIELDS)? != 0,
+        unity_fields: false,
         ignore: if none {
             0
         } else {

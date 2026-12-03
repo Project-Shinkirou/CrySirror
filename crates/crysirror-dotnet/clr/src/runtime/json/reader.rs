@@ -300,7 +300,7 @@ pub(super) fn decode(
                             Error::Unsupported("JSON multidimensional arrays".into()).into()
                         );
                     }
-                    if element_ty == TypeHandle::builtin(5) {
+                    if element_ty == TypeHandle::builtin(5) && !options.unity_fields {
                         if kind != 3 {
                             return Err(failure().into());
                         }
@@ -469,8 +469,19 @@ pub(super) fn decode(
                     push(vm, &mut output, value)?;
                     continue;
                 }
-                let members = metadata::members(vm, &ty, &options)?;
-                let constructor = metadata::constructor(vm, &ty, &members)?;
+                let (members, constructor) = if options.unity_fields {
+                    (
+                        metadata::unity_members(vm, &ty)?,
+                        metadata::Constructor {
+                            method: None,
+                            parameters: Vec::new(),
+                        },
+                    )
+                } else {
+                    let members = metadata::members(vm, &ty, &options)?;
+                    let constructor = metadata::constructor(vm, &ty, &members)?;
+                    (members, constructor)
+                };
                 if !constructor.parameters.is_empty() {
                     if !is_value {
                         if let Some(id) = &metadata.id {
