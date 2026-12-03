@@ -129,6 +129,12 @@ pub(super) fn call(
     if let Some(result) = vm.sorted_list_game_call(e, args) {
         return result;
     }
+    if key.type_name == "System.Collections.Generic.KeyValuePair`2"
+        && matches!(e.name.as_str(), ".ctor" | "get_Key" | "get_Value" | "Deconstruct")
+        && let Some(result) = vm.ordered_collections_call(e, args)
+    {
+        return result;
+    }
     if let Some(result) = vm.dictionary_runtime_call(e, args) {
         return result;
     }
