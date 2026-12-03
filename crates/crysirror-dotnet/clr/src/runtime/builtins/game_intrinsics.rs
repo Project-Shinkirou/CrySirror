@@ -239,6 +239,7 @@ pub(super) fn call(
             vm.object_call(e, args)
         }
         ("System.String", "get_Length", true, [], I4)
+        | ("System.String", "GetHashCode", true, [], I4)
         | ("System.String", "get_Chars", true, [I4], Char)
         | ("System.String", "Substring", true, [I4] | [I4, I4], String)
         | ("System.String", "op_Equality" | "op_Inequality", false, [String, String], Bool)
