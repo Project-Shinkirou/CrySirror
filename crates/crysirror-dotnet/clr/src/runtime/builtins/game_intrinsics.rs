@@ -123,6 +123,18 @@ pub(super) fn call(
     {
         return result;
     }
+    if key.type_name == "System.Threading.CancellationTokenSource"
+        && sig.has_this
+        && sig.params.is_empty()
+        && matches!(
+            (e.name.as_str(), &sig.return_type),
+            (".ctor", TypeSig::Void)
+                | ("get_IsCancellationRequested", TypeSig::Bool)
+                | ("get_Token", TypeSig::ValueType(_))
+        )
+    {
+        return vm.task_call(e, args);
+    }
     if key.type_name == "System.Lazy`1" {
         return vm.lazy_value_call(e, args);
     }
