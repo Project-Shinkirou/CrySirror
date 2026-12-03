@@ -179,26 +179,28 @@ impl QlieVm {
             .values()
             .filter_map(|l| l["parent"].as_u64().map(|v| v as u32))
             .collect();
+        let mut opacity = BTreeMap::new();
+        let mut ancestry = Vec::new();
         for (&id, layer) in &tree {
             let original = layer["opacity"]
                 .as_u64()
                 .context("QLIE capture layer alpha")?;
-            let mut chain = Vec::new();
-            let mut parent = layer["parent"].as_u64();
-            while let Some(id) = parent {
-                ensure!(chain.len() < 30, "QLIE capture alpha ancestor budget");
-                let p = tree
-                    .get(&(id as u32))
-                    .context("QLIE capture alpha parent")?;
-                chain.push(p["opacity"].as_u64().context("QLIE ancestor alpha")?);
-                parent = p["parent"].as_u64();
-            }
+            let mut parent = Some(id);
+            let mut effective = loop {
+                let Some(node) = parent else { break 255 };
+                if let Some(&calculated) = opacity.get(&node) {
+                    break calculated;
+                }
+                ensure!(ancestry.len() < tree.len(), "QLIE capture layer {id} has a parent cycle");
+                let ancestor = tree.get(&node).context("QLIE capture alpha parent")?;
+                ancestry.push((node, ancestor["opacity"].as_u64().context("QLIE ancestor alpha")?));
+                parent = ancestor["parent"].as_u64().map(|parent| parent as u32);
+            };
             // Match the engine's root-to-leaf byte multiplication order.
-            let mut inherited = 255;
-            for p in chain.into_iter().rev() {
-                inherited = inherited * p / 255;
+            while let Some((node, alpha)) = ancestry.pop() {
+                effective = effective * alpha / 255;
+                opacity.insert(node, effective);
             }
-            let effective = inherited * original / 255;
             if parents.contains(&id) {
                 // A structural node passes alpha to its leaves. When it also
                 // draws its own paint, that draw receives the same product
