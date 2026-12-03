@@ -87,6 +87,32 @@ pub(super) struct Callback {
     pub same_reader: bool,
 }
 impl Callback {
+    pub(super) fn for_button(object: &Object) -> Option<Self> {
+        if object.kind != "sbtn" {
+            return None;
+        }
+        let strings = object.properties.get("us")?;
+        let target = strings.get(2).map(Value::text).unwrap_or_default();
+        let same_reader = target.eq_ignore_ascii_case("self");
+        let file = if same_reader || target.is_empty() {
+            object
+                .properties
+                .get("callback_file")
+                .and_then(|values| values.first())
+                .map(Value::text)
+                .unwrap_or_default()
+        } else {
+            target
+        };
+        let callback = Self {
+            action: strings.first().map(Value::text).unwrap_or_default().to_ascii_lowercase(),
+            label: strings.get(1).map(Value::text).unwrap_or_default(),
+            file,
+            same_reader,
+        };
+        callback.has_entry().then_some(callback)
+    }
+
     pub(super) fn default_label(&self) -> Option<&'static str> {
         match self.action.as_str() {
             "config" => Some("@@!Config"),

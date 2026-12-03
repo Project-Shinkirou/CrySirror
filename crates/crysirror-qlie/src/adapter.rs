@@ -528,7 +528,9 @@ impl QlieVm {
                 && self.clip_io.is_none()
             {
                 let callback = if let Some(id) = self.button_callbacks.pop_front() {
-                    if let Some(o) = self.objects.get(&id) {
+                    if let Some(o) = self.objects.get(&id)
+                        && let Some(callback) = thread::Callback::for_button(o)
+                    {
                         for i in 0..4 {
                             m.thread_globals_mut().insert(
                                 format!("resultbtnstr[{i}]"),
@@ -547,32 +549,7 @@ impl QlieVm {
                                     .unwrap_or(Value::Int(0)),
                             );
                         }
-                        let strings = o.properties.get("us").cloned().unwrap_or_default();
-                        let label = strings.get(1).map(Value::text).unwrap_or_default();
-                        let file = strings
-                            .get(2)
-                            .map(Value::text)
-                            .filter(|s| !s.is_empty() && s != "self")
-                            .unwrap_or_else(|| {
-                                o.properties
-                                    .get("callback_file")
-                                    .and_then(|v| v.first())
-                                    .map(Value::text)
-                                    .unwrap_or_default()
-                            });
-                        Some(thread::Callback {
-                            action: strings
-                                .first()
-                                .map(Value::text)
-                                .unwrap_or_default()
-                                .to_ascii_lowercase(),
-                            label,
-                            file,
-                            same_reader: strings
-                                .get(2)
-                                .map(Value::text)
-                                .is_some_and(|v| v.eq_ignore_ascii_case("self")),
-                        })
+                        Some(callback)
                     } else {
                         None
                     }

@@ -1958,7 +1958,12 @@ impl QlieVm {
                             let result =
                                 h.query_engine(self.client, EngineQuery::UiSubtreeEvents(layer))?;
                             let events: Vec<serde_json::Value> = serde_json::from_slice(&result)?;
-                            if events.iter().any(|e| e["kind"] == "activate") {
+                            // A system button dispatches its callback. Returning
+                            // that same activation from gbc can answer a story
+                            // choice while the quick-save window is opening.
+                            if events.iter().any(|e| e["kind"] == "activate")
+                                && thread::Callback::for_button(&self.objects[&button]).is_none()
+                            {
                                 self.objects
                                     .get_mut(&button)
                                     .unwrap()
@@ -1972,6 +1977,7 @@ impl QlieVm {
                                 matches!(o.kind.as_str(), "btn" | "sbtn")
                                     && o.thread == self.objects[&id].thread
                                     && o.properties.contains_key("input/pending_click")
+                                    && thread::Callback::for_button(o).is_none()
                             })
                             .map(|(id, _)| id.clone())
                     } else {
