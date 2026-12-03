@@ -66,6 +66,14 @@ pub(super) fn call(
         ) if plain && sig.has_this && sig.params.is_empty() && sig.return_type == TypeSig::Bool => {
             Some(vm.reflection_call(e, args, key))
         }
+        ("System.Type", "IsSubclassOf")
+            if plain
+                && sig.has_this
+                && sig.return_type == TypeSig::Bool
+                && key.parameter_types == ["System.Type"] =>
+        {
+            Some(vm.reflection_call(e, args, key))
+        }
         ("System.Type", "GetGenericTypeDefinition" | "GetElementType" | "MakePointerType")
         | ("System.Reflection.MemberInfo", "get_DeclaringType")
             if plain
