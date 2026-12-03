@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (source, target) in [
         (workspace.join("LICENSE"), "LICENSE"),
         (here.join("MODIFICATIONS.md"), "MODIFICATIONS.md"),
+        (
+            workspace.join("crates/crysirror-formats-arc/LICENSE.md"),
+            "archive-formats-LICENSE.md",
+        ),
     ] {
         println!("cargo:rerun-if-changed={}", source.display());
         manifest.licenses.push(BuildAsset {
