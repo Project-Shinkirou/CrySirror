@@ -13,6 +13,7 @@ use super::*;
 /// (cfg property, Config.txt key, 505FE8 default) of the integer slots that
 /// the older cfg loader table does not cover.
 pub(super) const INT_SETTINGS: &[(&str, &str, i32)] = &[
+    ("md", "MovieDecoder", 1),            // Legacy configuration +14C.
     ("crc", "CRCCheck", 1),              // +184
     ("ttm", "TaskTrayMode", 0),          // +188
     ("mam", "ManualAspectMode", 3),      // +190
@@ -181,7 +182,7 @@ impl QlieVm {
         // ?nct reads the slot that mct writes (+1C0).
         let query = match op {
             "?nct" => Some("mct"),
-            "?crc" | "?ttm" | "?mam" | "?nfs" | "?rfs" | "?dsf" | "?fdd" | "?kct" | "?ssd"
+            "?md" | "?crc" | "?ttm" | "?mam" | "?nfs" | "?rfs" | "?dsf" | "?fdd" | "?kct" | "?ssd"
             | "?ssm" | "?mht" | "?vsw" | "?fcd" | "?fcs" | "?mre" | "?mrc" | "?mge" | "?swe"
             | "?swp" | "?swi" | "?tdm" => Some(&op[1..]),
             _ => None,
