@@ -99,9 +99,11 @@ pub(super) fn call(
     if sig.has_this && matches!(args[0], Value::Null) {
         return Err(managed("System.NullReferenceException", "null method receiver").into());
     }
-    if key.type_name == "System.Globalization.CultureInfo"
-        && e.name == "get_InvariantCulture"
-        && !sig.has_this
+    if matches!(
+        (key.type_name.as_str(), e.name.as_str(), sig.has_this),
+        ("System.Globalization.CultureInfo", "get_InvariantCulture", false)
+            | ("System.String", "ToLower" | "ToUpper" | "ToLowerInvariant" | "ToUpperInvariant", true)
+    )
         && let Some(result) = vm.globalization_call(e, args)
     {
         return result;
