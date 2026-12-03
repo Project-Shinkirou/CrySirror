@@ -99,6 +99,13 @@ pub(super) fn call(
     if sig.has_this && matches!(args[0], Value::Null) {
         return Err(managed("System.NullReferenceException", "null method receiver").into());
     }
+    if key.type_name == "System.Globalization.CultureInfo"
+        && e.name == "get_InvariantCulture"
+        && !sig.has_this
+        && let Some(result) = vm.globalization_call(e, args)
+    {
+        return result;
+    }
     // These families validate the declared owner, receiver, and overload. Their
     // child callbacks use the normal restricted method dispatcher.
     if e.owner.is_builtin()
