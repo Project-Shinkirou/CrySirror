@@ -47,6 +47,10 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
 }
 /// Commas inside quoted strings, expressions or array subscripts are data.
 pub fn arguments(source: &str) -> Result<Vec<String>> {
+    split_arguments(source, None)
+}
+
+fn split_arguments(source: &str, raw_tail_after: Option<usize>) -> Result<Vec<String>> {
     let mut quote = false;
     let mut depth = 0i32;
     let mut start = 0;
@@ -61,6 +65,10 @@ pub fn arguments(source: &str) -> Result<Vec<String>> {
             }
             ',' if !quote && depth == 0 => {
                 out.push(source[start..i].trim().into());
+                if raw_tail_after == Some(out.len()) {
+                    out.push(source[i + 1..].trim().into());
+                    return Ok(out);
+                }
                 start = i + 1;
             }
             _ => {}
@@ -285,7 +293,10 @@ impl Program {
                 for span in starts.windows(2) {
                     let raw = source[span[0] + 1..span[1]].trim();
                     let command = raw.split(',').next().unwrap_or("").chars().take(64).collect::<String>();
-                    let mut a = arguments(raw).with_context(|| {
+                    // subp gives the callee the remaining text as a single
+                    // parameter. Its dialogue punctuation is outside the argument grammar.
+                    let raw_tail_after = command.eq_ignore_ascii_case("subp").then_some(3);
+                    let mut a = split_arguments(raw, raw_tail_after).with_context(|| {
                         format!("QLIE command {command} at {path}:{}", line + 1)
                     })?;
                     // A final comma terminates a native command, including

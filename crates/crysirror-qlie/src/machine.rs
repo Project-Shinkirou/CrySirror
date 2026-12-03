@@ -1192,12 +1192,9 @@ impl Machine {
                     .map(|s| self.eval(s).map(|v| v.text()))
                     .transpose()?;
                 let call = if ins.op == "subp" {
-                    Some(if a.len() > 2 {
-                        vec![self.call_parameter(
-                            &a.iter().skip(2).cloned().collect::<Vec<_>>().join(","),
-                        )?]
-                    } else {
-                        vec![]
+                    Some(match a.get(2) {
+                        Some(parameter) => vec![self.call_parameter(parameter)?],
+                        None => Vec::new(),
                     })
                 } else if matches!(ins.op.as_str(), "sub" | "subr") {
                     Some(
@@ -1382,6 +1379,16 @@ fn trace_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subp_keeps_dialogue_punctuation_in_one_parameter() -> Result<()> {
+        let dialogue = "中文备注（draft), next";
+        let source = format!("\\subp,@@say,self,{dialogue}");
+        let program = Program::parse_inline("generated.s", &source)?;
+        assert_eq!(program.code[0].args, ["@@say", "self", dialogue]);
+        assert!(program::arguments(dialogue).is_err());
+        Ok(())
+    }
 
     #[test]
     fn generated_command_reports_the_reader_selected_by_a_file_jump() -> Result<()> {
