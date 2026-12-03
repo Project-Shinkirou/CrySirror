@@ -79,12 +79,15 @@ pub(super) fn call(
             | ("System.Collections.Generic.IEnumerator`1", "get_Current")
             | ("System.Collections.IEnumerator", "MoveNext" | "get_Current" | "Reset")
             | ("System.IDisposable", "Dispose")
-    ) && let Some(result) = vm.array_completion_call(e, args)
+    ) && let Some(result) = vm
+        .array_completion_call(e, args)
+        .or_else(|| vm.linq_call(e, args))
+        .or_else(|| vm.ordered_collections_call(e, args))
     {
         return result;
     }
     if key.type_name == "System.Linq.Enumerable"
-        && e.name == "FirstOrDefault"
+        && matches!(e.name.as_str(), "FirstOrDefault" | "All")
         && !sig.has_this
         && sig.generic_arity == 1
         && e.method_args.len() == 1
@@ -134,6 +137,19 @@ pub(super) fn call(
         )
     {
         return vm.task_call(e, args);
+    }
+    if key.type_name == "System.Nullable`1"
+        && e.owner.generic_args.len() == 1
+        && sig.has_this
+        && matches!(
+            (e.name.as_str(), sig.params.as_slice(), &sig.return_type),
+            ("get_HasValue", [], TypeSig::Bool)
+                | ("get_Value" | "GetValueOrDefault", [], TypeSig::Var(0))
+                | ("GetValueOrDefault", [TypeSig::Var(0)], TypeSig::Var(0))
+                | (".ctor", [TypeSig::Var(0)], TypeSig::Void)
+        )
+    {
+        return vm.modern_call(e, args);
     }
     if key.type_name == "System.Lazy`1" {
         return vm.lazy_value_call(e, args);

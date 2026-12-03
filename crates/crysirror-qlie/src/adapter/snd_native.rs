@@ -171,7 +171,7 @@ impl QlieVm {
                 m.result(0, Value::Int(level));
             }
             "pm" => {
-                ensure!(a.len() == 2, "QLIE stream policy ABI");
+                ensure!((1..=2).contains(&a.len()), "QLIE stream policy ABI");
                 let flags = vec![Value::Int(i32::from(n(0)? == 1)), Value::Int(i32::from(n(1)? == 1))];
                 self.objects.get_mut(id).unwrap().properties.insert("pm".into(), flags);
             }
