@@ -2,6 +2,8 @@
 //!573638 admits named entries, omits // in either field and coalesces names;
 //!the ordinary native list keeps every untrimmed line including blank lines.
 use super::*;
+pub(super) const MAX_LINES: usize = 65536;
+
 pub(super) fn install_text(object: &mut Object, source: &str) -> Result<()> {
     ensure!(
         source.len() <= 16 * 1024 * 1024,
@@ -9,7 +11,7 @@ pub(super) fn install_text(object: &mut Object, source: &str) -> Result<()> {
     );
     let source = source.replace("\r\n", "\n").replace('\r', "\n");
     let lines = source.lines().collect::<Vec<_>>();
-    ensure!(lines.len() <= 65536, "QLIE string container line budget");
+    ensure!(lines.len() <= MAX_LINES, "QLIE string container line budget");
     object.lines.clear();
     object.table.clear();
     if object.kind == "table" {

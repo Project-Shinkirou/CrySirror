@@ -247,6 +247,67 @@ impl QlieVm {
         // remove a shared native sound channel or another live object's layer.
         self.collect_objects(h, m)
     }
+    pub(super) fn free_objects(
+        &mut self,
+        h: &mut dyn HostServices,
+        ids: Vec<String>,
+        extra_layers: &[u32],
+    ) -> Result<()> {
+        // Layer removal takes a whole subtree. Engine commands are batched,
+        // so nested object roots are found from the pre-removal hierarchy.
+        let mut removed: BTreeSet<u32> = ids
+            .iter()
+            .filter_map(|id| self.objects.get(id))
+            .filter(|o| o.created)
+            .map(|o| o.layer)
+            .collect();
+        removed.extend(extra_layers.iter().copied());
+        let mut nested = BTreeSet::new();
+        for &layer in &removed {
+            let mut cursor = layer;
+            for _ in 0..64 {
+                let Ok(bytes) = h.query_engine(
+                    self.client,
+                    crysirror_core::service::EngineQuery::Layer(cursor),
+                ) else {
+                    break;
+                };
+                let info: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let Some(parent) = info["parent"].as_u64().map(|p| p as u32) else {
+                    break;
+                };
+                if removed.contains(&parent) {
+                    nested.insert(layer);
+                    break;
+                }
+                cursor = parent;
+            }
+        }
+        for id in &ids {
+            if self.objects.contains_key(id) {
+                self.cancel_native_position(h, id)?;
+            }
+        }
+        for id in ids {
+            // Scrollbar parts may have been retired with their bar.
+            if let Some(mut object) = self.objects.remove(&id) {
+                if nested.contains(&object.layer) {
+                    object.created = false;
+                }
+                self.free_object(h, object)?;
+            }
+        }
+        let layers = extra_layers
+            .iter()
+            .filter(|layer| !nested.contains(*layer))
+            .map(|layer| json!({"op":"remove","id":layer}))
+            .collect::<Vec<_>>();
+        if !layers.is_empty() {
+            self.submit(h, json!({"layers":layers}))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn free_object(&mut self, h: &mut dyn HostServices, o: Object) -> Result<()> {
         super::render::release_draw_images(h, self.client, &o)?;
         if o.kind == "bar" {
@@ -446,6 +507,13 @@ impl QlieVm {
                         "QLIE string list index out of bounds"
                     );
                     object.lines.swap(i, j);
+                }
+                "c" if kind == "list" => {
+                    ensure!(a.len() == 1, "QLIE string list count ABI");
+                    let count = usize::try_from(n(0)?)?;
+                    ensure!(count <= strings::MAX_LINES, "QLIE string container line budget");
+                    object.lines.resize_with(count, String::new);
+                    reindex(object);
                 }
                 "?c" => m.result(0, Value::Int(object.lines.len() as i32)),
                 "?s" => {

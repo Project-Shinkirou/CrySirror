@@ -60,7 +60,7 @@ pub(super) fn parse(source: &str, seed: u32, now: u64) -> Result<BTreeMap<u8, Ge
         };
         let target = match s("target", "position").to_ascii_lowercase().as_str() {
             "position" => 0,
-            "zoom" => 1,
+            "zoom" | "size" => 1,
             "rotate" => 2,
             name => bail!("unsupported QLIE generator target {name}"),
         };

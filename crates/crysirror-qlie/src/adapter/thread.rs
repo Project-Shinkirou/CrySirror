@@ -275,14 +275,19 @@ impl QlieVm {
             scope_next: self.scope_next,
         };
         let resume = m.frame.pc;
-        // Timer/OnFrame events interrupt between arbitrary instructions and
-        // keep the reader's call receipt: Result banks return restored
-        // (routine +8/+104, 6EA164). Button/key actions deliver ResultBtn*.
-        let results = callback.action.is_empty().then(|| m.capture_call_results());
-        m.jump(label, Some(&callback.file), Some(vec![]), false)?;
-        if results.is_some() {
-            m.frame.call_results = results;
+        // Same-reader callbacks can interrupt a query before its next
+        // instruction reads the calculator result. Keep that receipt while
+        // allowing input callbacks to deliver their button and wait results.
+        let mut results = m.capture_call_results();
+        if !callback.action.is_empty() {
+            results.retain(|name, _| {
+                name.starts_with("resultint[")
+                    || name.starts_with("resultstr[")
+                    || name.starts_with("resultobj[")
+            });
         }
+        m.jump(label, Some(&callback.file), Some(vec![]), false)?;
+        m.frame.call_results = Some(results);
         m.stack.last_mut().unwrap().pc = resume;
         self.frame_event = Some(context);
         Ok(())
@@ -460,10 +465,7 @@ impl QlieVm {
             .filter(|(_, o)| o.thread == ThreadKind::System)
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        for id in ids {
-            let object = self.objects.remove(&id).unwrap();
-            self.free_object(h, object)?;
-        }
+        self.free_objects(h, ids, &[])?;
         let captures = [
             self.capture.then_some(self.capture_id(0)),
             self.second_capture.then_some(self.capture_id(2)),

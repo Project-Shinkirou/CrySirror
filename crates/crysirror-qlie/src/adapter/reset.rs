@@ -28,21 +28,20 @@ impl QlieVm {
         }
         self.host_thread = ThreadKind::Game;
         self.effect_reset(h)?;
-        let ids: Vec<String> = self.objects.keys().cloned().collect();
-        for id in ids {
-            if let Some(o) = self.objects.remove(&id) {
-                self.free_object(h, o)?;
-            }
+        let ids = self.objects.keys().cloned().collect();
+        let proxies = std::mem::take(&mut self.anchor_proxies)
+            .into_values()
+            .collect::<Vec<_>>();
+        self.free_objects(h, ids, &proxies)?;
+        let mut layers = vec![
+            json!({"op":"set_clock_paused","id":1,"paused":false}),
+            json!({"op":"set_visible","id":1,"visible":true}),
+        ];
+        if self.system_root {
+            let system_root = self.root_layer_for(ThreadKind::System);
+            layers.push(json!({"op":"set_visible","id":system_root,"visible":false}));
         }
-        for (_, layer) in std::mem::take(&mut self.anchor_proxies) {
-            self.submit(h, json!({"layers":[{"op":"remove","id":layer}]}))?;
-        }
-        let system_root = self.root_layer_for(ThreadKind::System);
-        self.submit(h, json!({"layers":[
-            {"op":"set_clock_paused","id":1,"paused":false},
-            {"op":"set_visible","id":1,"visible":true},
-            {"op":"set_visible","id":system_root,"visible":false}
-        ]}))?;
+        self.submit(h, json!({"layers":layers}))?;
         m.reset_to(file, label)?;
         let mut fresh = QlieVm::new(self.client, self.config.clone())?;
         std::mem::swap(&mut fresh.pool, &mut self.pool);

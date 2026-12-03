@@ -612,13 +612,22 @@ impl QlieVm {
                         }
                         continue;
                     }
-                    return Ok(VmYield::Halted);
+                    // The last script command may queue a reset or system
+                    // screen for the next input pass. Keep the reader scheduled.
+                    return Ok(if self.system_request.is_some() {
+                        VmYield::BudgetExhausted
+                    } else {
+                        VmYield::Halted
+                    });
                 };
-                let context = format!(
-                    "QLIE {}:{} pc={} \\{} {:?}",
-                    m.frame.path, ins.line, m.frame.pc, ins.op, ins.args
-                );
-                if m.control(&ins).with_context(|| context.clone())? {
+                let before = (m.frame.path.clone(), m.frame.pc);
+                let context = || {
+                    format!(
+                        "QLIE {}:{} pc={} \\{} {:?}",
+                        before.0, ins.line, before.1, ins.op, ins.args
+                    )
+                };
+                if m.control(&ins).with_context(&context)? {
                     self.apply_frame_wait(h, &mut m)?;
                     self.finish_thread_call(h, &m)?;
                     if let Some(yielded) = self.finish_frame_event(h, &mut m)? {
@@ -633,10 +642,9 @@ impl QlieVm {
                     }
                     continue;
                 }
-                let before = (m.frame.path.clone(), m.frame.pc);
                 if !self
                     .native(h, &mut m, &ins)
-                    .with_context(|| context.clone())?
+                    .with_context(context)?
                 {
                     return Ok(VmYield::WaitUntil(h.now_ms() + 1));
                 }
@@ -963,7 +971,7 @@ impl QlieVm {
                 self.copy_native_value_object(h, m, &destination.text(), &source.text())?;
             }
             "scp" => {
-                ensure!(!a.is_empty() && a.len() <= 16, "QLIE object selection ABI");
+                ensure!(a.len() <= 16, "QLIE object selection ABI");
                 let mut selection = Vec::new();
                 for name in a {
                     let key = m.key(name)?;
@@ -974,7 +982,7 @@ impl QlieVm {
                     );
                     selection.push(id);
                 }
-                m.scope = selection[0].clone();
+                m.scope = selection.first().cloned().unwrap_or_default();
                 m.frame.selection = selection.clone();
                 self.selection = selection;
                 self.scope_next = 0;

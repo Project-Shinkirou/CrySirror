@@ -478,47 +478,7 @@ impl QlieVm {
             .filter(|(id, o)| Self::is_game_save_object(id, o))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        // Layer removal takes a whole subtree. Engine commands are batched,
-        // so nested object roots are found from the pre-removal hierarchy.
-        let removed: BTreeSet<u32> = current
-            .iter()
-            .filter_map(|id| self.objects.get(id))
-            .filter(|o| o.created)
-            .map(|o| o.layer)
-            .collect();
-        let mut nested = BTreeSet::new();
-        for &layer in &removed {
-            let mut cursor = layer;
-            for _ in 0..64 {
-                let Ok(bytes) = h.query_engine(
-                    self.client,
-                    crysirror_core::service::EngineQuery::Layer(cursor),
-                ) else {
-                    break;
-                };
-                let info: serde_json::Value = serde_json::from_slice(&bytes)?;
-                let Some(parent) = info["parent"].as_u64().map(|p| p as u32) else {
-                    break;
-                };
-                if removed.contains(&parent) {
-                    nested.insert(layer);
-                    break;
-                }
-                cursor = parent;
-            }
-        }
-        for id in current {
-            // Scrollbar parts may already have been retired with their bar.
-            if !self.objects.contains_key(&id) {
-                continue;
-            }
-            self.cancel_native_position(h, &id)?;
-            let mut o = self.objects.remove(&id).unwrap();
-            if nested.contains(&o.layer) {
-                o.created = false;
-            }
-            self.free_object(h, o)?;
-        }
+        self.free_objects(h, current, &[])?;
         let now = h.now_ms();
         let on_game = m.thread_kind() == ThreadKind::Game;
         let game_now = if on_game { now } else { self.game_pause_ms.unwrap_or(now) };

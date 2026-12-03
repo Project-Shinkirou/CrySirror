@@ -136,7 +136,7 @@ impl Machine {
         }
         for builtin in [
             "sys", "cfg", "skey", "inp", "dat", "mdat", "eff", "rep", "log", "flog", "llog",
-            "misc", "math", "cam", "camex", "dlgs", "tdat", "path",
+            "misc", "math", "cam", "camex", "dlgs", "tdat", "path", "twitter",
         ] {
             m.globals
                 .insert(builtin.into(), Value::Text(builtin.into()));
@@ -1321,20 +1321,20 @@ impl Machine {
             "garr" => {
                 ensure!(a.len() == 1, "QLIE array extent query ABI");
                 let key = a[0].split('[').next().unwrap().trim().to_ascii_lowercase();
-                ensure!(
-                    self.frame.locals.contains_key(&key)
-                        || self.frame.arrays.contains_key(&key)
-                        || self.global_contains(&key)
-                        || self.global_array_extent(&key).is_some(),
-                    "QLIE array not declared"
-                );
+                let declared = self.frame.locals.contains_key(&key)
+                    || self.frame.arrays.contains_key(&key)
+                    || self.global_contains(&key)
+                    || self.global_array_extent(&key).is_some();
                 let shape = self
                     .frame_array_shape(&self.frame, &key)
-                    .unwrap_or_else(|| vec![1]);
+                    .unwrap_or_default();
                 for index in 0..4 {
                     self.result(
                         index,
-                        Value::Int(shape.iter().rev().nth(index).copied().unwrap_or(1) as i32),
+                        Value::Int(
+                            shape.iter().rev().nth(index).copied()
+                                .unwrap_or(usize::from(declared)) as i32,
+                        ),
                     );
                 }
             }
