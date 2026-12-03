@@ -117,6 +117,28 @@ pub fn split_native(source: &str, delimiter: &str, strip_space: bool, raw: bool)
     }
     result
 }
+fn recover_cp932_name(name: &str) -> Option<String> {
+    if name.is_ascii() {
+        return None;
+    }
+    let (bytes, _, errors) = encoding_rs::GBK.encode(name);
+    if errors {
+        return None;
+    }
+    let decoded = encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)?;
+    (decoded != name).then(|| decoded.into_owned())
+}
+
+/// Some localized scripts contain original CP932 resource bytes decoded as GBK.
+pub(crate) fn recovered_resource_names(name: &str) -> impl Iterator<Item = String> {
+    // Keep the search prefix intact when only the final component was
+    // decoded using the other code page.
+    let basename = name.rsplit_once(['/', '\\']).and_then(|(prefix, component)| {
+        recover_cp932_name(component).map(|decoded| format!("{prefix}/{decoded}"))
+    });
+    [recover_cp932_name(name), basename].into_iter().flatten()
+}
+
 pub fn canonical(path: &str) -> Result<String> {
     let mut components = Vec::new();
     let path = path.replace('\\', "/");

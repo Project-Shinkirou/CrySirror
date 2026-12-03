@@ -47,6 +47,7 @@ pub struct Frame {
     pub return_scope: Option<String>,
 }
 pub struct Machine {
+    pub(crate) mixed_resource_names: bool,
     pub programs: BTreeMap<String, Arc<Program>>,
     pub frame: Frame,
     pub stack: Vec<Frame>,
@@ -77,6 +78,7 @@ impl Machine {
             .unwrap_or(0);
         let mut m = Self {
             programs,
+            mixed_resource_names: false,
             frame: Frame {
                 reader_path: path.clone(),
                 call_label: "@@top".into(),
@@ -253,28 +255,15 @@ impl Machine {
             // TImoScript.Initialize registers #quot as a string constant.
             "#quot" => Ok(Value::Text("\"".into())),
             "false" | "null" | "nil" => Ok(Value::Int(0)),
-            "self" => Ok(Value::Text(self.reader_path().to_owned())),
-            "selffilename" | "selffilepath" => {
-                // Generated ET/NT commands execute in their lexical reader;
-                // their temporary module names are not native script files.
-                let frame = if self.frame.inline {
-                    self.stack
-                        .iter()
-                        .rev()
-                        .find(|f| !f.inline)
-                        .unwrap_or(&self.frame)
-                } else {
-                    &self.frame
-                };
-                Ok(Value::Text(if name == "selffilepath" {
-                    Self::frame_reader_path(frame)
-                        .rsplit_once('/')
-                        .map(|(path, _)| format!("{path}/"))
-                        .unwrap_or_default()
-                } else {
-                    Self::frame_reader_path(frame).to_owned()
-                }))
-            }
+            // Inline code inherits its reader when entered. A file-qualified
+            // jump can subsequently replace it while the caller remains stacked.
+            "self" | "selffilename" => Ok(Value::Text(self.reader_path().to_owned())),
+            "selffilepath" => Ok(Value::Text(
+                self.reader_path()
+                    .rsplit_once('/')
+                    .map(|(path, _)| format!("{path}/"))
+                    .unwrap_or_default(),
+            )),
             "selfthreadname" => Ok(Value::Text(self.thread_kind().native_name().into())),
             _ => bail!("undefined QLIE variable {name}"),
         }
@@ -636,23 +625,32 @@ impl Machine {
                 && !file.contains(':') && !file.contains('\0'),
             "QLIE relative script path"
         );
-        if let Ok(direct) = program::canonical(file) {
-            if self.programs.contains_key(&direct) {
-                return Ok(direct);
+        let prefix = source.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let find = |name: &str| -> Result<Option<String>> {
+            if let Ok(direct) = program::canonical(name)
+                && self.programs.contains_key(&direct)
+            {
+                return Ok(Some(direct));
+            }
+            let joined = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let relative = program::canonical(&joined)?;
+            Ok(self.programs.contains_key(&relative).then_some(relative))
+        };
+        if let Some(path) = find(file)? {
+            return Ok(path);
+        }
+        if self.mixed_resource_names {
+            for name in program::recovered_resource_names(file) {
+                if let Ok(Some(path)) = find(&name) {
+                    return Ok(path);
+                }
             }
         }
-        let prefix = source
-            .rsplit_once('/')
-            .map(|(p, _)| p)
-            .unwrap_or("");
-        let joined = if prefix.is_empty() { file.to_owned() }
-            else { format!("{prefix}/{file}") };
-        let relative = program::canonical(&joined)?;
-        ensure!(
-            self.programs.contains_key(&relative),
-            "QLIE script module absent: {file}"
-        );
-        Ok(relative)
+        bail!("QLIE script module absent: {file}")
     }
     fn find_label(
         &self,
@@ -764,6 +762,9 @@ impl Machine {
             }
         }
         let (path, pc) = found.with_context(|| format!("QLIE label not found {path}:{label}"))?;
+        if call.is_none() && trace_enabled() {
+            eprintln!("QLIE transfer {} -> {path}:{label}", self.frame.path);
+        }
         if let Some(parameters) = call {
             ensure!(self.stack.len() < 256, "QLIE call stack limit");
             let mut frame = Frame {
@@ -1376,4 +1377,26 @@ fn assignment_parts(source: &str) -> Option<(&str, &str)> {
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("QLIE_TRACE").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_command_reports_the_reader_selected_by_a_file_jump() -> Result<()> {
+        let programs = ["startup.s", "scenario/next.s"]
+            .into_iter()
+            .map(|path| Ok((path.to_owned(), Arc::new(Program::parse_text(path, "@@top\n")?))))
+            .collect::<Result<_>>()?;
+        let mut machine = Machine::new(programs, "startup.s")?;
+        machine.inject("\\jmp,@@top,\"scenario/next.s\"", BTreeMap::new())?;
+        assert_eq!(machine.eval("SelfFileName")?.text(), "startup.s");
+
+        let instruction = machine.current()?.context("generated jump instruction")?;
+        assert!(machine.control(&instruction)?);
+        assert_eq!(machine.eval("SelfFileName")?.text(), "scenario/next.s");
+        assert_eq!(machine.eval("SelfFilePath")?.text(), "scenario/");
+        Ok(())
+    }
 }

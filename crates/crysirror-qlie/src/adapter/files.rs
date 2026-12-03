@@ -57,17 +57,6 @@ pub(super) struct Pending {
     task: Task<(String, Vec<String>)>,
 }
 
-fn recover_cp932_name(name: &str) -> Option<String> {
-    if name.is_ascii() {
-        return None;
-    }
-    let (bytes, _, errors) = encoding_rs::GBK.encode(name);
-    if errors {
-        return None;
-    }
-    let decoded = encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)?;
-    (decoded != name).then(|| decoded.into_owned())
-}
 
 impl QlieVm {
     /// Source reader's current directory, then root, then insertion-ordered
@@ -109,12 +98,7 @@ impl QlieVm {
                 .iter()
                 .any(|candidate| self.config.assets.contains_key(candidate))
         {
-            // The pathname itself can come from a native search prefix. Keep
-            // that prefix when only its final component was decoded as GBK.
-            let basename = name.rsplit_once(['/', '\\']).and_then(|(prefix, component)| {
-                recover_cp932_name(component).map(|decoded| format!("{prefix}/{decoded}"))
-            });
-            for alias in [recover_cp932_name(name), basename].into_iter().flatten() {
+            for alias in crate::program::recovered_resource_names(name) {
                 candidates.extend(candidates_for(&alias).filter(|candidate| {
                     self.config.assets.contains_key(candidate) && seen.insert(candidate.clone())
                 }));

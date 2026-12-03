@@ -50,6 +50,7 @@ impl Machine {
         let entry = self.frame.reader_path.clone();
         let mut fresh = Machine::new(self.programs.clone(), "startup.s")
             .or_else(|_| Machine::new(self.programs.clone(), &entry))?;
+        fresh.mixed_resource_names = self.mixed_resource_names;
         fresh.shared_bank = std::mem::take(&mut self.shared_bank);
         fresh.next_object = self.next_object;
         *self = fresh;

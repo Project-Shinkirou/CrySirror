@@ -465,7 +465,9 @@ impl QlieVm {
             let Some(prepared) = self.boot.as_mut().unwrap().try_take()? else {
                 return Ok(VmYield::WaitUntil(h.now_ms() + 1));
             };
-            self.machine = Some(Machine::new(prepared.programs, &self.config.script)?);
+            let mut machine = Machine::new(prepared.programs, &self.config.script)?;
+            machine.mixed_resource_names = self.config.mixed_resource_names;
+            self.machine = Some(machine);
             self.text = prepared.text;
             self.pack_slots = prepared.pack_slots;
             self.boot = None;
