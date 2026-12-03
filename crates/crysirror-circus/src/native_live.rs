@@ -1341,6 +1341,21 @@ impl NativeLiveState {
         let name = body.native_string(19496 + usize::from(source) * 48, 48)?;
         self.cstring(19496 + usize::from(target) * 48, 48, &name)?;
         self.image_bindings.remove(&source);
+        let held = self
+            .held_images
+            .as_mut()
+            .context("Circus native image ownership unavailable")?;
+        let source_held = held.remove(&source);
+        if dimensions.is_none() && !source_held {
+            // The inline renderer retires the target when there is no
+            // source texture to move, while keeping the copied name.
+            held.remove(&target);
+            self.clear_image_bindings(target)?;
+            if clear_source_name {
+                self.body[19496 - LIVE_BASE + usize::from(source) * 48] = 0;
+            }
+            return Ok(());
+        }
         for bound in self
             .object_resources
             .as_mut()
@@ -1351,11 +1366,6 @@ impl NativeLiveState {
                 *bound = target;
             }
         }
-        let held = self
-            .held_images
-            .as_mut()
-            .context("Circus native image ownership unavailable")?;
-        held.remove(&source);
         held.insert(target);
         if clear_source_name {
             self.body[19496 - LIVE_BASE + usize::from(source) * 48] = 0;
@@ -1432,23 +1442,27 @@ impl NativeLiveState {
             .remove(&slot)
         {
             self.body[name] = 0;
-            self.image_bindings.remove(&slot);
-            let aliases = self
-                .object_resources
-                .as_mut()
-                .context("Circus object resource ownership unavailable")?;
-            let detached = aliases
-                .iter()
-                .filter_map(|(object, bound)| (*bound == slot).then_some(*object))
-                .collect::<Vec<_>>();
-            aliases.retain(|_, bound| *bound != slot);
-            for object in detached {
-                for at in [64, 68, 184, 188] {
-                    put_object_word(&mut self.sprites[usize::from(object)], at, 0);
-                }
-            }
+            self.clear_image_bindings(slot)?;
             if (4..=8).contains(&slot) {
                 self.unload_image(slot + 5)?;
+            }
+        }
+        Ok(())
+    }
+    fn clear_image_bindings(&mut self, slot: u8) -> Result<()> {
+        self.image_bindings.remove(&slot);
+        let aliases = self
+            .object_resources
+            .as_mut()
+            .context("Circus object resource ownership unavailable")?;
+        let detached = aliases
+            .iter()
+            .filter_map(|(object, bound)| (*bound == slot).then_some(*object))
+            .collect::<Vec<_>>();
+        aliases.retain(|_, bound| *bound != slot);
+        for object in detached {
+            for at in [64, 68, 184, 188] {
+                put_object_word(&mut self.sprites[usize::from(object)], at, 0);
             }
         }
         Ok(())

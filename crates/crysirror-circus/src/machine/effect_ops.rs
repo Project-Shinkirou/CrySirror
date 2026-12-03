@@ -158,6 +158,8 @@ pub(super) struct EffectState {
     zoom_count: u8,
     #[serde(default)]
     immediate_stage_pc: Option<u32>,
+    #[serde(default)]
+    resource_stage_reset_waiting: bool,
     origin: [i32; 2],
     angles: [i32; 2],
     radial_ticks: i32,
@@ -182,6 +184,7 @@ impl Default for EffectState {
             zoom: None,
             zoom_count: 0,
             immediate_stage_pc: None,
+            resource_stage_reset_waiting: false,
             origin: [0; 2],
             angles: [0, 0],
             radial_ticks: 0,
@@ -489,7 +492,7 @@ impl Machine {
                 || f32::from_le_bytes(record[28..32].try_into().unwrap()) != 1.
                 || u32::from_le_bytes(record[732..736].try_into().unwrap()) != 0;
         }
-        if active {
+        if active && !self.state.effect_ops.resource_stage_reset_waiting {
             self.state.effect_ops.pending.clear();
             self.state.effect_ops.zoom_count = 0;
             self.state.effect_ops.zoom = Some(StageOperation {
@@ -504,6 +507,13 @@ impl Machine {
             if !self.prepare_effects_frame(host)? {
                 return Ok(false);
             }
+            self.state.effect_ops.resource_stage_reset_waiting = true;
+        }
+        if self.state.effect_ops.resource_stage_reset_waiting {
+            if !host.effect_control(&EffectRequest::Finish)? {
+                return Ok(false);
+            }
+            self.state.effect_ops.resource_stage_reset_waiting = false;
         }
         self.state.effect_ops.pending.clear();
         self.state.effect_ops.zoom_count = 0;
