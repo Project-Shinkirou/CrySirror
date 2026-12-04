@@ -2,6 +2,7 @@
 """Build the CrySirror library for the CoreKit package producer."""
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -16,7 +17,7 @@ DESKTOP = {
     "x86_64-apple-darwin": "Darwin",
     "aarch64-apple-darwin": "Darwin",
 }
-ANDROID = {"aarch64-linux-android": "arm64-v8a", "x86_64-linux-android": "x86_64"}
+ANDROID = ("aarch64-linux-android", "x86_64-linux-android")
 IOS = {
     "aarch64-apple-ios": "iphoneos",
     "aarch64-apple-ios-sim": "iphonesimulator",
@@ -30,7 +31,7 @@ LINUX_DEPS = ("build-essential", "clang", "pkg-config", "libasound2-dev", "libx1
 NDK_VERSION = "30.0.16248370"
 
 
-def configure_android() -> None:
+def configure_android(target: str) -> None:
     configured = os.environ.get("ANDROID_NDK_HOME")
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -55,6 +56,14 @@ def configure_android() -> None:
         raise RuntimeError(f"Use Android NDK {NDK_VERSION}, found {ndk}")
     ndk = ndk.resolve()
     export_env("ANDROID_NDK_HOME", str(ndk))
+    os.environ["CARGO_NDK_HOME"] = str(ndk)
+    # Import the toolchain without going through cargo-ndk's output filtering.
+    settings = json.loads(subprocess.check_output(
+        ["cargo", "ndk-env", "--target", target, "-P", "28", "--link-libcxx-shared", "--json"],
+    ))
+    os.environ.update(settings)
+    os.environ["_CARGO_NDK_LINK_CLANG"] = settings["CLANG_PATH"]
+    os.environ["_CARGO_NDK_LINK_TARGET"] = f"--target={target}28"
 
 
 def configure_ohos(target: str, out: Path) -> None:
@@ -141,10 +150,9 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     common = ["--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
     if target in ANDROID:
-        configure_android()
-        # cargo-ndk supplies the target and configures the C/C++ toolchain.
-        build = ["cargo", "ndk", "-t", ANDROID[target], "-P", "28", "--link-libcxx-shared",
-                 "rustc", *common, "--message-format=json", "--", "-l", "dylib=c++_shared"]
+        configure_android(target)
+        build = ["cargo", "rustc", *common, "--target", target,
+                 "--message-format=json", "--", "-l", "dylib=c++_shared"]
     elif target in OHOS:
         configure_ohos(target, args.out)
         build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
