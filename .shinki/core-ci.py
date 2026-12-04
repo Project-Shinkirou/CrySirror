@@ -57,15 +57,17 @@ def configure_android() -> None:
     export_env("ANDROID_NDK_HOME", str(ndk))
 
 
-def configure_ohos(target: str, out: Path) -> Path:
+def configure_ohos(target: str, out: Path) -> None:
     if not (configured := os.environ.get("OHOS_SDK_NATIVE")):
         raise RuntimeError("Set OHOS_SDK_NATIVE to the DevEco native SDK directory")
     sdk = Path(configured).resolve()
     sysroot = sdk / "sysroot"
     bin_dir = sdk / "llvm/bin"
     ext = ".exe" if os.name == "nt" else ""
-    clang, clangxx, ar = (bin_dir / f"{name}{ext}" for name in ("clang", "clang++", "llvm-ar"))
-    if not sysroot.is_dir() or not all(tool.is_file() for tool in (clang, clangxx, ar)):
+    clang, clangxx, ar, lld = (
+        bin_dir / f"{name}{ext}" for name in ("clang", "clang++", "llvm-ar", "ld.lld")
+    )
+    if not sysroot.is_dir() or not all(tool.is_file() for tool in (clang, clangxx, ar, lld)):
         raise RuntimeError("OHOS_SDK_NATIVE must contain the LLVM tools and target sysroot")
     rsp = out.resolve() / "clang-target.rsp"
     if any(char.isspace() for char in rsp.as_posix()):
@@ -83,7 +85,15 @@ def configure_ohos(target: str, out: Path) -> Path:
         f"BINDGEN_EXTRA_CLANG_ARGS_{key}": f'--target={OHOS[target]} --sysroot="{sysroot.as_posix()}"',
     })
     export_env("OHOS_SDK_NATIVE", str(sdk))
-    return rsp
+    # Dependency cdylibs need the same target and sysroot as the final core.
+    # Apply Rust flags to every target crate; --target keeps them off host tools.
+    encoded = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
+    if encoded is None:
+        flags = os.environ.get("RUSTFLAGS", "").split()
+    else:
+        flags = encoded.split("\x1f") if encoded else []
+    flags.extend(["-C", f"link-arg=@{rsp.as_posix()}", "-C", f"link-arg=--ld-path={lld.as_posix()}"])
+    os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
 
 
 def export_env(key: str, value: str) -> None:
@@ -136,9 +146,8 @@ def main() -> None:
         build = ["cargo", "ndk", "-t", ANDROID[target], "-P", "28", "--link-libcxx-shared",
                  "rustc", *common, "--message-format=json", "--", "-l", "dylib=c++_shared"]
     elif target in OHOS:
-        rsp = configure_ohos(target, args.out)
-        build = ["cargo", "rustc", *common, "--target", target, "--message-format=json", "--",
-                 "-C", f"link-arg=@{rsp.as_posix()}"]
+        configure_ohos(target, args.out)
+        build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
     else:
         build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
         expected = "Darwin" if target in IOS else DESKTOP[target]
