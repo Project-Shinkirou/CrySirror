@@ -26,9 +26,9 @@ MPL-2.0 for CrySirror-authored files), and `crysirror-nscripter` and
 are in those crates. The workspace license identifies CrySirror-authored
 source; it does not describe all code in the combined library.
 
-The Rust WMV codec also links the LGPL WMA modules. See
-`WMV-WMA-NOTICE.md` in the package ([source notice](../crysirror-codec-wmv/NOTICE.md))
-for the affected files, original copyright notices and FFmpeg references.
+The Rust WMV codec also links LGPL code. See `WMV-WMA-NOTICE.md` in the package
+([source notice](../crysirror-codec-wmv/NOTICE.md)) for the affected video and
+audio files, original copyright notices and FFmpeg references.
 
 ## Exact source and modified builds
 
@@ -50,10 +50,10 @@ source and linked inputs obtainable from the release for as long as its
 binaries are offered; upstream reference files alone are not the source of
 the compiled Rust ports.
 
-To relink against modified WMA code, edit or replace the three Rust modules in
-`crates/crysirror-codec-wmv/src/wma/` in that checkout (preserve their Rust
-interfaces) and run the same `.shinki/core-ci.py` build below with the same
-target, mode and toolchain. Cargo relinks those sources into the replacement
+To relink against modified WMV or WMA code, edit or replace the relevant Rust
+modules in `crates/crysirror-codec-wmv/src/` (preserve their Rust interfaces)
+and run the same `.shinki/core-ci.py` build below with the same target, mode
+and toolchain. Cargo relinks those sources into the replacement
 library; the `compiler-artifact` records in `cargo.jsonl` give its path. Use
 that library in your own build or development install. The official staging
 step requires a clean checkout to prevent modified output from being labelled
