@@ -564,6 +564,13 @@ impl PcmOutput {
         }
         self.watch()
     }
+    /// Stop the device and wait for native callback teardown.
+    pub fn close(&mut self) {
+        self.begin_close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
     /// Explicit recovery after the old device is actually gone. PCM and control
     /// receipts from the previous session cannot enter the new one. Opens lazily.
     pub fn retry(&mut self) -> Result<()> {

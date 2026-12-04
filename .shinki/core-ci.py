@@ -4,10 +4,85 @@
 import argparse
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 
-def configure_msvc_redist() -> Path:
+# Native host tests are fixture-only. Cross rows must link the actual cdylib;
+# a cross-compiled test binary cannot run on the build host.
+DESKTOP = {
+    "x86_64-pc-windows-msvc": "Windows",
+    "x86_64-unknown-linux-gnu": "Linux",
+    "x86_64-apple-darwin": "Darwin",
+    "aarch64-apple-darwin": "Darwin",
+}
+ANDROID = {"aarch64-linux-android": "arm64-v8a", "x86_64-linux-android": "x86_64"}
+IOS = {
+    "aarch64-apple-ios": "iphoneos",
+    "aarch64-apple-ios-sim": "iphonesimulator",
+    "x86_64-apple-ios": "iphonesimulator",
+}
+OHOS = {
+    "aarch64-unknown-linux-ohos": "aarch64-linux-ohos",
+    "x86_64-unknown-linux-ohos": "x86_64-linux-ohos",
+}
+LINUX_DEPS = ("build-essential", "clang", "pkg-config", "libasound2-dev", "libx11-dev")
+NDK_VERSION = "30.0.16248370"
+
+
+def configure_android() -> None:
+    configured = os.environ.get("ANDROID_NDK_HOME")
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    if not configured and not sdk:
+        raise RuntimeError("Set ANDROID_NDK_HOME or ANDROID_HOME for the pinned Android NDK")
+    ndk = Path(configured) if configured else Path(sdk) / "ndk" / NDK_VERSION
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        if not (ndk / "source.properties").is_file() and sdk and not configured:
+            subprocess.run(["sdkmanager", f"--sdk_root={sdk}", f"ndk;{NDK_VERSION}"], check=True)
+        subprocess.run(["cargo", "install", "cargo-ndk", "--locked", "--version", "4.1.2"], check=True)
+    properties = (ndk / "source.properties").read_text(encoding="utf-8")
+    if not any(line.split() == ["Pkg.Revision", "=", NDK_VERSION] for line in properties.splitlines()):
+        raise RuntimeError(f"Use Android NDK {NDK_VERSION}, found {ndk}")
+    ndk = ndk.resolve()
+    export_env("ANDROID_NDK_HOME", str(ndk))
+
+
+def configure_ohos(target: str, out: Path) -> Path:
+    if not (configured := os.environ.get("OHOS_SDK_NATIVE")):
+        raise RuntimeError("Set OHOS_SDK_NATIVE to the DevEco native SDK directory")
+    sdk = Path(configured).resolve()
+    sysroot = sdk / "sysroot"
+    bin_dir = sdk / "llvm/bin"
+    ext = ".exe" if os.name == "nt" else ""
+    clang, clangxx, ar = (bin_dir / f"{name}{ext}" for name in ("clang", "clang++", "llvm-ar"))
+    if not sysroot.is_dir() or not all(tool.is_file() for tool in (clang, clangxx, ar)):
+        raise RuntimeError("OHOS_SDK_NATIVE must contain the LLVM tools and target sysroot")
+    rsp = out.resolve() / "clang-target.rsp"
+    if any(char.isspace() for char in rsp.as_posix()):
+        raise RuntimeError("Use a space-free --out path for OHOS compiler flags")
+    rsp.write_text(f'--target={OHOS[target]}\n"--sysroot={sysroot.as_posix()}"\n', encoding="utf-8", newline="\n")
+    key = target.replace("-", "_")
+    os.environ.update({
+        f"CARGO_TARGET_{key.upper()}_LINKER": str(clang),
+        f"CC_{key}": str(clang),
+        f"CXX_{key}": str(clangxx),
+        f"AR_{key}": str(ar),
+        f"CFLAGS_{key}": f"@{rsp.as_posix()}",
+        f"CXXFLAGS_{key}": f"@{rsp.as_posix()}",
+        f"CXXSTDLIB_{key}": "c++_shared",
+        f"BINDGEN_EXTRA_CLANG_ARGS_{key}": f'--target={OHOS[target]} --sysroot="{sysroot.as_posix()}"',
+    })
+    export_env("OHOS_SDK_NATIVE", str(sdk))
+    return rsp
+
+
+def export_env(key: str, value: str) -> None:
+    os.environ[key] = value
+    if github_env := os.environ.get("GITHUB_ENV"):
+        with Path(github_env).open("a", encoding="utf-8") as environment:
+            environment.write(f"{key}={value}\n")
+
+def configure_msvc_redist() -> None:
     configured = os.environ.get("VCToolsRedistDir")
     if configured:
         redist = Path(configured)
@@ -28,32 +103,61 @@ def configure_msvc_redist() -> Path:
         redist = vc / "Redist/MSVC" / version
     if not any((redist / "x64").glob("Microsoft.VC*.CRT/msvcp140.dll")):
         raise RuntimeError("The x64 Visual C++ redistributable is required to package CrySirror")
-    os.environ["VCToolsRedistDir"] = str(redist)
-    if github_env := os.environ.get("GITHUB_ENV"):
-        with Path(github_env).open("a", encoding="utf-8") as environment:
-            environment.write(f"VCToolsRedistDir={redist}\n")
-    return redist
+    export_env("VCToolsRedistDir", str(redist))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", required=True, choices=["x86_64-pc-windows-msvc"])
-    parser.add_argument("--mode", required=True, choices=["standalone"])
+    parser.add_argument("--target", required=True, choices=[*DESKTOP, *ANDROID, *IOS, *OHOS])
+    parser.add_argument("--mode", required=True, choices=["standalone", "signed-input"])
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
 
-    configure_msvc_redist()
-    root = Path(__file__).resolve().parents[1]
+    target = args.target
+    if args.mode != ("signed-input" if target in IOS or target in OHOS else "standalone"):
+        parser.error(f"{target} does not support {args.mode}")
+
+    host = {"win32": "Windows", "linux": "Linux", "darwin": "Darwin"}[sys.platform]
     args.out.mkdir(parents=True, exist_ok=True)
-    common = ["--locked", "--release", "--lib", "--target", args.target, "-p", "crysirror-shinkiemu"]
-    subprocess.run(["cargo", "test", *common], cwd=root, check=True)
+    common = ["--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
+    if target in ANDROID:
+        configure_android()
+        # cargo-ndk supplies the target and configures the C/C++ toolchain.
+        build = ["cargo", "ndk", "-t", ANDROID[target], "-P", "28", "--link-libcxx-shared",
+                 "rustc", *common, "--message-format=json", "--", "-l", "dylib=c++_shared"]
+    elif target in OHOS:
+        rsp = configure_ohos(target, args.out)
+        build = ["cargo", "rustc", *common, "--target", target, "--message-format=json", "--",
+                 "-C", f"link-arg=@{rsp.as_posix()}"]
+    else:
+        build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
+        expected = "Darwin" if target in IOS else DESKTOP[target]
+        if host != expected:
+            parser.error(f"{target} requires a {expected} host")
+        if host == "Windows":
+            configure_msvc_redist()
+        elif host == "Linux" and os.environ.get("GITHUB_ACTIONS") == "true":
+            subprocess.run(["sudo", "apt-get", "update"], check=True)
+            subprocess.run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *LINUX_DEPS], check=True)
+        elif host == "Darwin":
+            sdk = IOS.get(target, "macosx")
+            os.environ["SDKROOT"] = subprocess.check_output(
+                ["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True,
+            ).strip()
+            if target in IOS:
+                os.environ["IPHONEOS_DEPLOYMENT_TARGET"] = "16.0"
+            else:
+                os.environ["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
+
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        subprocess.run(["rustup", "target", "add", target], check=True)
+    root = Path(__file__).resolve().parents[1]
+    if target in DESKTOP:
+        version = subprocess.check_output(["rustc", "-vV"], cwd=root, text=True)
+        if f"host: {target}" in version.splitlines():
+            subprocess.run(["cargo", "test", *common, "--target", target], cwd=root, check=True)
     with (args.out / "cargo.jsonl").open("wb") as messages:
-        subprocess.run(
-            ["cargo", "build", *common, "--message-format=json"],
-            cwd=root,
-            stdout=messages,
-            check=True,
-        )
+        subprocess.run(build, cwd=root, stdout=messages, check=True)
 
 
 if __name__ == "__main__":

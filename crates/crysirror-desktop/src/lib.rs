@@ -369,7 +369,7 @@ pub(crate) fn boot_headless_game(
     font: Option<PathBuf>,
     nls: Option<&str>,
 ) -> Result<(app::Core, Option<PathBuf>)> {
-    crysirror_launch::core::boot_headless_game(game, Some(state_dir), font, nls, |_| {}, || false)
+    crysirror_launch::core::boot_headless_game(game, Some(state_dir), font, nls, None, |_| {}, || false)
 }
 /// `crysirror play`: engine detection, then the ordinary scripted host with
 /// the game folder as the explicit asset root.

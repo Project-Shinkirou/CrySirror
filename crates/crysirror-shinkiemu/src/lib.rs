@@ -3,6 +3,10 @@
 //! ShinkiEMU ABI entry for CrySirror.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_env = "ohos")]
+mod ohos_audio;
 mod native;
 mod session;
 
@@ -618,6 +622,13 @@ unsafe extern "C" fn open<const INDEX: usize>(
         }
         .map_err(invalid)?;
         let options = unsafe { session_options::<INDEX>(entries) }?;
+        #[cfg(target_os = "android")]
+        android::require_context()?;
+        #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+        let options = session::Options {
+            state_base: unsafe { mobile_state_base(request)? },
+            ..options
+        };
         let path = Path::new(unsafe { request.game_path.text(PATH_LIMIT) }.map_err(invalid)?);
         let services = Session::services(request.session_epoch, request.host.cancellation);
         session::check_cancelled(&services)?;
@@ -638,6 +649,25 @@ unsafe extern "C" fn open<const INDEX: usize>(
         }
         Ok(())
     })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+unsafe fn mobile_state_base(request: &abi::OpenRequest) -> Result<Option<std::path::PathBuf>, Failure> {
+    if let Some(directories) = unsafe { abi::OpenRequestDirectoriesV1::from_request(request) }.map_err(invalid)? {
+        let data = unsafe { directories.data_directory.text(abi::MAX_HOST_DIRECTORY_BYTES) }.map_err(invalid)?;
+        if !data.is_empty() {
+            let data = Path::new(data);
+            if !data.is_absolute() || data.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(invalid(abi::INVALID_ARGUMENT));
+            }
+            return Ok(Some(data.to_owned()));
+        }
+    }
+    #[cfg(target_os = "ios")]
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|path| path.is_absolute()) {
+        return Ok(Some(home.join("Library/Application Support")));
+    }
+    Err(Failure::new(abi::INVALID_STATE, "CRYSIRROR_DATA_DIRECTORY", "CrySirror needs an absolute app data directory"))
 }
 
 /// The host serializes ordinary callbacks, and close waits for cancel to finish.
@@ -792,6 +822,13 @@ unsafe extern "C" fn extension(
         return abi::INVALID_ARGUMENT;
     }
     unsafe { output.write(ptr::null()) };
+    #[cfg(target_os = "android")]
+    if version == abi::ANDROID_CONTEXT_VERSION
+        && unsafe { name.text(64) }.ok().map(str::as_bytes) == Some(abi::ANDROID_CONTEXT_EXTENSION)
+    {
+        unsafe { output.write((&raw const android::CONTEXT).cast()) };
+        return abi::OK;
+    }
     if version != 1 || unsafe { name.text(64) }.ok() != Some("shinki.emu.multi_core") {
         return abi::UNSUPPORTED;
     }

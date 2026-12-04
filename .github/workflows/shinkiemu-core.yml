@@ -12,13 +12,26 @@ permissions:
   contents: read
 
 jobs:
-  windows:
+  stage:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022, mode: standalone }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, mode: standalone }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel, mode: standalone }
+          - { target: aarch64-apple-darwin, runner: macos-15, mode: standalone }
+          - { target: aarch64-linux-android, runner: ubuntu-24.04, mode: standalone }
+          - { target: x86_64-linux-android, runner: ubuntu-24.04, mode: standalone }
+          - { target: aarch64-apple-ios, runner: macos-15, mode: signed-input }
+          - { target: aarch64-apple-ios-sim, runner: macos-15, mode: signed-input }
+          - { target: x86_64-apple-ios, runner: macos-15-intel, mode: signed-input }
     uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@ed344e07b3e4a29cbaca168a135050327300060a
     with:
       corekit-rev: ed344e07b3e4a29cbaca168a135050327300060a
-      runner: windows-2022
-      target: x86_64-pc-windows-msvc
-      mode: standalone
+      runner: ${{ matrix.runner }}
+      target: ${{ matrix.target }}
+      mode: ${{ matrix.mode }}
       plugin-id: CrySirror
       producer: crysirror-shinkiemu
       attribution: .shinki/attribution.json

@@ -22,7 +22,18 @@ pub(super) const INITIAL_CONTEXT: u64 = 1;
 pub(super) const INITIAL_OUTPUT_EPOCH: u64 = 1;
 const QUEUE_CAPACITY: usize = 32;
 
+// Join on normal close, runtime failure and unwinding. A dlopened core must
+// not leave a device thread executing in the library after session teardown.
+struct Audio(crysirror_audio::pcm_output::PcmOutput);
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 pub(super) struct Options {
+    pub(super) state_base: Option<PathBuf>,
     pub(super) skip_disc_check: bool,
     pub(super) mixed_resource_names: bool,
     pub(super) simplified_chinese: bool,
@@ -33,6 +44,7 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            state_base: None,
             skip_disc_check: false,
             mixed_resource_names: false,
             simplified_chinese: false,
@@ -448,6 +460,7 @@ fn run(
         None,
         font,
         None,
+        options.state_base.as_deref(),
         |plan| {
             if options.skip_disc_check {
                 plan.project["clients"][0]["config"]["skip_disc_check"] = true.into();
@@ -480,7 +493,11 @@ fn run(
     let mut extended_keys = 0;
     let mut generation = 0u64;
     let mut paused = false;
-    let mut audio = (!options.null_audio).then(crysirror_audio::pcm_output::PcmOutput::default);
+    #[cfg(not(target_env = "ohos"))]
+    let make_audio = crysirror_audio::pcm_output::PcmOutput::default;
+    #[cfg(target_env = "ohos")]
+    let make_audio = || crysirror_audio::pcm_output::PcmOutput::with_backend(crate::ohos_audio::Backend);
+    let mut audio = (!options.null_audio).then(|| Audio(make_audio()));
     let mut audio_epoch = player.rt().restored;
     let start = Instant::now();
     let interval = Duration::from_nanos(16_666_667);
@@ -532,7 +549,7 @@ fn run(
                 input.buttons_pressed = 0;
                 let epoch = player.rt().restored;
                 let pcm = player.take_pcm_output()?;
-                if let Some(audio) = &mut audio {
+                if let Some(Audio(audio)) = &mut audio {
                     if epoch != audio_epoch {
                         audio.reset();
                         audio_epoch = epoch;
@@ -595,12 +612,12 @@ fn run(
             Ok(Command::SetPaused(value)) => {
                 paused = value;
                 if paused {
-                    if let Some(audio) = &mut audio {
+                    if let Some(Audio(audio)) = &mut audio {
                         audio.pause();
                     }
                 } else {
                     last_tick = Some(Instant::now());
-                    if let Some(audio) = &mut audio {
+                    if let Some(Audio(audio)) = &mut audio {
                         audio.resume();
                     }
                 }
@@ -616,9 +633,6 @@ fn run(
             Ok(Command::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-    }
-    if let Some(audio) = &mut audio {
-        audio.begin_close();
     }
     Ok(())
 }

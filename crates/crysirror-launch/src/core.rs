@@ -141,6 +141,10 @@ pub fn state_dir_base() -> PathBuf {
 /// Installed copies use separate save roots. Preserve the desktop player's
 /// stable folder hash and exclude launch arguments from save identity.
 pub fn installed_state_dir(project: &Project, source: &str) -> Result<PathBuf> {
+    installed_state_dir_in(&state_dir_base(), project, source)
+}
+
+fn installed_state_dir_in(base: &Path, project: &Project, source: &str) -> Result<PathBuf> {
     let folder = source.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
@@ -153,7 +157,7 @@ pub fn installed_state_dir(project: &Project, source: &str) -> Result<PathBuf> {
         }
     }
     let fingerprint = identity.fingerprint()?;
-    Ok(state_dir_base()
+    Ok(base
         .join("CrySirror")
         .join(format!("{}-{folder:016x}", &fingerprint[..8])))
 }
@@ -165,6 +169,7 @@ pub fn boot_headless_game(
     state_override: Option<&Path>,
     font: Option<PathBuf>,
     nls: Option<&str>,
+    state_base: Option<&Path>,
     configure: impl FnOnce(&mut Plan),
     cancelled: impl Fn() -> bool,
 ) -> Result<(Core, Option<PathBuf>)> {
@@ -179,7 +184,8 @@ pub fn boot_headless_game(
     ensure!(!cancelled(), "native launch cancelled");
     let state_dir = match state_override {
         Some(path) => path.to_owned(),
-        None => installed_state_dir(
+        None => installed_state_dir_in(
+            state_base.map_or_else(state_dir_base, Path::to_path_buf).as_path(),
             &serde_json::from_value(plan.project.clone())?,
             &dir.to_string_lossy(),
         )?,

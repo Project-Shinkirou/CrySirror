@@ -3275,10 +3275,12 @@ name = "crysirror-shinkiemu"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "cc",
  "crysirror-audio",
  "crysirror-core",
  "crysirror-launch",
  "crysirror-wgpu",
+ "ndk-context",
  "pollster 0.3.0",
  "shinki-emu-abi",
  "shinki-emu-build",

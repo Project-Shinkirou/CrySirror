@@ -399,7 +399,7 @@ pub fn open_url(url: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
         Err(failure(&output))
     }
 }
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 fn clipboard_contents(request: &DesktopRequest) -> Result<()> {
     // On X11 the writing process retains clipboard ownership until another
     // owner replaces it. Keep the connection after the worker completes.
@@ -417,7 +417,7 @@ fn clipboard_contents(request: &DesktopRequest) -> Result<()> {
     }.map_err(fail)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
 fn clipboard_contents(_: &DesktopRequest) -> Result<()> {
     Err(Error::Unsupported("system image clipboard"))
 }
