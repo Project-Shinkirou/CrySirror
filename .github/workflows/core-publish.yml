@@ -1,0 +1,73 @@
+name: Publish ShinkiEMU standalone core
+
+on:
+  push:
+    tags: ['*-shinki-*']
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'Project-Shinkirou/CrySirror' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    env:
+      CORE_ATTRIBUTION: .shinki/attribution.json
+      CORE_TARGETS: '["x86_64-pc-windows-msvc"]'
+    outputs:
+      attribution: ${{ steps.release.outputs.attribution }}
+      targets: ${{ steps.release.outputs.targets }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a release commit on codex/shinkiemu-all-engines and tracked attribution
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/codex/shinkiemu-all-engines; then
+            echo '::error::The tagged commit must be on the canonical codex/shinkiemu-all-engines branch'
+            exit 1
+          fi
+          if [[ ! -f "$CORE_ATTRIBUTION" || -L "$CORE_ATTRIBUTION" ]] ||
+             ! git ls-files --error-unmatch -- "$CORE_ATTRIBUTION" >/dev/null; then
+            echo '::error::The tagged commit must track a release-owner-reviewed .shinki/attribution.json'
+            exit 1
+          fi
+          printf 'attribution=%s\ntargets=%s\n' "$CORE_ATTRIBUTION" "$CORE_TARGETS" >> "$GITHUB_OUTPUT"
+
+  stage:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.preflight.outputs.targets) }}
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@ed344e07b3e4a29cbaca168a135050327300060a
+    with:
+      corekit-rev: ed344e07b3e4a29cbaca168a135050327300060a
+      runner: windows-2022
+      target: ${{ matrix.target }}
+      mode: standalone
+      plugin-id: CrySirror
+      producer: crysirror-shinkiemu
+      attribution: ${{ needs.preflight.outputs.attribution }}
+      about-config: .shinki/about.toml
+      upload: true
+
+  publish:
+    needs: [preflight, stage]
+    permissions:
+      contents: write
+      actions: read
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@7e102fa5db81be09e2eb8244eb6a1ddccaea7625
+    with:
+      corekit-rev: 7e102fa5db81be09e2eb8244eb6a1ddccaea7625
+      plugin-id: CrySirror
+      targets: ${{ needs.preflight.outputs.targets }}
+      attribution: ${{ needs.preflight.outputs.attribution }}
+      artifact-pattern: standalone-CrySirror-*
