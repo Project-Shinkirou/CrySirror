@@ -28,7 +28,40 @@ OHOS = {
     "x86_64-unknown-linux-ohos": "x86_64-linux-ohos",
 }
 LINUX_DEPS = ("build-essential", "clang", "pkg-config", "libasound2-dev", "libx11-dev")
+LINUX_JDK = "openjdk-17-jdk-headless"
 NDK_VERSION = "30.0.16248370"
+
+
+def configure_host_java(host: str, target: str) -> None:
+    # Ruffle's ASC looks up `java` on PATH, while sdkmanager prefers JAVA_HOME.
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    home = os.environ.get("JAVA_HOME")
+    if hosted and host == "Linux":
+        packages = (*LINUX_DEPS, LINUX_JDK) if target in DESKTOP else (LINUX_JDK,)
+        subprocess.run(["sudo", "apt-get", "update"], check=True)
+        subprocess.run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *packages], check=True)
+        home = "/usr/lib/jvm/java-17-openjdk-amd64"
+    elif hosted:
+        arch = os.environ["RUNNER_ARCH"]
+        home = os.environ.get(f"JAVA_HOME_17_{arch.lower()}") or os.environ.get(f"JAVA_HOME_17_{arch}")
+        if not home:
+            raise RuntimeError(f"The {host} {arch} runner must provide a Java 17 JDK")
+    elif host == "Darwin" and not home:
+        located = subprocess.run(["/usr/libexec/java_home", "-F", "-v", "17"],
+                                 capture_output=True, text=True, check=False)
+        if located.returncode == 0:
+            home = located.stdout.strip()
+
+    java = "java"
+    if home:
+        bin_dir = Path(home) / "bin"
+        java = str(bin_dir / ("java.exe" if host == "Windows" else "java"))
+        os.environ["JAVA_HOME"] = home
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ["PATH"]
+    try:
+        subprocess.run([java, "-version"], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError("Install a host Java 17 JDK and set JAVA_HOME for Ruffle and Android SDK tools") from error
 
 
 def configure_android(target: str) -> None:
@@ -147,6 +180,10 @@ def main() -> None:
         parser.error(f"{target} does not support {args.mode}")
 
     host = {"win32": "Windows", "linux": "Linux", "darwin": "Darwin"}[sys.platform]
+    expected = DESKTOP.get(target, "Darwin" if target in IOS else host)
+    if host != expected:
+        parser.error(f"{target} requires a {expected} host")
+    configure_host_java(host, target)
     args.out.mkdir(parents=True, exist_ok=True)
     common = ["--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
     if target in ANDROID:
@@ -158,14 +195,8 @@ def main() -> None:
         build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
     else:
         build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
-        expected = "Darwin" if target in IOS else DESKTOP[target]
-        if host != expected:
-            parser.error(f"{target} requires a {expected} host")
         if host == "Windows":
             configure_msvc_redist()
-        elif host == "Linux" and os.environ.get("GITHUB_ACTIONS") == "true":
-            subprocess.run(["sudo", "apt-get", "update"], check=True)
-            subprocess.run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *LINUX_DEPS], check=True)
         elif host == "Darwin":
             sdk = IOS.get(target, "macosx")
             os.environ["SDKROOT"] = subprocess.check_output(

@@ -1,6 +1,5 @@
 [package]
-license-file.workspace = true
-license.workspace = true
+license = "MPL-2.0 AND LGPL-2.1-or-later"
 publish = false
 autobins = false
 autoexamples = false

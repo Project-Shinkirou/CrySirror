@@ -17,18 +17,62 @@ data directory; iOS can use its sandbox `Library/Application Support`. Android
 uses `AndroidContextV1` to bind the process's JavaVM and Application reference
 before opening CPAL. OpenHarmony uses OHAudio with the same CrySirror PCM worker.
 
-The [workspace license](../../LICENSE) and dependency notices apply. The
-package producer collects the license and source information for dependencies
-linked into the native library.
+The core links GPL code in the same shared library. `crysirror-launch`
+directly pulls in `crysirror-formats-arc` and `crysirror-circus`
+(GPL-3.0-or-later), `crysirror-minori` (GPL-3.0-only for its adopted files,
+MPL-2.0 for CrySirror-authored files), and `crysirror-nscripter` and
+`crysirror-system4` (GPL-2.0-or-later). System4 pulls in
+`crysirror-text-legacy` (GPL-2.0-or-later). Their license and source ledgers
+are in those crates. The workspace license identifies CrySirror-authored
+source; it does not describe all code in the combined library.
+
+The Rust WMV codec also links the LGPL WMA modules. See
+`WMV-WMA-NOTICE.md` in the package ([source notice](../crysirror-codec-wmv/NOTICE.md))
+for the affected files, original copyright notices and FFmpeg references.
+
+## Exact source and modified builds
+
+Use `identity.adapter.repo` and `identity.adapter.commit` in the standalone
+ZIP's `core.json` (or `repo` and `commit` in a Manager input's `origin.json`):
+
+```sh
+git clone https://github.com/Project-Shinkirou/CrySirror.git CrySirror
+cd CrySirror
+git checkout --detach "$ADAPTER_COMMIT"
+cargo fetch --locked --target "$TARGET"
+```
+
+This checkout provides the workspace and vendored source, the lockfile for
+registry and Git sources, and the library build and install controls below.
+The package's `licenses/pinned-sources.txt` records Git revisions and
+`licenses/rust-licenses.html` records dependency notices. Keep the exact
+source and linked inputs obtainable from the release for as long as its
+binaries are offered; upstream reference files alone are not the source of
+the compiled Rust ports.
+
+To relink against modified WMA code, edit or replace the three Rust modules in
+`crates/crysirror-codec-wmv/src/wma/` in that checkout (preserve their Rust
+interfaces) and run the same `.shinki/core-ci.py` build below with the same
+target, mode and toolchain. Cargo relinks those sources into the replacement
+library; the `compiler-artifact` records in `cargo.jsonl` give its path. Use
+that library in your own build or development install. The official staging
+step requires a clean checkout to prevent modified output from being labelled
+as the official release. For a Manager-bundled iOS Framework or OHOS library,
+rebuilding the core is only the first step: test and document how recipients
+can replace it and sign/install the modified app for each distribution channel.
 
 ## Build the ShinkiEMU library
 
 Run from this repository with Python 3.11+, Rust stable (at least 1.99), and the
 requested Rust target installed. These commands produce the ABI v3 library and
 Cargo build receipt, not the separate CrySirror application in `platform/`.
+Ruffle needs a host Java executable. Install a Java 17 JDK and set `JAVA_HOME`
+to its installation directory before building. The build driver puts the
+host JDK on `PATH` for Ruffle and sets `JAVA_HOME` for Android's `sdkmanager`.
 
 | Target | Mode | Native requirements |
 | --- | --- | --- |
+| `x86_64-pc-windows-msvc` | `standalone` | Visual Studio C++ toolset and x64 redistributable |
 | `x86_64-unknown-linux-gnu` | `standalone` | Ubuntu 24.04: `build-essential clang pkg-config libasound2-dev libx11-dev` |
 | `x86_64-apple-darwin` | `standalone` | macOS and Xcode with `macosx` SDK; minimum 13 |
 | `aarch64-apple-darwin` | `standalone` | macOS and Xcode with `macosx` SDK; minimum 13 |

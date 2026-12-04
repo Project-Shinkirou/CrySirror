@@ -31,6 +31,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             workspace.join("crates/crysirror-formats-arc/LICENSE.md"),
             "archive-formats-LICENSE.md",
         ),
+        (
+            workspace.join("crates/crysirror-minori/LICENSE-GPL-3.0"),
+            "GPL-3.0.txt",
+        ),
+        (
+            workspace.join("crates/crysirror-codec-wmv/COPYING.LGPLv2.1"),
+            "LGPL-2.1.txt",
+        ),
+        (
+            workspace.join("crates/crysirror-codec-wmv/NOTICE.md"),
+            "WMV-WMA-NOTICE.md",
+        ),
     ] {
         println!("cargo:rerun-if-changed={}", source.display());
         manifest.licenses.push(BuildAsset {

@@ -16,9 +16,19 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CORE_ATTRIBUTION: .shinki/attribution.json
-      CORE_TARGETS: '["x86_64-pc-windows-msvc"]'
+      CORE_BRANCH: codex/shinkiemu-all-engines
+      CORE_MATRIX: >-
+        [
+          {"target":"x86_64-pc-windows-msvc","runner":"windows-2022"},
+          {"target":"x86_64-unknown-linux-gnu","runner":"ubuntu-24.04"},
+          {"target":"x86_64-apple-darwin","runner":"macos-15-intel"},
+          {"target":"aarch64-apple-darwin","runner":"macos-15"},
+          {"target":"aarch64-linux-android","runner":"ubuntu-24.04"},
+          {"target":"x86_64-linux-android","runner":"ubuntu-24.04"}
+        ]
     outputs:
       attribution: ${{ steps.release.outputs.attribution }}
+      matrix: ${{ steps.release.outputs.matrix }}
       targets: ${{ steps.release.outputs.targets }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -30,7 +40,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/codex/shinkiemu-all-engines; then
+          if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/$CORE_BRANCH"; then
             echo '::error::The tagged commit must be on the canonical codex/shinkiemu-all-engines branch'
             exit 1
           fi
@@ -39,18 +49,34 @@ jobs:
             echo '::error::The tagged commit must track a release-owner-reviewed .shinki/attribution.json'
             exit 1
           fi
-          printf 'attribution=%s\ntargets=%s\n' "$CORE_ATTRIBUTION" "$CORE_TARGETS" >> "$GITHUB_OUTPUT"
+          sequence=$(jq -er --arg branch "$CORE_BRANCH" '
+            select(.adapter_branch == $branch) | .release_sequence
+            | select(type == "number" and . > 0 and . <= 9007199254740991 and floor == .)
+          ' "$CORE_ATTRIBUTION") || {
+            echo '::error::Expected canonical adapter branch and a valid release sequence in attribution'
+            exit 1
+          }
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_NAME" != "$version-shinki-$sequence" ]]; then
+            echo "::error::Expected tag $version-shinki-$sequence for the tracked release identity"
+            exit 1
+          fi
+          matrix=$(jq -c '{include: .}' <<< "$CORE_MATRIX")
+          targets=$(jq -c 'map(.target)' <<< "$CORE_MATRIX")
+          {
+            printf 'attribution=%s\n' "$CORE_ATTRIBUTION"
+            printf 'matrix=%s\ntargets=%s\n' "$matrix" "$targets"
+          } >> "$GITHUB_OUTPUT"
 
   stage:
     needs: preflight
     strategy:
       fail-fast: false
-      matrix:
-        target: ${{ fromJSON(needs.preflight.outputs.targets) }}
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@ed344e07b3e4a29cbaca168a135050327300060a
     with:
       corekit-rev: ed344e07b3e4a29cbaca168a135050327300060a
-      runner: windows-2022
+      runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: standalone
       plugin-id: CrySirror
