@@ -594,7 +594,7 @@ unsafe extern "C" fn probe<const INDEX: usize>(
 }
 
 unsafe extern "C" fn open<const INDEX: usize>(
-    request: *const abi::OpenRequest,
+    raw_request: *const abi::OpenRequest,
     output: *mut abi::OpenResult,
     error: *mut abi::Error,
 ) -> abi::Status {
@@ -604,7 +604,10 @@ unsafe extern "C" fn open<const INDEX: usize>(
         }
         // Leave no owned handle on any failed open, even without a successful result.
         unsafe { (&raw mut (*output).session).write(ptr::null_mut()) };
-        let request = unsafe { request.as_ref() }.ok_or_else(|| invalid(abi::INVALID_ARGUMENT))?;
+        if !raw_request.is_aligned() {
+            return Err(invalid(abi::INVALID_ARGUMENT));
+        }
+        let request = unsafe { raw_request.as_ref() }.ok_or_else(|| invalid(abi::INVALID_ARGUMENT))?;
         if !request.header.accepts::<abi::OpenRequest>()
             || !request.host.header.accepts::<abi::HostServices>()
             || request.host.cancellation.is_cancelled.is_none()
@@ -626,7 +629,7 @@ unsafe extern "C" fn open<const INDEX: usize>(
         android::require_context()?;
         #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
         let options = session::Options {
-            state_base: unsafe { mobile_state_base(request)? },
+            state_base: Some(unsafe { mobile_state_base(raw_request)? }),
             ..options
         };
         let path = Path::new(unsafe { request.game_path.text(PATH_LIMIT) }.map_err(invalid)?);
@@ -652,22 +655,31 @@ unsafe extern "C" fn open<const INDEX: usize>(
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-unsafe fn mobile_state_base(request: &abi::OpenRequest) -> Result<Option<std::path::PathBuf>, Failure> {
-    if let Some(directories) = unsafe { abi::OpenRequestDirectoriesV1::from_request(request) }.map_err(invalid)? {
-        let data = unsafe { directories.data_directory.text(abi::MAX_HOST_DIRECTORY_BYTES) }.map_err(invalid)?;
+unsafe fn mobile_state_base(request: *const abi::OpenRequest) -> Result<std::path::PathBuf, Failure> {
+    let directories = unsafe { abi::OpenRequestDirectoriesV1::from_request(request) }.map_err(invalid)?;
+    if let Some(directories) = directories {
+        let data = unsafe { directories.data_directory.text(abi::MAX_HOST_DIRECTORY_BYTES) }
+            .map_err(invalid)?;
         if !data.is_empty() {
             let data = Path::new(data);
             if !data.is_absolute() || data.as_os_str().as_encoded_bytes().contains(&0) {
                 return Err(invalid(abi::INVALID_ARGUMENT));
             }
-            return Ok(Some(data.to_owned()));
+            return Ok(data.to_owned());
         }
     }
     #[cfg(target_os = "ios")]
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|path| path.is_absolute()) {
-        return Ok(Some(home.join("Library/Application Support")));
+    if let Some(home) = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(home.join("Library/Application Support"));
     }
-    Err(Failure::new(abi::INVALID_STATE, "CRYSIRROR_DATA_DIRECTORY", "CrySirror needs an absolute app data directory"))
+    Err(Failure::new(
+        abi::INVALID_STATE,
+        "CRYSIRROR_DATA_DIRECTORY",
+        "CrySirror needs an absolute app data directory",
+    ))
 }
 
 /// The host serializes ordinary callbacks, and close waits for cancel to finish.

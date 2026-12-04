@@ -11,10 +11,15 @@ VM, renderer, audio, virtual windows and saved-game formats. The adapter owns
 the worker and translates ABI input, published frames and cancellation. The
 default save location uses the same installed-game resolver as the CrySirror
 desktop player.
+
 On mobile, the adapter resolves that same per-game path under the app's private
 data directory; iOS can use its sandbox `Library/Application Support`. Android
 uses `AndroidContextV1` to bind the process's JavaVM and Application reference
 before opening CPAL. OpenHarmony uses OHAudio with the same CrySirror PCM worker.
+
+The [workspace license](../../LICENSE) and dependency notices apply. The
+package producer collects the license and source information for dependencies
+linked into the native library.
 
 ## Build the ShinkiEMU library
 
@@ -62,7 +67,3 @@ for the host's receipt review and signing. The iOS binary uses
 `@rpath/CrySirror.framework/CrySirror`; OHOS uses `libshinki_emu_crysirror.so`.
 The Android ZIP carries its C++ runtime and has no separate Java host artifact.
 These recipes establish build inputs; actual platform acceptance is separate.
-
-The [workspace license](../../LICENSE) and dependency notices apply. The
-package producer collects the license and source information for dependencies
-linked into the native library.

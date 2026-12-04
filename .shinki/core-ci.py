@@ -33,15 +33,25 @@ NDK_VERSION = "30.0.16248370"
 def configure_android() -> None:
     configured = os.environ.get("ANDROID_NDK_HOME")
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-    if not configured and not sdk:
-        raise RuntimeError("Set ANDROID_NDK_HOME or ANDROID_HOME for the pinned Android NDK")
-    ndk = Path(configured) if configured else Path(sdk) / "ndk" / NDK_VERSION
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        if not (ndk / "source.properties").is_file() and sdk and not configured:
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    if hosted and sdk:
+        # Hosted runners also export their default NDK, which is not our pin.
+        ndk = Path(sdk) / "ndk" / NDK_VERSION
+        if not (ndk / "source.properties").is_file():
             subprocess.run(["sdkmanager", f"--sdk_root={sdk}", f"ndk;{NDK_VERSION}"], check=True)
+    elif configured:
+        ndk = Path(configured)
+    elif sdk:
+        ndk = Path(sdk) / "ndk" / NDK_VERSION
+    else:
+        raise RuntimeError("Set ANDROID_NDK_HOME or ANDROID_HOME for the pinned Android NDK")
+    if hosted:
         subprocess.run(["cargo", "install", "cargo-ndk", "--locked", "--version", "4.1.2"], check=True)
     properties = (ndk / "source.properties").read_text(encoding="utf-8")
-    if not any(line.split() == ["Pkg.Revision", "=", NDK_VERSION] for line in properties.splitlines()):
+    revision = next((value.strip() for key, _, value in
+                     (line.partition("=") for line in properties.splitlines())
+                     if key.strip() == "Pkg.Revision"), None)
+    if revision != NDK_VERSION:
         raise RuntimeError(f"Use Android NDK {NDK_VERSION}, found {ndk}")
     ndk = ndk.resolve()
     export_env("ANDROID_NDK_HOME", str(ndk))
