@@ -913,24 +913,65 @@ mod tests {
     }
 
     #[test]
-    fn all_logical_entries_can_be_selected_without_game_data() {
-        let mut ids = std::collections::BTreeSet::new();
-        for engine in &ENGINES {
-            let mut table = ptr::null();
+    fn runtime_manifest_matches_all_logical_selection_tables() {
+        let runtime: serde_json::Value =
+            serde_json::from_str(include_str!("../../../.shinki/runtime.json")).unwrap();
+        let mut package_api = ptr::null();
+        assert_eq!(
+            unsafe { shinki_emu_query(abi::ABI_VERSION, &mut package_api) },
+            abi::OK
+        );
+        let package = describe_test_core(package_api);
+        assert_eq!(
+            runtime["display_name"],
+            unsafe { package.display_name.text(128) }.unwrap()
+        );
+        let package_api = unsafe { &*package_api };
+        let mut multi_core = ptr::null();
+        assert_eq!(
+            unsafe {
+                package_api.extension.unwrap()(
+                    abi::Bytes::from_static(b"shinki.emu.multi_core"),
+                    1,
+                    &mut multi_core,
+                )
+            },
+            abi::OK
+        );
+        assert!(!multi_core.is_null());
+        let select = unsafe { &*multi_core.cast::<MultiCoreV1>() }
+            .select_plugin
+            .unwrap();
+
+        // The package ID is a query alias for the router, not a logical engine.
+        let mut engines: Vec<_> = ENGINES.iter().collect();
+        engines.sort_unstable_by_key(|engine| engine.plugin);
+        assert!(engines.windows(2).all(|pair| pair[0].plugin < pair[1].plugin));
+        let rows = runtime["implementations"].as_array().unwrap();
+        assert_eq!(rows.len(), engines.len());
+        for (row, engine) in rows.iter().zip(engines) {
+            assert_eq!(row["plugin_id"], engine.plugin);
+            let mut selected = ptr::null();
             assert_eq!(
                 unsafe {
-                    select_plugin(
+                    select(
                         abi::Bytes::from_static(engine.plugin.as_bytes()),
-                        &mut table,
+                        &mut selected,
                         ptr::null_mut(),
                     )
                 },
                 abi::OK
             );
-            let descriptor = describe_test_core(table);
-            let id = unsafe { descriptor.plugin_id.text(128) }.unwrap();
-            assert!(ids.insert(id));
-            assert_eq!(id, engine.plugin);
+            assert!(!ptr::eq(selected, package_api));
+            let descriptor = describe_test_core(selected);
+            assert_eq!(
+                row["plugin_id"],
+                unsafe { descriptor.plugin_id.text(128) }.unwrap()
+            );
+            assert_eq!(
+                row["family_id"],
+                unsafe { descriptor.family_id.text(128) }.unwrap()
+            );
         }
     }
 }

@@ -33,4 +33,5 @@ cc = "1"
 shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3.12"

@@ -3282,6 +3282,7 @@ dependencies = [
  "crysirror-wgpu",
  "ndk-context",
  "pollster 0.3.0",
+ "serde_json",
  "shinki-emu-abi",
  "shinki-emu-build",
  "tempfile",
