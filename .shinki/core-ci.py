@@ -198,13 +198,15 @@ def main() -> None:
         if host == "Windows":
             configure_msvc_redist()
         elif host == "Darwin":
-            sdk = IOS.get(target, "macosx")
-            os.environ["SDKROOT"] = subprocess.check_output(
-                ["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True,
-            ).strip()
             if target in IOS:
+                # Cargo also builds macOS host tools, including dependencies
+                # that compile C. Let rustc and cc pick the SDK per target.
+                os.environ.pop("SDKROOT", None)
                 os.environ["IPHONEOS_DEPLOYMENT_TARGET"] = "16.0"
             else:
+                os.environ["SDKROOT"] = subprocess.check_output(
+                    ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True,
+                ).strip()
                 os.environ["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
 
     if os.environ.get("GITHUB_ACTIONS") == "true":
