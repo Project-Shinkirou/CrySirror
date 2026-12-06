@@ -4,8 +4,8 @@
 //! (desktop window, offscreen, console) performs between ticks.
 use crate::{desktop_provider, detect::{self, Plan}, integrated_roots, nls, source_path, virtual_window};
 use anyhow::{bail, ensure, Context, Result};
-use crysirror_runtime::{AdapterRegistry, Project, Runtime};
-use crysirror_wgpu::Renderer;
+use crysirror_runtime::{AdapterRegistry, Project, Runtime, assets::SurfaceSnapshot, frame::RenderSnapshot};
+use crysirror_wgpu::{Renderer, realtime::RealtimeReadback};
 use std::{io::Read, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 
 /// What a host drives: a plain runtime, or the engine App with
@@ -386,6 +386,65 @@ pub fn load_fonts(rt: &mut Runtime, override_font: Option<&Path>) -> Result<()> 
     }
     Ok(())
 }
+
+pub use crysirror_wgpu::realtime::ReadbackFrame as RealtimeFrame;
+
+/// A bounded host presentation output. Native capture requests and layer
+/// histories still run through `materialize_canvases` on the owner tick,
+/// regardless of whether a presentation slot is available.
+#[derive(Default)]
+pub struct RealtimeOutput {
+    readback: RealtimeReadback,
+}
+
+impl RealtimeOutput {
+    /// Submit one frame, or return false before extracting the scene if the
+    /// readback pool is full or draining its previous raster dimensions.
+    pub fn try_render(&mut self, renderer: &mut Renderer, rt: &mut Runtime, raster: [u32; 2]) -> Result<bool> {
+        let Some(slot) = self.readback.try_reserve(renderer, raster)? else {
+            return Ok(false);
+        };
+        // Complete this tick's VFX and freeze the same scene, transition and
+        // surface leases as still capture. Only the CPU snapshot fences remain
+        // here; the normal render and its staging copy share one GPU submission.
+        rt.finish_vfx_offline()?;
+        let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
+        let (scene, surfaces) = install_render_snapshot(renderer, rt, snapshot)?;
+        let (logical, background) = (rt.project.canvas, rt.project.background);
+        rt.assets.with_frame_surfaces(surfaces, |assets| {
+            slot.render(renderer, &scene, assets, logical, background)
+        })?;
+        Ok(true)
+    }
+
+    /// Poll without waiting for GPU completion. Frames are delivered in submission order.
+    pub fn poll(&mut self, renderer: &Renderer) -> Result<Option<RealtimeFrame>> {
+        self.readback.poll(renderer)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.readback.has_pending()
+    }
+
+    /// Discard unpublished output and release readback resources on shutdown.
+    pub fn quiesce(&mut self, renderer: &Renderer) -> Result<()> {
+        self.readback.quiesce(renderer)
+    }
+}
+
+fn install_render_snapshot(
+    renderer: &mut Renderer,
+    rt: &Runtime,
+    snapshot: RenderSnapshot,
+) -> Result<(crysirror_core::state::SceneState, SurfaceSnapshot)> {
+    renderer.set_profiler(rt.profiler.clone(), snapshot.frame);
+    renderer.set_scene3d(snapshot.simple.as_ref())?;
+    renderer.set_pbr_scene(snapshot.pbr)?;
+    renderer.set_engine_frame(snapshot.layers)?;
+    renderer.set_transition(snapshot.transition)?;
+    Ok((snapshot.scene, snapshot.surfaces))
+}
+
 /// Render a complete offscreen frame into memory for a host-owned output.
 pub fn capture_offline(
     renderer: &mut Renderer,
@@ -394,16 +453,12 @@ pub fn capture_offline(
 ) -> Result<image::RgbaImage> {
     rt.finish_vfx_offline()?;
     let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
-    renderer.set_profiler(rt.profiler.clone(), snapshot.frame);
-    renderer.set_scene3d(snapshot.simple.as_ref())?;
-    renderer.set_pbr_scene(snapshot.pbr)?;
-    renderer.set_engine_frame(snapshot.layers)?;
-    renderer.set_transition(snapshot.transition)?;
+    let (scene, surfaces) = install_render_snapshot(renderer, rt, snapshot)?;
     load_fonts(rt, font)?;
     let scale = rt.host.engine.ui.capture_scale.map_or(1, |(_, scale)| scale);
-    rt.assets.with_frame_surfaces(snapshot.surfaces, |assets| {
+    rt.assets.with_frame_surfaces(surfaces, |assets| {
         renderer.capture_scaled(
-            &snapshot.scene,
+            &scene,
             assets,
             rt.project.canvas,
             rt.project.background,

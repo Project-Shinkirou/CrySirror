@@ -25,6 +25,7 @@ mod ray_lite;
 pub mod rt_capabilities;
 mod rt_pbr;
 mod sampling;
+pub mod realtime;
 pub mod text;
 mod transition;
 mod render_targets;
@@ -1925,6 +1926,18 @@ impl Renderer {
         canvas: [u32; 2],
         background: [u8; 4],
     ) -> Result<()> {
+        self.render_inner(scene, assets, target, canvas, background, None)
+    }
+
+    fn render_inner(
+        &mut self,
+        scene: &SceneState,
+        assets: &mut Assets,
+        target: RenderTarget<'_>,
+        canvas: [u32; 2],
+        background: [u8; 4],
+        mut readback: Option<&mut realtime::FrameCopy<'_>>,
+    ) -> Result<()> {
         ensure!(
             target.size.iter().all(|n| *n > 0) && canvas.iter().all(|n| *n > 0),
             "zero-size render target"
@@ -2346,7 +2359,13 @@ impl Renderer {
             canvas,
         ); }
         self.gpu_timings.end(&mut encoder, gpu_sample);
-        self.gpu.queue.submit(Some(encoder.finish()));
+        if let Some(copy) = &readback {
+            copy.encode(&mut encoder);
+        }
+        let submission = self.gpu.queue.submit(Some(encoder.finish()));
+        if let Some(copy) = &mut readback {
+            copy.submitted(submission);
+        }
         for draw in &draws {
             if let Some((key,_,revision)) = &draw.output { self.target_write_revisions.insert(key.clone(),*revision); }
         }

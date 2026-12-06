@@ -4,9 +4,38 @@ use std::{
     ffi::c_void,
     sync::{
         Arc,
+        Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+struct DiagnosticSink(abi::Diagnostics);
+
+// The ABI sink lives through process exit and can be called from any thread.
+unsafe impl Send for DiagnosticSink {}
+
+static DIAGNOSTICS: Mutex<Option<DiagnosticSink>> = Mutex::new(None);
+
+pub(super) fn bind_diagnostics(sink: abi::Diagnostics) {
+    *DIAGNOSTICS.lock().unwrap() = Some(DiagnosticSink(sink));
+}
+
+pub(super) fn report_text_input_failure(error: &dyn std::fmt::Display) {
+    let Some(sink) = DIAGNOSTICS.lock().unwrap().as_ref().map(|sink| sink.0) else {
+        return;
+    };
+    let message = error.to_string();
+    let record = abi::LogRecord {
+        level: abi::LOG_WARN,
+        dropped_fields: 0,
+        target: abi::Bytes::from_static(b"crysirror"),
+        event: abi::Bytes::from_static(b"game_text_input_failed"),
+        message: abi::Bytes::new(message.as_bytes()),
+        fields: std::ptr::null(),
+        field_count: 0,
+    };
+    unsafe { sink.emit.expect("validated at initialize")(sink.context, &record) };
+}
 
 #[derive(Clone, Debug)]
 pub struct Failure {
@@ -35,9 +64,11 @@ pub struct ServiceContext {
     pub epoch: AtomicU64,
     pub cancelled: AtomicBool,
     pub host_cancel: Option<abi::CancellationService>,
+    pub host_window: Option<abi::WindowService>,
 }
 
-// Host cancellation can be called on the worker until close joins the worker.
+// Both services may be called on the worker until close joins it. The host's
+// window invalidation callback may also run concurrently with a blocked request.
 unsafe impl Send for ServiceContext {}
 unsafe impl Sync for ServiceContext {}
 
@@ -52,7 +83,12 @@ impl ServiceContext {
     }
 
     pub fn invalidate(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let next = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(service) = self.host_window {
+            if let Some(invalidate) = service.invalidate {
+                unsafe { invalidate(service.context, self.session, next) };
+            }
+        }
     }
 
     pub fn cancel(&self) {

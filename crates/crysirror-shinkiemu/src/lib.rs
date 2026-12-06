@@ -7,6 +7,7 @@
 mod android;
 #[cfg(target_env = "ohos")]
 mod ohos_audio;
+mod interaction;
 mod native;
 mod session;
 
@@ -234,6 +235,16 @@ const QLIE_DISC_CHECK: abi::ConfigField = abi::ConfigField {
 
 const PATH_LIMIT: usize = 32_768;
 const INPUT_LIMIT: usize = 256;
+
+const RENDER_CAPS: u64 = abi::CAP_CPU_SURFACE | abi::CAP_RENDER_EXTENT;
+const RENDER_EXTENT: abi::RenderExtentSupport = abi::RenderExtentSupport {
+    min: abi::Extent { width: 1, height: 1 },
+    // The largest request must fit the 64 MiB packed RGBA8 image budget.
+    max: abi::Extent { width: 4096, height: 4096 },
+    default: abi::Extent { width: 0, height: 0 },
+    flags: abi::RENDER_PRESERVE_ASPECT,
+    reserved: 0,
+};
 
 const AUDIO_DEVICES: [abi::Bytes; 2] = [
     abi::Bytes::from_static(b"native"),
@@ -473,7 +484,7 @@ unsafe extern "C" fn initialize(
         {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
-        // Tilefix emits no logs; errors are returned directly to the caller.
+        native::bind_diagnostics(*sink);
         Ok(())
     })
 }
@@ -510,14 +521,14 @@ unsafe extern "C" fn describe<const INDEX: usize>(
                 family_id: family,
                 plugin_id: plugin,
                 version: abi::Bytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
-                capabilities: abi::CAP_CPU_SURFACE,
+                capabilities: RENDER_CAPS,
                 formats: formats.as_ptr(),
                 format_count: formats.len(),
                 configuration: configuration::<INDEX>().as_ptr(),
                 configuration_count: configuration::<INDEX>().len(),
                 display_name,
                 family_name,
-                render: abi::RenderExtentSupport::default(),
+                render: RENDER_EXTENT,
             });
         }
         Ok(())
@@ -612,10 +623,12 @@ unsafe extern "C" fn open<const INDEX: usize>(
             || !request.host.header.accepts::<abi::HostServices>()
             || request.host.cancellation.is_cancelled.is_none()
             || request.session_epoch == 0
-            || request.render_extent != abi::Extent::default()
         {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
+        RENDER_EXTENT
+            .validate_request(RENDER_CAPS, request.render_extent)
+            .map_err(invalid)?;
         let entries = unsafe {
             abi::borrowed_array(
                 request.configuration,
@@ -624,7 +637,10 @@ unsafe extern "C" fn open<const INDEX: usize>(
             )
         }
         .map_err(invalid)?;
-        let options = unsafe { session_options::<INDEX>(entries) }?;
+        let mut options = unsafe { session_options::<INDEX>(entries) }?;
+        options.raster = (request.render_extent != abi::Extent::default())
+            .then_some([request.render_extent.width, request.render_extent.height]);
+        options.window_input = interaction::WindowInput::new(request.host.window);
         #[cfg(target_os = "android")]
         android::require_context()?;
         #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
@@ -633,7 +649,11 @@ unsafe extern "C" fn open<const INDEX: usize>(
             ..options
         };
         let path = Path::new(unsafe { request.game_path.text(PATH_LIMIT) }.map_err(invalid)?);
-        let services = Session::services(request.session_epoch, request.host.cancellation);
+        let services = Session::services(
+            request.session_epoch,
+            request.host.cancellation,
+            options.window_input.as_ref().map(|_| request.host.window),
+        );
         session::check_cancelled(&services)?;
         detect::<INDEX>(path)?;
         session::check_cancelled(&services)?;
@@ -717,6 +737,7 @@ unsafe extern "C" fn control(
         match code {
             abi::CONTROL_PAUSE => session.enqueue(Command::SetPaused(true)),
             abi::CONTROL_RESUME => session.enqueue(Command::SetPaused(false)),
+            interaction::CONTROL_TEXT_INPUT => session.request_text_input(),
             _ => Err(invalid(abi::UNSUPPORTED)),
         }
     })
@@ -839,6 +860,12 @@ unsafe extern "C" fn extension(
         && unsafe { name.text(64) }.ok().map(str::as_bytes) == Some(abi::ANDROID_CONTEXT_EXTENSION)
     {
         unsafe { output.write((&raw const android::CONTEXT).cast()) };
+        return abi::OK;
+    }
+    if version == abi::SESSION_MENU_VERSION
+        && unsafe { name.text(64) }.ok().map(str::as_bytes) == Some(abi::SESSION_MENU_EXTENSION)
+    {
+        unsafe { output.write((&raw const interaction::MENU).cast()) };
         return abi::OK;
     }
     if version != 1 || unsafe { name.text(64) }.ok() != Some("shinki.emu.multi_core") {

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::interaction::{TextInputError, WindowInput};
 use crate::native::{Failure, ServiceContext, lease_cpu};
 use crysirror_core::service::{InputFrame, buttons};
 use crysirror_launch::{core, virtual_window::VirtualWindow};
-use crysirror_wgpu::{Gpu, Renderer, RenderingPath};
+use crysirror_wgpu::{Gpu, Renderer, RenderingPath, geometry::Viewport};
 use shinki_emu_abi as abi;
 use std::path::PathBuf;
 use std::{
@@ -39,6 +40,8 @@ pub(super) struct Options {
     pub(super) simplified_chinese: bool,
     pub(super) null_audio: bool,
     pub(super) steps_per_frame: usize,
+    pub(super) raster: Option<[u32; 2]>,
+    pub(super) window_input: Option<WindowInput>,
 }
 
 impl Default for Options {
@@ -50,6 +53,8 @@ impl Default for Options {
             simplified_chinese: false,
             null_audio: false,
             steps_per_frame: 1,
+            raster: None,
+            window_input: None,
         }
     }
 }
@@ -69,6 +74,7 @@ impl ReplayClock {
 pub(super) enum Command {
     Input(Vec<InputChange>),
     SetPaused(bool),
+    TextInput,
     Wake,
 }
 
@@ -101,9 +107,17 @@ impl Output {
         if !self.accepts_geometry(event.displayed) {
             return None;
         }
-        let x = event.x * f64::from(self.info.logical.width) / f64::from(self.info.raster.width);
-        let y = event.y * f64::from(self.info.logical.height) / f64::from(self.info.raster.height);
-        Some(InputChange::Pointer(x as i32, y as i32))
+        let [x, y] = self.logical_point(event);
+        Some(InputChange::Pointer(x, y))
+    }
+
+    fn logical_point(&self, event: &abi::InputEvent) -> [i32; 2] {
+        if !event.x.is_finite() || !event.y.is_finite() {
+            return [-1, -1];
+        }
+        let logical = [self.info.logical.width, self.info.logical.height];
+        let raster = [self.info.raster.width, self.info.raster.height];
+        Viewport::fit(logical, raster).pointer(event.x, event.y, logical)
     }
 
     fn publish(&mut self, info: abi::SurfaceInfo, frame: Published) -> anyhow::Result<()> {
@@ -149,6 +163,7 @@ struct Shared {
     services: ServiceContext,
     output: Mutex<Option<Output>>,
     leases: Arc<AtomicUsize>,
+    text_target: AtomicBool,
     state: AtomicU32,
     failure: Mutex<Option<Failure>>,
 }
@@ -159,6 +174,7 @@ impl Shared {
             services,
             output: Mutex::new(None),
             leases: Arc::new(AtomicUsize::new(0)),
+            text_target: AtomicBool::new(false),
             state: AtomicU32::new(abi::SESSION_RUNNING),
             failure: Mutex::new(None),
         }
@@ -220,12 +236,17 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn services(session: u64, cancellation: abi::CancellationService) -> ServiceContext {
+    pub(super) fn services(
+        session: u64,
+        cancellation: abi::CancellationService,
+        window: Option<abi::WindowService>,
+    ) -> ServiceContext {
         ServiceContext {
             session,
             epoch: AtomicU64::new(INITIAL_CONTEXT),
             cancelled: AtomicBool::new(false),
             host_cancel: Some(cancellation),
+            host_window: window,
         }
     }
 
@@ -298,19 +319,14 @@ impl Session {
         if event.kind == abi::INPUT_POINTER_MOVE {
             return self.shared.output.lock().unwrap().as_ref()?.pointer(event);
         }
-        // Releases are consumed even if the output changed while a button
-        // was held. A new press must refer to the current displayed geometry.
-        if event.kind == abi::INPUT_POINTER_BUTTON
-            && event.pressed != 0
-            && !self
-                .shared
-                .output
-                .lock()
-                .unwrap()
-                .as_ref()?
-                .accepts_geometry(event.displayed)
-        {
-            return None;
+        // Releases clear a held button even when the output changes. A new
+        // press must refer to the current frame and hit its drawable canvas.
+        if event.kind == abi::INPUT_POINTER_BUTTON && event.pressed != 0 {
+            let output = self.shared.output.lock().unwrap();
+            let output = output.as_ref()?;
+            if !output.accepts_geometry(event.displayed) || output.logical_point(event)[0] < 0 {
+                return None;
+            }
         }
         input_change(event)
     }
@@ -327,6 +343,17 @@ impl Session {
                 ),
                 TrySendError::Disconnected(_) => self.shared.failure(),
             })
+    }
+
+    pub(super) fn request_text_input(&self) -> Result<(), Failure> {
+        if !self.shared.text_target.load(Ordering::Acquire) {
+            return Err(Failure::new(
+                abi::INVALID_STATE,
+                "CRYSIRROR_TEXT_INPUT_INACTIVE",
+                "The game has no active text input field",
+            ));
+        }
+        self.enqueue(Command::TextInput)
     }
 
     pub(super) fn state(&self) -> abi::SessionState {
@@ -480,12 +507,56 @@ fn run(
     ))?);
     let mut renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
     player.rt().set_canvas_image_presenter(true);
+    let mut realtime = core::RealtimeOutput::default();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        drive(
+            shared,
+            commands,
+            ready,
+            options,
+            &mut player,
+            &mut renderer,
+            &mut realtime,
+        )
+    }));
+    let drained = realtime.quiesce(&renderer);
+    match result {
+        Ok(result) => result.and(drained),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn raster_extent(player: &mut core::Core, override_extent: Option<[u32; 2]>) -> [u32; 2] {
+    override_extent.unwrap_or_else(|| {
+        let rt = player.rt();
+        let scale = rt.host.engine.ui.capture_scale.map_or(1, |(_, scale)| scale);
+        rt.project.canvas.map(|dimension| dimension.saturating_mul(scale))
+    })
+}
+
+fn drive(
+    shared: &Shared,
+    commands: Receiver<Command>,
+    ready: &SyncSender<abi::SurfaceInfo>,
+    mut options: Options,
+    player: &mut core::Core,
+    renderer: &mut Renderer,
+    realtime: &mut core::RealtimeOutput,
+) -> anyhow::Result<()> {
     player.rt().host.text_input.set_presenter_available(true);
     player.rt().host.text_input.focus(true);
     core::settle_vm_preparations(player.rt())?;
     let mut canvas = player.rt().project.canvas;
-    let surface = surface_info(canvas, canvas);
+    let mut raster = raster_extent(player, options.raster);
+    let surface = surface_info(canvas, raster);
+    surface
+        .validate()
+        .map_err(|status| anyhow::anyhow!("invalid initial surface ({status})"))?;
     *shared.output.lock().unwrap() = Some(Output::new(surface));
+    shared.text_target.store(
+        options.window_input.is_some() && WindowInput::has_target(player),
+        Ordering::Release,
+    );
     ready.send(surface)?;
 
     let mut virtual_window = VirtualWindow::new(canvas);
@@ -556,15 +627,27 @@ fn run(
                     }
                     audio.submit(&pcm)?;
                 }
-                core::materialize_canvases(&mut renderer, player.rt())?;
+                core::materialize_canvases(renderer, player.rt())?;
                 let logical = player.rt().project.canvas;
                 if canvas != logical {
                     virtual_window.canvas_changed(logical);
                     canvas = logical;
                 }
             }
-            let image = core::capture_offline(&mut renderer, player.rt(), None)?;
-            let info = surface_info(canvas, [image.width(), image.height()]);
+            raster = raster_extent(player, options.raster);
+            realtime.try_render(renderer, player.rt(), raster)?;
+            shared.text_target.store(
+                options.window_input.is_some() && WindowInput::has_target(player),
+                Ordering::Release,
+            );
+        }
+        // An older raster can finish after a resize or script canvas change.
+        // Leave the prior visible frame intact until the new geometry arrives.
+        if let Some(frame) = realtime.poll(renderer)?
+            && frame.logical == canvas
+            && frame.raster == raster
+        {
+            let info = surface_info(frame.logical, frame.raster);
             info.validate()
                 .map_err(|status| anyhow::anyhow!("invalid rendered surface ({status})"))?;
             generation += 1;
@@ -579,7 +662,7 @@ fn run(
                     Published {
                         generation,
                         timestamp_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        pixels: Arc::new(image.into_raw()),
+                        pixels: Arc::new(frame.pixels),
                     },
                 )?;
         }
@@ -588,6 +671,11 @@ fn run(
             interval
         } else {
             deadline.saturating_duration_since(Instant::now())
+        };
+        let wait = if realtime.has_pending() {
+            wait.min(Duration::from_millis(2))
+        } else {
+            wait
         };
         match commands.recv_timeout(wait) {
             Ok(Command::Input(changes)) => {
@@ -608,6 +696,26 @@ fn run(
                         InputChange::Text(text) => core::commit_text(player.rt(), &text)?,
                     }
                 }
+            }
+            Ok(Command::TextInput) => {
+                let window = options.window_input.as_mut().expect("checked by control");
+                if !paused && let Some(Audio(audio)) = &mut audio {
+                    audio.pause();
+                }
+                let response = window.request(player, &shared.services);
+                if !paused && let Some(Audio(audio)) = &mut audio {
+                    audio.resume();
+                }
+                if let Err(error) = response {
+                    match error.downcast_ref::<TextInputError>() {
+                        Some(cause) => crate::native::report_text_input_failure(cause),
+                        None => return Err(error),
+                    }
+                }
+                let now = Instant::now();
+                last_tick = Some(now);
+                deadline = now;
+                shared.text_target.store(WindowInput::has_target(player), Ordering::Release);
             }
             Ok(Command::SetPaused(value)) => {
                 paused = value;
@@ -665,6 +773,7 @@ fn resized_output_keeps_prior_cpu_lease_valid() {
             context: ptr::null_mut(),
             is_cancelled: None,
         },
+        None,
     );
     let shared = Shared::new(services);
     let first_info = surface_info([2, 2], [2, 2]);
@@ -698,6 +807,35 @@ fn resized_output_keeps_prior_cpu_lease_valid() {
         first.cpu.release.unwrap()(first.cpu.owner);
         second.cpu.release.unwrap()(second.cpu.owner);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_uses_the_rendered_content_of_a_letterboxed_surface() {
+    let output = Output::new(surface_info([640, 360], [640, 480]));
+    let mut event = abi::InputEvent {
+        kind: abi::INPUT_POINTER_MOVE,
+        pressed: 0,
+        repeat: 0,
+        button: 0,
+        physical_key: abi::Bytes::EMPTY,
+        logical_key: abi::Bytes::EMPTY,
+        x: 320.0,
+        y: 240.0,
+        displayed: abi::FrameIdentity { output_epoch: output.epoch, ..Default::default() },
+        window: abi::WindowState {
+            drawable_width: 640,
+            drawable_height: 480,
+            scale_factor: 1.0,
+            focused: 1,
+            suspended: 0,
+        },
+    };
+    assert!(matches!(output.pointer(&event), Some(InputChange::Pointer(320, 180))));
+    event.y = 30.0;
+    assert!(matches!(output.pointer(&event), Some(InputChange::Pointer(-1, -1))));
+    event.displayed.output_epoch += 1;
+    assert!(output.pointer(&event).is_none());
 }
 
 #[cfg(test)]
