@@ -1430,8 +1430,8 @@ impl RuntimeTraceApi {
             // dword_507650 starts at -1: link glyphs keep the surrounding colour.
             system92_text_render_override: -1,
             window_mode: 0,
-            screen_width: 1280,
-            screen_height: 720,
+            screen_width: 800,
+            screen_height: 600,
             // dword_506B8C / dword_506BAC.
             display_mode_sizes: std::array::from_fn(|i| {
                 [
@@ -3086,13 +3086,15 @@ impl RuntimeTraceApi {
             opacity.unwrap_or_else(|| sprite_target_opacity(sprite_name, placement.class));
         let initial_opacity = if fade_frames > 0 { 0.0 } else { target_opacity };
         let viewport_sprite = scene::is_viewport_sprite_class(placement.class);
+        let screen_width = self.screen_width.max(1) as f32;
+        let screen_height = self.screen_height.max(1) as f32;
         let layer_width = if viewport_sprite {
-            1280.0_f32.min(width)
+            screen_width.min(width)
         } else {
             width
         };
         let layer_height = if viewport_sprite {
-            720.0_f32.min(height)
+            screen_height.min(height)
         } else {
             height
         };
@@ -3101,15 +3103,15 @@ impl RuntimeTraceApi {
         } else {
             placement
                 .x
-                .map(|offset| (1280.0 - width).max(0.0) * 0.5 + offset)
-                .unwrap_or_else(|| (1280.0 - width).max(0.0) * 0.5)
+                .map(|offset| (screen_width - width).max(0.0) * 0.5 + offset)
+                .unwrap_or_else(|| (screen_width - width).max(0.0) * 0.5)
         };
         let layer_y = if viewport_sprite {
             0.0
         } else {
             placement.y.unwrap_or_else(|| match placement.class {
                 scene::ScenarioSpriteClass::Character => 0.0,
-                _ => (720.0 - height).max(0.0) * 0.5,
+                _ => (screen_height - height).max(0.0) * 0.5,
             })
         };
         self.display_tree
@@ -18198,6 +18200,14 @@ mod input_tests {
             call_graph(&mut api, 0x92, 0x9d, &mut too_wide).unwrap(),
             Value::Int(3)
         );
+    }
+
+    #[test]
+    fn native_canvas_starts_at_the_800x600_display_mode() {
+        let manager =
+            crate::native_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let api = super::RuntimeTraceApi::new(manager);
+        assert_eq!((api.screen_width, api.screen_height), (800, 600));
     }
 
     #[test]
