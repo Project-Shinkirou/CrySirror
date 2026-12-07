@@ -1,0 +1,84 @@
+name: Build a CrySirror mobile release ZIP
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      attribution:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.repository == 'Project-Shinkirou/CrySirror' && github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 180
+    env:
+      CORE_TARGET: ${{ inputs.target }}
+      CORE_ATTRIBUTION: ${{ inputs.attribution }}
+      OHOS_SDK_NATIVE: ${{ vars.OHOS_SDK_NATIVE }}
+      CARGO_BUILD_JOBS: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: producer
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Project-Shinkirou/ShinkiEMU-CoreKit
+          ref: 3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
+          path: corekit
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Compile and resolve the target closure
+        working-directory: producer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B .shinki/core-ci.py --target "$CORE_TARGET" --mode signed-input --out ../build-input
+          cargo install cargo-about -j 1 --locked --version 0.9.3 --features cli --bin cargo-about
+          cargo run -j 1 --manifest-path ../corekit/Cargo.toml --locked -p shinki-emu-core-closure \
+            --target host-tuple --target-dir ../closure-target -- --source . --corekit ../corekit \
+            --producer crysirror-shinkiemu --plugin-id CrySirror --target "$CORE_TARGET" --mode signed-input \
+            --about-config .shinki/about.toml --cargo-messages ../build-input/cargo.jsonl \
+            --output ../build-input/closure.json
+      - name: Stage and validate the v2 ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B corekit/tools/core-ci/stage_core.py --source producer \
+            --repo "https://github.com/$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --attribution "producer/$CORE_ATTRIBUTION" --target "$CORE_TARGET" --mode signed-input \
+            --plugin-id CrySirror --producer crysirror-shinkiemu --cargo-messages build-input/cargo.jsonl \
+            --closure build-input/closure.json --output signed-input
+          python -B producer/.shinki/mobile-package.py --corekit corekit package \
+            --source producer --stage signed-input --target "$CORE_TARGET" --plugin-id CrySirror \
+            --producer crysirror-shinkiemu --library-package crysirror-shinkiemu \
+            --cargo-messages build-input/cargo.jsonl --closure build-input/closure.json --output mobile-zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-CrySirror-${{ inputs.target }}
+          path: mobile-zip/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true

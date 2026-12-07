@@ -81,19 +81,20 @@ host JDK on `PATH` for Ruffle and sets `JAVA_HOME` for Android's `sdkmanager`.
 | `aarch64-apple-ios` | `signed-input` | macOS and Xcode with `iphoneos` SDK; minimum 16 |
 | `aarch64-apple-ios-sim` | `signed-input` | macOS and Xcode with `iphonesimulator` SDK; minimum 16 |
 | `x86_64-apple-ios` | `signed-input` | macOS and Xcode with `iphonesimulator` SDK; minimum 16 |
-| `aarch64-unknown-linux-ohos` | `signed-input` | DevEco native SDK 5.0.5 (API 17), local |
+| `aarch64-unknown-linux-ohos` | `signed-input` | DevEco native SDK, local or shinki-ohos runner |
 | `x86_64-unknown-linux-ohos` | `signed-input` | Same SDK, local simulator QA only |
 
 For Android, set `ANDROID_NDK_HOME` to the pinned NDK directory. For OHOS, set
 `OHOS_SDK_NATIVE` to `sdk/default/openharmony/native` and use a space-free build
 output path. Use a clean checkout at the commit being staged, and keep outputs
-outside it. Set `COREKIT` to a checkout at `ed344e07b3e4a29cbaca168a135050327300060a`.
+outside it. Set `COREKIT` to a checkout at `3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9`,
+the staging tools revision used by CI.
 
 ```sh
 rustup target add "$TARGET"
 python -B .shinki/core-ci.py --target "$TARGET" --mode "$MODE" --out "$INPUT"
-cargo install cargo-about --locked --version 0.9.3 --features cli --bin cargo-about
-cargo run --locked --manifest-path "$COREKIT/Cargo.toml" -p shinki-emu-core-closure \
+cargo install cargo-about -j 1 --locked --version 0.9.3 --features cli --bin cargo-about
+cargo run -j 1 --locked --manifest-path "$COREKIT/Cargo.toml" -p shinki-emu-core-closure \
   --target host-tuple -- --source . --corekit "$COREKIT" --producer crysirror-shinkiemu \
   --plugin-id CrySirror --target "$TARGET" --mode "$MODE" --cargo-messages "$INPUT/cargo.jsonl" \
   --about-config .shinki/about.toml --output "$INPUT/closure.json"
@@ -106,8 +107,26 @@ python -B "$COREKIT/tools/core-ci/verify_core_asset.py" "$ARTIFACT" \
   --plugin-id CrySirror --target "$TARGET" --mode "$MODE"
 ```
 
-For iOS and OHOS, hand off `$ARTIFACT/$TARGET/CrySirror/` including `origin.json`
-for the host's receipt review and signing. The iOS binary uses
-`@rpath/CrySirror.framework/CrySirror`; OHOS uses `libshinki_emu_crysirror.so`.
+For the iOS and OHOS device release ZIPs, run the archive step after verifying
+the signed-input stage:
+
+```sh
+python -B .shinki/mobile-package.py --corekit "$COREKIT" package \
+  --source . --stage "$ARTIFACT" --target "$TARGET" --plugin-id CrySirror \
+  --producer crysirror-shinkiemu --library-package crysirror-shinkiemu \
+  --cargo-messages "$INPUT/cargo.jsonl" --closure "$INPUT/closure.json" --output "$ZIP_OUTPUT"
+```
+
+Both ZIPs use the same v2 fork identity as the desktop packages. The iOS
+`ios-aarch64` ZIP carries a thin device dylib with install name
+`@rpath/CrySirror.framework/CrySirror`. The OHOS `ohos-aarch64` ZIP carries
+`libshinki_emu_crysirror.so` and its resolved redistributable runtime closure.
+ShinkiEMU's `assemble-mobile.yml` supplies the Manager base, assembles the
+framework or HAP library layout, and signs the composed application.
+
+The core publish workflow builds the two device ZIPs on macOS and the
+owner's Windows runner labelled `shinki-ohos`. Configure the runner's native
+SDK with the `OHOS_SDK_NATIVE` repository variable. Release assets are published
+together after all eight targets pass CoreKit verification.
 The Android ZIP carries its C++ runtime and has no separate Java host artifact.
 These recipes establish build inputs; actual platform acceptance is separate.

@@ -62,7 +62,7 @@ jobs:
             exit 1
           fi
           matrix=$(jq -c '{include: .}' <<< "$CORE_MATRIX")
-          targets=$(jq -c 'map(.target)' <<< "$CORE_MATRIX")
+          targets=$(jq -c 'map(.target) + ["aarch64-apple-ios","aarch64-unknown-linux-ohos"]' <<< "$CORE_MATRIX")
           {
             printf 'attribution=%s\n' "$CORE_ATTRIBUTION"
             printf 'matrix=%s\ntargets=%s\n' "$matrix" "$targets"
@@ -85,15 +85,61 @@ jobs:
       about-config: .shinki/about.toml
       upload: true
 
+  mobile:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-ios
+            runner: '["macos-15"]'
+          - target: aarch64-unknown-linux-ohos
+            runner: '["self-hosted","Windows","X64","shinki-ohos"]'
+    uses: ./.github/workflows/shinkiemu-mobile.yml
+    with:
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      attribution: ${{ needs.preflight.outputs.attribution }}
+
   publish:
-    needs: [preflight, stage]
+    needs: [preflight, stage, mobile]
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
-    with:
-      corekit-rev: 3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
-      plugin-id: CrySirror
-      targets: ${{ needs.preflight.outputs.targets }}
-      attribution: ${{ needs.preflight.outputs.attribution }}
-      artifact-pattern: standalone-CrySirror-*
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-core-${{ github.ref }}
+      cancel-in-progress: false
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: producer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Project-Shinkirou/ShinkiEMU-CoreKit
+          ref: 3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
+          path: corekit
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: staged
+          pattern: standalone-CrySirror-*
+      - name: Verify and publish the complete target matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ needs.preflight.outputs.targets }}
+          ATTRIBUTION: ${{ needs.preflight.outputs.attribution }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          args=()
+          for receipt in staged/*/receipt.json; do
+            args+=(--artifact "${receipt%/*}")
+          done
+          python -B producer/.shinki/mobile-package.py --corekit corekit publish \
+            --source producer --repo "https://github.com/$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --tag "$GITHUB_REF_NAME" --plugin-id CrySirror --targets "$TARGETS" \
+            --attribution "$ATTRIBUTION" --publish "${args[@]}"

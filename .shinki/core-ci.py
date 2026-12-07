@@ -80,7 +80,7 @@ def configure_android(target: str) -> None:
     else:
         raise RuntimeError("Set ANDROID_NDK_HOME or ANDROID_HOME for the pinned Android NDK")
     if hosted:
-        subprocess.run(["cargo", "install", "cargo-ndk", "--locked", "--version", "4.1.2"], check=True)
+        subprocess.run(["cargo", "install", "cargo-ndk", "-j", "1", "--locked", "--version", "4.1.2"], check=True)
     properties = (ndk / "source.properties").read_text(encoding="utf-8")
     revision = next((value.strip() for key, _, value in
                      (line.partition("=") for line in properties.splitlines())
@@ -185,7 +185,7 @@ def main() -> None:
         parser.error(f"{target} requires a {expected} host")
     configure_host_java(host, target)
     args.out.mkdir(parents=True, exist_ok=True)
-    common = ["--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
+    common = ["-j", "1", "--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
     if target in ANDROID:
         configure_android(target)
         build = ["cargo", "rustc", *common, "--target", target,
