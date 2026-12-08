@@ -17,6 +17,7 @@ use shinki_emu_abi as abi;
 use std::{
     cell::RefCell,
     ffi::c_void,
+    io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr,
@@ -26,173 +27,207 @@ struct Engine {
     upstream: &'static str,
     family: &'static str,
     plugin: &'static str,
+    configuration: &'static [abi::ConfigField],
 }
 
-static ENGINES: [Engine; 33] = [
+const ENGINES: [Engine; 33] = [
     Engine {
         upstream: "QLIE",
         family: "qlie",
         plugin: "crysirror-qlie",
+        configuration: QLIE_CONFIGURATION,
     },
     Engine {
         upstream: "AVG32",
         family: "avg32",
         plugin: "crysirror-avg32",
+        configuration: AVG32_CONFIGURATION,
     },
     Engine {
         upstream: "RealLive",
         family: "reallive",
         plugin: "crysirror-reallive",
+        configuration: REALLIVE_CONFIGURATION,
     },
     Engine {
         upstream: "KiriKiri",
         family: "krkr",
         plugin: "crysirror-krkr",
+        configuration: KIRIKIRI_CONFIGURATION,
     },
     Engine {
         upstream: "Siglus",
         family: "siglus",
         plugin: "crysirror-siglus",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "BGI",
         family: "ethornell",
         plugin: "crysirror-ethornell",
+        configuration: BGI_CONFIGURATION,
     },
     Engine {
         upstream: "SoftPAL",
         family: "softpal",
         plugin: "crysirror-softpal",
+        configuration: FAVORITE_SOFTPAL_CONFIGURATION,
     },
     Engine {
         upstream: "RFVP",
         family: "fvp",
         plugin: "crysirror-fvp",
+        configuration: FAVORITE_SOFTPAL_CONFIGURATION,
     },
     Engine {
         upstream: "NScripter",
         family: "onscripter",
         plugin: "crysirror-onscripter",
+        configuration: NSCRIPTER_CONFIGURATION,
     },
     Engine {
         upstream: "circus",
         family: "adv32",
         plugin: "crysirror-adv32",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "CatSystem2",
         family: "catsystem2",
         plugin: "crysirror-catsystem2",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "Majiro",
         family: "majiro",
         plugin: "crysirror-majiro",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "System4",
         family: "system4",
         plugin: "crysirror-system4",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "System-NNN",
         family: "system-nnn",
         plugin: "crysirror-system-nnn",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "SugarPot",
         family: "sugarpot",
         plugin: "crysirror-sugarpot",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "codeX RScript",
         family: "rscript",
         plugin: "crysirror-rscript",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "N-System",
         family: "n-system",
         plugin: "crysirror-n-system",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "N2System",
         family: "n2system",
         plugin: "crysirror-n2system",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "Malie",
         family: "malie",
         plugin: "crysirror-malie",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "WillPlus",
         family: "willplus",
         plugin: "crysirror-willplus",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "CMVS",
         family: "cmvs",
         plugin: "crysirror-cmvs",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "CVNS",
         family: "cvns",
         plugin: "crysirror-cvns",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "ExHibit",
         family: "exhibit",
         plugin: "crysirror-exhibit",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "minori",
         family: "musica",
         plugin: "crysirror-musica",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "CM3D2",
         family: "cm3d2",
         plugin: "crysirror-cm3d2",
+        configuration: THREE_D_CONFIGURATION,
     },
     Engine {
         upstream: "COM3D2",
         family: "com3d2",
         plugin: "crysirror-com3d2",
+        configuration: THREE_D_CONFIGURATION,
     },
     Engine {
         upstream: "AmanatsuLocation",
         family: "amanatsu",
         plugin: "crysirror-amanatsu",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "Ren'Py",
         family: "renpy",
         plugin: "crysirror-renpy",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "cocos2d-x",
         family: "cocos2d-x",
         plugin: "crysirror-cocos2d-x",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "tyranoscript",
         family: "tyranoscript",
         plugin: "crysirror-tyranoscript",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "Unity",
         family: "unity",
         plugin: "crysirror-unity",
+        configuration: THREE_D_CONFIGURATION,
     },
     Engine {
         upstream: "Flash",
         family: "flash",
         plugin: "crysirror-flash",
+        configuration: COMMON_CONFIGURATION,
     },
     Engine {
         upstream: "Naughty Dog (Uncharted 2)",
         family: "naughty-dog",
         plugin: "crysirror-naughty-dog",
+        configuration: THREE_D_CONFIGURATION,
     },
 ];
 
@@ -285,7 +320,34 @@ const SIMULATION_STEPS: abi::ConfigField = abi::ConfigField {
     ),
     ..QLIE_DISC_CHECK
 };
-const COMMON_CONFIGURATION: &[abi::ConfigField] = &[AUDIO_DEVICE, SIMULATION_STEPS];
+const FONT_PATH: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"font_path"),
+    label: abi::Bytes::from_static(b"Custom font file"),
+    group: abi::Bytes::from_static(b"Display"),
+    default_value: abi::ConfigValue {
+        kind: abi::VALUE_STRING,
+        ..QLIE_DISC_CHECK.default_value
+    },
+    max_bytes: 1024,
+    flags: abi::CONFIG_FLAG_FILE_PATH,
+    description: abi::Bytes::from_static(
+        b"Override the game font with a local TTF, OTF, or TTC file.",
+    ),
+    ..QLIE_DISC_CHECK
+};
+
+const LAUNCH_ARGUMENTS: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"launch_arguments"),
+    label: abi::Bytes::from_static(b"Launch arguments"),
+    max_bytes: 512,
+    flags: abi::CONFIG_FLAG_ADVANCED,
+    description: abi::Bytes::from_static(
+        b"Optional KiriKiri command-line arguments (space-separated).",
+    ),
+    group: abi::Bytes::from_static(b"Compatibility"),
+    ..FONT_PATH
+};
+
 const FONT_LOCALES: [abi::Bytes; 2] = [
     abi::Bytes::from_static(b"default"),
     abi::Bytes::from_static(b"zh-Hans"),
@@ -315,16 +377,174 @@ const MIXED_RESOURCE_NAMES: abi::ConfigField = abi::ConfigField {
     description: abi::Bytes::from_static(b"Resolve CP932 resource paths retained in GBK scripts."),
     ..QLIE_DISC_CHECK
 };
-const QLIE_CONFIGURATION: &[abi::ConfigField] = &[
-    AUDIO_DEVICE, SIMULATION_STEPS, QLIE_DISC_CHECK, FONT_LOCALE, MIXED_RESOURCE_NAMES,
-];
+const RENDERING_PATH: abi::ConfigField = abi::ConfigField {
+    description: abi::Bytes::from_static(b"Select the renderer used for 3D scenes."),
+    flags: abi::CONFIG_FLAG_ADVANCED,
+    ..enum_field(
+        b"rendering_path",
+        b"Rendering path",
+        b"Display",
+        &[
+            abi::Bytes::from_static(b"raster"),
+            abi::Bytes::from_static(b"compute_raytrace"),
+            abi::Bytes::from_static(b"hardware_raytrace"),
+        ],
+        &[
+            abi::Bytes::from_static(b"Raster"),
+            abi::Bytes::from_static(b"Compute ray tracing"),
+            abi::Bytes::from_static(b"Hardware ray tracing"),
+        ],
+    )
+};
+
+const fn enum_field(
+    id: &'static [u8],
+    label: &'static [u8],
+    group: &'static [u8],
+    choices: &'static [abi::Bytes],
+    labels: &'static [abi::Bytes],
+) -> abi::ConfigField {
+    abi::ConfigField {
+        id: abi::Bytes::from_static(id),
+        label: abi::Bytes::from_static(label),
+        group: abi::Bytes::from_static(group),
+        default_value: abi::ConfigValue {
+            kind: abi::VALUE_ENUM,
+            text: choices[0],
+            ..QLIE_DISC_CHECK.default_value
+        },
+        flags: 0,
+        choices: choices.as_ptr(),
+        choice_count: choices.len(),
+        choice_labels: labels.as_ptr(),
+        description: abi::Bytes::EMPTY,
+        ..QLIE_DISC_CHECK
+    }
+}
+
+macro_rules! configuration_fields {
+    ($($field:expr),* $(,)?) => {
+        &[FONT_PATH, AUDIO_DEVICE, SIMULATION_STEPS, $($field),*]
+    };
+}
+
+macro_rules! nls_configuration {
+    ($($value:literal => $label:literal),+ $(,)?) => {
+        configuration_fields!(enum_field(
+            b"nls", b"Text encoding", b"Language",
+            &[abi::Bytes::from_static(b"auto"), $(abi::Bytes::from_static($value)),+],
+            &[abi::Bytes::from_static(b"Auto (engine default)"), $(abi::Bytes::from_static($label)),+],
+        ))
+    };
+}
+
+const COMMON_CONFIGURATION: &[abi::ConfigField] = configuration_fields!();
+const QLIE_CONFIGURATION: &[abi::ConfigField] =
+    configuration_fields!(QLIE_DISC_CHECK, FONT_LOCALE, MIXED_RESOURCE_NAMES);
+const KIRIKIRI_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(LAUNCH_ARGUMENTS);
+const THREE_D_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(RENDERING_PATH);
+const REALLIVE_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
+    b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"big5" => b"Big5",
+    b"utf8" => b"UTF-8", b"western" => b"Western", b"korean" => b"Korean",
+);
+const AVG32_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
+    b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"big5" => b"Big5", b"utf8" => b"UTF-8",
+);
+const FAVORITE_SOFTPAL_CONFIGURATION: &[abi::ConfigField] =
+    nls_configuration!(b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"utf8" => b"UTF-8");
+const NSCRIPTER_CONFIGURATION: &[abi::ConfigField] =
+    nls_configuration!(b"sjis" => b"Shift-JIS", b"utf8" => b"UTF-8");
+const BGI_CONFIGURATION: &[abi::ConfigField] =
+    nls_configuration!(b"sjis" => b"Shift-JIS", b"gbk" => b"GBK");
 
 fn configuration<const INDEX: usize>() -> &'static [abi::ConfigField] {
-    if INDEX == 0 {
-        QLIE_CONFIGURATION
-    } else {
+    if INDEX == PACKAGE_INDEX {
         COMMON_CONFIGURATION
+    } else {
+        ENGINES[INDEX].configuration
     }
+}
+
+const FONT_EXTENSIONS: &[abi::Bytes] = &[
+    abi::Bytes::from_static(b"ttf"),
+    abi::Bytes::from_static(b"otf"),
+    abi::Bytes::from_static(b"ttc"),
+];
+static CONFIG_PATH_FIELDS: [abi::ConfigPathFieldV1; 1] = [abi::ConfigPathFieldV1 {
+    field_id: FONT_PATH.id,
+    filter_label: abi::Bytes::from_static(b"Font files"),
+    extensions: FONT_EXTENSIONS.as_ptr(),
+    extension_count: FONT_EXTENSIONS.len(),
+    validate: Some(validate_font_path),
+}];
+static CONFIG_PATHS: abi::ConfigPathsV1 = abi::ConfigPathsV1 {
+    header: abi::ConfigPathsV1::HEADER,
+    fields: CONFIG_PATH_FIELDS.as_ptr(),
+    count: CONFIG_PATH_FIELDS.len(),
+};
+
+fn check_font_file(path: &Path) -> Result<(), Failure> {
+    const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+    let invalid_font = || {
+        Failure::new(
+            abi::INVALID_ARGUMENT,
+            "CRYSIRROR_FONT_PATH",
+            "Select a readable TrueType, OpenType, or TTC file between 4 bytes and 32 MiB.",
+        )
+    };
+    let acceptable = |metadata: std::fs::Metadata| {
+        metadata.is_file() && (4..=MAX_FONT_BYTES).contains(&metadata.len())
+    };
+    if !path.is_absolute() || !std::fs::metadata(path).is_ok_and(acceptable) {
+        return Err(invalid_font());
+    }
+    let mut file = std::fs::File::open(path).map_err(|_| invalid_font())?;
+    if !file.metadata().is_ok_and(acceptable) {
+        return Err(invalid_font());
+    }
+    let mut signature = [0; 4];
+    file.read_exact(&mut signature)
+        .map_err(|_| invalid_font())?;
+    match &signature {
+        b"\0\x01\0\0" | b"OTTO" | b"ttcf" | b"true" => Ok(()),
+        _ => Err(invalid_font()),
+    }
+}
+
+unsafe extern "C" fn validate_font_path(path: abi::Bytes, error: *mut abi::Error) -> abi::Status {
+    boundary(error, || {
+        check_font_file(Path::new(
+            unsafe { path.text(FONT_PATH.max_bytes as usize) }.map_err(invalid)?,
+        ))
+    })
+}
+
+fn parse_launch_arguments(
+    text: &str,
+) -> Result<std::collections::BTreeMap<String, String>, Failure> {
+    let mut arguments = std::collections::BTreeMap::new();
+    for argument in text.split_whitespace() {
+        let (name, value) = argument.split_once('=').unwrap_or((argument, "yes"));
+        if !name.starts_with('-')
+            || !(2..=128).contains(&name.len())
+            || name.chars().any(char::is_control)
+            || value.contains('\0')
+        {
+            return Err(Failure::new(
+                abi::INVALID_ARGUMENT,
+                "CRYSIRROR_LAUNCH_ARGUMENTS",
+                "Use space-separated KiriKiri options in -name or -name=value form.",
+            ));
+        }
+        // Native command-line lookup uses the first matching option.
+        arguments
+            .entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    if arguments.len() > 64 {
+        return Err(invalid(abi::INVALID_ARGUMENT));
+    }
+    Ok(arguments)
 }
 
 unsafe fn session_options<const INDEX: usize>(
@@ -338,10 +558,36 @@ unsafe fn session_options<const INDEX: usize>(
             .iter()
             .find(|field| (unsafe { field.id.text(128) }).ok() == Some(id))
             .ok_or_else(|| invalid(abi::INVALID_ARGUMENT))?;
-        if !seen.insert(id) || !unsafe { field.accepts(&entry.value) }.map_err(invalid)? {
+        let mut value = entry.value;
+        if id == "nls" && value.text.len == 0 {
+            value.text = field.default_value.text;
+        }
+        if !seen.insert(id) || !unsafe { field.accepts(&value) }.map_err(invalid)? {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
+        let text_value =
+            || unsafe { entry.value.text.text(field.max_bytes.max(128) as usize) }.map_err(invalid);
         match id {
+            "font_path" => {
+                let path = text_value()?;
+                if !path.is_empty() {
+                    options.font_path = Some(path.into());
+                }
+            }
+            "nls" => {
+                let nls = text_value()?;
+                options.nls = (!matches!(nls, "" | "auto")).then(|| nls.to_owned());
+            }
+            "rendering_path" => {
+                use crysirror_wgpu::RenderingPath;
+                options.rendering_path = match text_value()? {
+                    "raster" => RenderingPath::Raster,
+                    "compute_raytrace" => RenderingPath::ComputeRaytrace,
+                    "hardware_raytrace" => RenderingPath::HardwareRaytrace,
+                    _ => return Err(invalid(abi::INVALID_ARGUMENT)),
+                };
+            }
+            "launch_arguments" => options.launch_arguments = parse_launch_arguments(text_value()?)?,
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
             "mixed_resource_names" => options.mixed_resource_names = entry.value.integer == 1,
             "font_locale" => {
@@ -655,6 +901,9 @@ unsafe extern "C" fn open<const INDEX: usize>(
             options.window_input.as_ref().map(|_| request.host.window),
         );
         session::check_cancelled(&services)?;
+        if let Some(font) = &options.font_path {
+            check_font_file(font)?;
+        }
         detect::<INDEX>(path)?;
         session::check_cancelled(&services)?;
         let (session, surface) = Session::start(services, path.to_owned(), options)?;
@@ -868,6 +1117,12 @@ unsafe extern "C" fn extension(
         unsafe { output.write((&raw const interaction::MENU).cast()) };
         return abi::OK;
     }
+    if version == abi::CONFIG_PATHS_VERSION
+        && unsafe { name.text(64) }.ok().map(str::as_bytes) == Some(abi::CONFIG_PATHS_EXTENSION)
+    {
+        unsafe { output.write((&raw const CONFIG_PATHS).cast()) };
+        return abi::OK;
+    }
     if version != 1 || unsafe { name.text(64) }.ok() != Some("shinki.emu.multi_core") {
         return abi::UNSUPPORTED;
     }
@@ -888,7 +1143,300 @@ mod tests {
             unsafe { api.describe.unwrap()(descriptor.as_mut_ptr(), &mut error) },
             abi::OK
         );
-        unsafe { descriptor.assume_init() }
+        let descriptor = unsafe { descriptor.assume_init() };
+        unsafe { descriptor.validate() }.unwrap();
+        let fields = fields(&descriptor);
+        let defaults: Vec<_> = fields
+            .iter()
+            .map(|field| abi::ConfigEntry {
+                id: field.id,
+                value: field.default_value,
+            })
+            .collect();
+        unsafe { abi::validate_config(fields, &defaults) }.unwrap();
+        descriptor
+    }
+
+    fn fields(descriptor: &abi::Descriptor) -> &[abi::ConfigField] {
+        unsafe {
+            abi::borrowed_array(
+                descriptor.configuration,
+                descriptor.configuration_count,
+                128,
+            )
+        }
+        .unwrap()
+    }
+
+    fn field_id(field: &abi::ConfigField) -> &str {
+        unsafe { field.id.text(128) }.unwrap()
+    }
+
+    fn entry(id: &'static [u8], kind: u32, text: &[u8], integer: i64) -> abi::ConfigEntry {
+        abi::ConfigEntry {
+            id: abi::Bytes::from_static(id),
+            value: abi::ConfigValue {
+                kind,
+                integer,
+                text: abi::Bytes::new(text),
+                ..QLIE_DISC_CHECK.default_value
+            },
+        }
+    }
+
+    #[test]
+    fn config_paths_describes_and_checks_fonts() {
+        for api in APIS.iter().chain([&PACKAGE_API]) {
+            let mut output = ptr::null();
+            let extension = api.extension.unwrap();
+            let name = abi::Bytes::from_static(abi::CONFIG_PATHS_EXTENSION);
+            assert_eq!(unsafe { extension(name, 1, &mut output) }, abi::OK);
+            assert_eq!(output, (&raw const CONFIG_PATHS).cast());
+            assert_eq!(unsafe { extension(name, 2, &mut output) }, abi::UNSUPPORTED);
+            assert!(output.is_null());
+        }
+        assert_eq!(CONFIG_PATHS.header.version, 1);
+        assert_eq!(CONFIG_PATHS.header.size, abi::ConfigPathsV1::HEADER.size);
+        let fields =
+            unsafe { abi::borrowed_array(CONFIG_PATHS.fields, CONFIG_PATHS.count, 1) }.unwrap();
+        let [font] = fields else {
+            panic!("expected one font picker")
+        };
+        assert_eq!(unsafe { font.field_id.text(128) }.unwrap(), "font_path");
+        assert_eq!(unsafe { font.filter_label.text(64) }.unwrap(), "Font files");
+        let suffixes =
+            unsafe { abi::borrowed_array(font.extensions, font.extension_count, 3) }.unwrap();
+        assert_eq!(
+            suffixes
+                .iter()
+                .map(|v| unsafe { v.text(16) }.unwrap())
+                .collect::<Vec<_>>(),
+            ["ttf", "otf", "ttc"]
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("private-font-fixture.ttf");
+        let validate = |path: &Path| unsafe {
+            font.validate.unwrap()(
+                abi::Bytes::new(path.to_str().unwrap().as_bytes()),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(validate(folder.path()), abi::INVALID_ARGUMENT);
+        let mut error = abi::Error::default();
+        assert_eq!(
+            unsafe {
+                font.validate.unwrap()(
+                    abi::Bytes::new(path.to_str().unwrap().as_bytes()),
+                    &mut error,
+                )
+            },
+            abi::INVALID_ARGUMENT,
+        );
+        let message = std::str::from_utf8(&error.message[..error.message_len as usize]).unwrap();
+        assert!(!message.is_empty());
+        assert!(!message.contains("private-font-fixture.ttf"));
+        for signature in [b"\0\x01\0\0", b"OTTO", b"ttcf", b"true"] {
+            std::fs::write(&path, signature).unwrap();
+            assert_eq!(validate(&path), abi::OK);
+        }
+        for invalid in [b"".as_slice(), b"OTT", b"bad!"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(validate(&path), abi::INVALID_ARGUMENT);
+        }
+        std::fs::write(&path, b"OTTO").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(32 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(validate(&path), abi::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn session_options_enforce_engine_schemas() {
+        fn nls<const INDEX: usize>(adapter: &str, unsupported: &[u8]) {
+            let options = unsafe { session_options::<INDEX>(&[]) }.unwrap();
+            assert!(options.nls.is_none());
+            let empty = entry(b"nls", abi::VALUE_ENUM, b"", 0);
+            assert!(
+                unsafe { session_options::<INDEX>(&[empty]) }
+                    .unwrap()
+                    .nls
+                    .is_none()
+            );
+            for value in std::iter::once("auto")
+                .chain(crysirror_launch::nls::options(adapter).iter().copied())
+            {
+                let entry = entry(b"nls", abi::VALUE_ENUM, value.as_bytes(), 0);
+                let options = unsafe { session_options::<INDEX>(&[entry]) }.unwrap();
+                assert_eq!(options.nls.as_deref(), (value != "auto").then_some(value));
+            }
+            assert!(
+                unsafe {
+                    session_options::<INDEX>(&[entry(b"nls", abi::VALUE_ENUM, unsupported, 0)])
+                }
+                .is_err()
+            );
+        }
+        nls::<1>("avg32", b"western");
+        nls::<2>("reallive", b"utf16");
+        nls::<5>("bgi", b"utf8");
+        nls::<6>("softpal", b"big5");
+        nls::<7>("rfvp", b"big5");
+        nls::<8>("nscripter", b"gbk");
+
+        let font = |value| entry(b"font_path", abi::VALUE_STRING, value, 0);
+        let steps = |value| entry(b"headless_steps_per_frame", abi::VALUE_INTEGER, b"", value);
+        let flag = |id, value| entry(id, abi::VALUE_BOOL, b"", value);
+        let locale = |value| entry(b"font_locale", abi::VALUE_ENUM, value, 0);
+        let options = unsafe {
+            session_options::<0>(&[
+                font(b"example.ttf"),
+                flag(b"skip_disc_check", 1),
+                flag(b"mixed_resource_names", 1),
+                locale(b"zh-Hans"),
+                steps(8),
+                entry(
+                    b"headless_audio_device",
+                    abi::VALUE_ENUM,
+                    b"nullaudiodevice",
+                    0,
+                ),
+            ])
+        }
+        .unwrap();
+        assert_eq!(options.font_path.as_deref(), Some(Path::new("example.ttf")));
+        assert!(
+            options.skip_disc_check && options.mixed_resource_names && options.simplified_chinese
+        );
+        assert!(options.null_audio);
+        assert_eq!(options.steps_per_frame, 8);
+        for invalid in [
+            steps(2),
+            steps(9),
+            flag(b"skip_disc_check", 2),
+            flag(b"mixed_resource_names", 2),
+            locale(b"en"),
+            font(&[b'x'; 1025]),
+        ] {
+            assert!(unsafe { session_options::<0>(&[invalid]) }.is_err());
+        }
+        assert!(unsafe { session_options::<1>(&[flag(b"skip_disc_check", 1)]) }.is_err());
+        assert!(unsafe { session_options::<0>(&[font(b""), font(b"")]) }.is_err());
+        assert!(
+            unsafe { session_options::<PACKAGE_INDEX>(&[font(b"")]) }
+                .unwrap()
+                .font_path
+                .is_none()
+        );
+
+        use crysirror_wgpu::RenderingPath;
+        const RENDER_INDEX: usize = 24;
+        assert_eq!(ENGINES[RENDER_INDEX].plugin, "crysirror-cm3d2");
+        let rendering = |value| entry(b"rendering_path", abi::VALUE_ENUM, value, 0);
+        for (value, expected) in [
+            (b"raster".as_slice(), RenderingPath::Raster),
+            (b"compute_raytrace", RenderingPath::ComputeRaytrace),
+            (b"hardware_raytrace", RenderingPath::HardwareRaytrace),
+        ] {
+            let options = unsafe { session_options::<RENDER_INDEX>(&[rendering(value)]) }.unwrap();
+            assert!(options.rendering_path == expected);
+        }
+        assert!(unsafe { session_options::<RENDER_INDEX>(&[rendering(b"hybrid")]) }.is_err());
+        assert!(unsafe { session_options::<3>(&[rendering(b"raster")]) }.is_err());
+
+        let arguments = |value| entry(b"launch_arguments", abi::VALUE_STRING, value, 0);
+        let options = unsafe {
+            session_options::<3>(&[arguments(b"-debugwin=no -flag -label=a=b -debugwin=yes")])
+        }
+        .unwrap();
+        assert_eq!(options.launch_arguments["-debugwin"], "no");
+        assert_eq!(options.launch_arguments["-flag"], "yes");
+        assert_eq!(options.launch_arguments["-label"], "a=b");
+        assert!(unsafe { session_options::<3>(&[arguments(b"debugwin=no")]) }.is_err());
+        assert!(unsafe { session_options::<3>(&[arguments(&[b'x'; 513])]) }.is_err());
+        assert!(unsafe { session_options::<2>(&[arguments(b"-debugwin=no")]) }.is_err());
+    }
+
+    #[test]
+    fn launch_options_keep_the_original_installed_save_directory() {
+        use crysirror_launch::{core, detect};
+
+        let game = tempfile::tempdir().unwrap();
+        std::fs::write(
+            game.path().join("0.txt"),
+            b";fixture\n*define\ngame\n*start\nend\n",
+        )
+        .unwrap();
+        let source = game.path().canonicalize().unwrap();
+        let plan = detect::detect(&source).unwrap();
+        assert_eq!(plan.project["clients"][0]["adapter"], "nscripter");
+        let original = serde_json::from_value(plan.project).unwrap();
+        let source_identity = crysirror_launch::source_path::SourcePath::local(&source).to_string();
+        let expected = core::installed_state_dir(&original, &source_identity).unwrap();
+        let fingerprint = expected.file_name().unwrap();
+
+        // Header fixtures bypass host font discovery and exercise everything up to font loading.
+        for (nls, signature) in [(None, b"OTTO"), (Some("utf8"), b"ttcf")] {
+            let font = game.path().join(if nls.is_some() {
+                "override.ttc"
+            } else {
+                "override.otf"
+            });
+            std::fs::write(&font, signature).unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let expected = state.path().join("CrySirror").join(fingerprint);
+            let _ = core::boot_headless_game(
+                game.path(),
+                None,
+                Some(font),
+                nls,
+                Some(state.path()),
+                |_| {},
+                || false,
+            );
+            assert!(expected.is_dir());
+            assert_eq!(
+                std::fs::read_dir(expected.parent().unwrap())
+                    .unwrap()
+                    .count(),
+                1
+            );
+        }
+
+        let mut plan = detect::Plan {
+            engine: "KiriKiri",
+            project: serde_json::json!({
+                "schema": 2, "name": "Fixture", "content_revision": "1", "canvas": [640, 480],
+                "assets": "unused", "clients": [
+                    {"name": "native", "adapter": "krkr", "game": "fixture",
+                     "config": {"arguments": {"-debugwin": "no", "-keep": "yes"}}},
+                ]
+            }),
+            profiles: Default::default(),
+            mounts: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let before = serde_json::from_value(plan.project.clone()).unwrap();
+        let args = entry(
+            b"launch_arguments",
+            abi::VALUE_STRING,
+            b"-debugwin=yes -new=value",
+            0,
+        );
+        unsafe { session_options::<3>(&[args]) }
+            .unwrap()
+            .configure(&mut plan);
+        assert_eq!(
+            plan.project["clients"][0]["config"]["arguments"],
+            serde_json::json!({"-debugwin": "yes", "-keep": "yes", "-new": "value"})
+        );
+        let after = serde_json::from_value(plan.project).unwrap();
+        assert_eq!(
+            core::installed_state_dir(&before, "fixture").unwrap(),
+            core::installed_state_dir(&after, "fixture").unwrap(),
+        );
     }
 
     #[test]
@@ -953,6 +1501,14 @@ mod tests {
             runtime["display_name"],
             unsafe { package.display_name.text(128) }.unwrap()
         );
+        assert_eq!(
+            fields(&package).iter().map(field_id).collect::<Vec<_>>(),
+            [
+                "font_path",
+                "headless_audio_device",
+                "headless_steps_per_frame"
+            ]
+        );
         let package_api = unsafe { &*package_api };
         let mut multi_core = ptr::null();
         assert_eq!(
@@ -998,6 +1554,58 @@ mod tests {
             assert_eq!(
                 row["family_id"],
                 unsafe { descriptor.family_id.text(128) }.unwrap()
+            );
+            let fields = fields(&descriptor);
+            let mut expected = vec![
+                "font_path",
+                "headless_audio_device",
+                "headless_steps_per_frame",
+            ];
+            let adapter = match engine.plugin {
+                "crysirror-reallive" => "reallive",
+                "crysirror-avg32" => "avg32",
+                "crysirror-fvp" => "rfvp",
+                "crysirror-softpal" => "softpal",
+                "crysirror-onscripter" => "nscripter",
+                "crysirror-ethornell" => "bgi",
+                _ => "",
+            };
+            if !adapter.is_empty() {
+                expected.push("nls");
+                let nls = fields
+                    .iter()
+                    .find(|field| field_id(field) == "nls")
+                    .unwrap();
+                let choices =
+                    unsafe { abi::borrowed_array(nls.choices, nls.choice_count, 7) }.unwrap();
+                let expected_choices: Vec<_> = std::iter::once("auto")
+                    .chain(crysirror_launch::nls::options(adapter).iter().copied())
+                    .collect();
+                assert_eq!(
+                    choices
+                        .iter()
+                        .map(|value| unsafe { value.text(64) }.unwrap())
+                        .collect::<Vec<_>>(),
+                    expected_choices
+                );
+                assert_eq!(unsafe { nls.default_value.text.text(64) }.unwrap(), "auto");
+            }
+            match engine.plugin {
+                "crysirror-qlie" => {
+                    expected.extend(["skip_disc_check", "font_locale", "mixed_resource_names"])
+                }
+                "crysirror-cm3d2"
+                | "crysirror-com3d2"
+                | "crysirror-unity"
+                | "crysirror-naughty-dog" => expected.push("rendering_path"),
+                "crysirror-krkr" => expected.push("launch_arguments"),
+                _ => {}
+            }
+            assert_eq!(
+                fields.iter().map(field_id).collect::<Vec<_>>(),
+                expected,
+                "{}",
+                engine.plugin
             );
         }
     }

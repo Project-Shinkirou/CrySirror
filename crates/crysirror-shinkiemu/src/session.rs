@@ -34,6 +34,10 @@ impl Drop for Audio {
 }
 
 pub(super) struct Options {
+    pub(super) font_path: Option<PathBuf>,
+    pub(super) nls: Option<String>,
+    pub(super) rendering_path: RenderingPath,
+    pub(super) launch_arguments: std::collections::BTreeMap<String, String>,
     pub(super) state_base: Option<PathBuf>,
     pub(super) skip_disc_check: bool,
     pub(super) mixed_resource_names: bool,
@@ -47,6 +51,10 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            font_path: None,
+            nls: None,
+            rendering_path: RenderingPath::Raster,
+            launch_arguments: Default::default(),
             state_base: None,
             skip_disc_check: false,
             mixed_resource_names: false,
@@ -55,6 +63,28 @@ impl Default for Options {
             steps_per_frame: 1,
             raster: None,
             window_input: None,
+        }
+    }
+}
+
+impl Options {
+    pub(super) fn configure(&self, plan: &mut crysirror_launch::detect::Plan) {
+        // boot_headless_game selects the installed save directory before this callback.
+        if !self.launch_arguments.is_empty() {
+            for client in plan.project["clients"].as_array_mut().into_iter().flatten() {
+                if client["adapter"] == "krkr" {
+                    let config = &mut client["config"];
+                    for (name, value) in &self.launch_arguments {
+                        config["arguments"][name.as_str()] = value.as_str().into();
+                    }
+                }
+            }
+        }
+        if self.skip_disc_check {
+            plan.project["clients"][0]["config"]["skip_disc_check"] = true.into();
+        }
+        if self.mixed_resource_names {
+            plan.project["clients"][0]["config"]["mixed_resource_names"] = true.into();
         }
     }
 }
@@ -262,6 +292,7 @@ impl Session {
         let worker = thread::Builder::new()
             .name("crysirror".into())
             .spawn(move || {
+                let font_path = options.font_path.clone();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     run(&worker_shared, receiver, &game, &ready, options)
                 }))
@@ -270,6 +301,12 @@ impl Session {
                     result.map_err(|error| {
                         let message =
                             format!("{error:#}").replace(game.to_string_lossy().as_ref(), "<game>");
+                        let message = match font_path {
+                            Some(path) => {
+                                message.replace(path.to_string_lossy().as_ref(), "<font>")
+                            }
+                            None => message,
+                        };
                         Failure::new(abi::CORE_ERROR, "CRYSIRROR_RUNTIME", message)
                     })
                 });
@@ -474,28 +511,21 @@ fn run(
     ready: &SyncSender<abi::SurfaceInfo>,
     options: Options,
 ) -> anyhow::Result<()> {
-    let font = if options.simplified_chinese {
+    let font = if options.font_path.is_none() && options.simplified_chinese {
         Some(
             crysirror_launch::detect::simplified_chinese_system_font()
                 .ok_or_else(|| anyhow::anyhow!("No installed Simplified Chinese system font"))?,
         )
     } else {
-        None
+        options.font_path.clone()
     };
     let (mut player, _) = core::boot_headless_game(
         game,
         None,
         font,
-        None,
+        options.nls.as_deref(),
         options.state_base.as_deref(),
-        |plan| {
-            if options.skip_disc_check {
-                plan.project["clients"][0]["config"]["skip_disc_check"] = true.into();
-            }
-            if options.mixed_resource_names {
-                plan.project["clients"][0]["config"]["mixed_resource_names"] = true.into();
-            }
-        },
+        |plan| options.configure(plan),
         || shared.services.is_cancelled(),
     )?;
     let instance =
@@ -503,9 +533,10 @@ fn run(
     let gpu = Arc::new(pollster::block_on(Gpu::request_for(
         &instance,
         None,
-        RenderingPath::Raster,
+        options.rendering_path,
     ))?);
     let mut renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.set_rendering_path(options.rendering_path)?;
     player.rt().set_canvas_image_presenter(true);
     let mut realtime = core::RealtimeOutput::default();
     let result = catch_unwind(AssertUnwindSafe(|| {
