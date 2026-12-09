@@ -17,7 +17,9 @@ crysirror-launch = { path = "../crysirror-launch", features = ["unity-player"] }
 crysirror-wgpu.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae", default-features = false, features = ["runtime"] }
+roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "c065f7df3af8c4822045338a345dbfb4c191c5ba" }
 
 [target.'cfg(not(target_env = "ohos"))'.dependencies]
 crysirror-audio = { workspace = true, features = ["cpal-output"] }
@@ -30,7 +32,7 @@ crysirror-audio.workspace = true
 
 [build-dependencies]
 cc = "1"
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae" }
 
 [dev-dependencies]
 serde_json.workspace = true

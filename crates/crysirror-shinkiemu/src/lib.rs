@@ -1095,6 +1095,42 @@ static MULTI_CORE: MultiCoreV1 = MultiCoreV1 {
     select_plugin: Some(select_plugin),
 };
 
+unsafe extern "C" fn update_frame_pacing(
+    handle: abi::Session,
+    hint: abi::FramePacingHint,
+) -> abi::Status {
+    boundary(ptr::null_mut(), || {
+        let session = unsafe { session_ref(handle) }?;
+        let status = session.update_frame_pacing(hint);
+        if status == abi::OK { Ok(()) } else { Err(invalid(status)) }
+    })
+}
+
+unsafe extern "C" fn request_render_extent(
+    handle: abi::Session,
+    extent: abi::Extent,
+) -> abi::Status {
+    boundary(ptr::null_mut(), || {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(invalid(abi::INVALID_ARGUMENT));
+        }
+        RENDER_EXTENT.validate_request(RENDER_CAPS, extent).map_err(invalid)?;
+        let session = unsafe { session_ref(handle) }?;
+        let status = session.request_render_extent(extent);
+        if status == abi::OK { Ok(()) } else { Err(invalid(status)) }
+    })
+}
+
+static FRAME_PACING: abi::FramePacingV1 = abi::FramePacingV1 {
+    header: abi::FramePacingV1::HEADER,
+    update: Some(update_frame_pacing),
+};
+
+static DYNAMIC_RENDER_EXTENT: abi::DynamicRenderExtentV1 = abi::DynamicRenderExtentV1 {
+    header: abi::DynamicRenderExtentV1::HEADER,
+    request: Some(request_render_extent),
+};
+
 unsafe extern "C" fn extension(
     name: abi::Bytes,
     version: u32,
@@ -1122,6 +1158,17 @@ unsafe extern "C" fn extension(
     {
         unsafe { output.write((&raw const CONFIG_PATHS).cast()) };
         return abi::OK;
+    }
+    if version == 1 {
+        let name = unsafe { name.as_slice(64) }.ok();
+        if name == Some(abi::FRAME_PACING_EXTENSION) {
+            unsafe { output.write((&raw const FRAME_PACING).cast()) };
+            return abi::OK;
+        }
+        if name == Some(abi::DYNAMIC_RENDER_EXTENT_EXTENSION) {
+            unsafe { output.write((&raw const DYNAMIC_RENDER_EXTENT).cast()) };
+            return abi::OK;
+        }
     }
     if version != 1 || unsafe { name.text(64) }.ok() != Some("shinki.emu.multi_core") {
         return abi::UNSUPPORTED;

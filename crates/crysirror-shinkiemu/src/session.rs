@@ -5,7 +5,9 @@ use crate::native::{Failure, ServiceContext, lease_cpu};
 use crysirror_core::service::{InputFrame, buttons};
 use crysirror_launch::{core, virtual_window::VirtualWindow};
 use crysirror_wgpu::{Gpu, Renderer, RenderingPath, geometry::Viewport};
+use roukaku_media_core::FramePacer;
 use shinki_emu_abi as abi;
+use shinki_emu_sdk::presentation::PresentationRequests;
 use std::path::PathBuf;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -191,6 +193,7 @@ fn surface_info(logical: [u32; 2], raster: [u32; 2]) -> abi::SurfaceInfo {
 
 struct Shared {
     services: ServiceContext,
+    presentation: PresentationRequests,
     output: Mutex<Option<Output>>,
     leases: Arc<AtomicUsize>,
     text_target: AtomicBool,
@@ -202,6 +205,7 @@ impl Shared {
     fn new(services: ServiceContext) -> Self {
         Self {
             services,
+            presentation: PresentationRequests::default(),
             output: Mutex::new(None),
             leases: Arc::new(AtomicUsize::new(0)),
             text_target: AtomicBool::new(false),
@@ -346,6 +350,18 @@ impl Session {
                 Err(failure)
             }
         }
+    }
+
+    pub(super) fn update_frame_pacing(&self, hint: abi::FramePacingHint) -> abi::Status {
+        let status = self.shared.presentation.update_pacing(hint);
+        let _ = self.enqueue(Command::Wake);
+        status
+    }
+
+    pub(super) fn request_render_extent(&self, extent: abi::Extent) -> abi::Status {
+        let status = self.shared.presentation.request_extent(extent);
+        let _ = self.enqueue(Command::Wake);
+        status
     }
 
     pub(super) fn check_cancelled(&self) -> Result<(), Failure> {
@@ -606,8 +622,18 @@ fn drive(
     let mut deadline = start;
     let mut last_tick = None;
     let mut replay_clock = ReplayClock::default();
+    let mut pacer = FramePacer::default();
+    let mut needs_frame = false;
     'session: while !shared.services.is_cancelled() {
         let now = Instant::now();
+        if let Some(update) = shared.presentation.take_pacing() {
+            update.apply(&mut pacer);
+        }
+        if let Some(extent) = shared.presentation.take_extent() {
+            options.raster = Some([extent.width, extent.height]);
+            raster = raster_extent(player, options.raster);
+            needs_frame = true;
+        }
         if !paused && now >= deadline {
             let elapsed_ms = last_tick.replace(now).map_or(0, |previous| {
                 now.duration_since(previous).as_millis().min(100) as u64
@@ -666,11 +692,17 @@ fn drive(
                 }
             }
             raster = raster_extent(player, options.raster);
-            realtime.try_render(renderer, player.rt(), raster)?;
+            needs_frame = true;
             shared.text_target.store(
                 options.window_input.is_some() && WindowInput::has_target(player),
                 Ordering::Release,
             );
+        }
+        if needs_frame && pacer.delay(Instant::now()).is_zero()
+            && realtime.try_render(renderer, player.rt(), raster)?
+        {
+            pacer.rendered(Instant::now());
+            needs_frame = false;
         }
         // An older raster can finish after a resize or script canvas change.
         // Leave the prior visible frame intact until the new geometry arrives.
@@ -702,6 +734,12 @@ fn drive(
             interval
         } else {
             deadline.saturating_duration_since(Instant::now())
+        };
+        let render_delay = pacer.delay(Instant::now());
+        let wait = if needs_frame && !render_delay.is_zero() {
+            wait.min(render_delay)
+        } else {
+            wait
         };
         let wait = if realtime.has_pending() {
             wait.min(Duration::from_millis(2))

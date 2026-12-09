@@ -12,6 +12,13 @@ the worker and translates ABI input, published frames and cancellation. The
 default save location uses the same installed-game resolver as the CrySirror
 desktop player.
 
+The optional ShinkiEMU frame-pacing and dynamic-render-extent extensions
+deliver the latest host requests to the session worker. Pacing limits the
+submission of presentation frames while simulation and PCM keep their
+existing tick. A new raster is published only after a frame with the
+requested geometry completes. Without a host pacing hint, rendering
+follows the worker's own tick.
+
 On mobile, the adapter resolves that same per-game path under the app's private
 data directory; iOS can use its sandbox `Library/Application Support`. Android
 uses `AndroidContextV1` to bind the process's JavaVM and Application reference
