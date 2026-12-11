@@ -67,6 +67,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Git Bash adds its own link.exe ahead of the Visual Studio paths.
+            vc_bin="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64"
+            test -f "$vc_bin/link.exe"
+            export PATH="$vc_bin:$PATH"
+          fi
           python -B .shinki/core-ci.py --target "$CORE_TARGET" --mode signed-input --out ../build-input
           cargo install cargo-about -j 1 --locked --version 0.9.3 --features cli --bin cargo-about
           cargo run -j 1 --manifest-path ../corekit/Cargo.toml --locked -p shinki-emu-core-closure \

@@ -189,12 +189,12 @@ def main() -> None:
     if target in ANDROID:
         configure_android(target)
         build = ["cargo", "rustc", *common, "--target", target,
-                 "--message-format=json", "--", "-l", "dylib=c++_shared"]
+                 "--message-format=json-render-diagnostics", "--", "-l", "dylib=c++_shared"]
     elif target in OHOS:
         configure_ohos(target, args.out)
-        build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
+        build = ["cargo", "build", *common, "--target", target, "--message-format=json-render-diagnostics"]
     else:
-        build = ["cargo", "build", *common, "--target", target, "--message-format=json"]
+        build = ["cargo", "build", *common, "--target", target, "--message-format=json-render-diagnostics"]
         if host == "Windows":
             configure_msvc_redist()
         elif host == "Darwin":
