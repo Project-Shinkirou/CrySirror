@@ -50,6 +50,9 @@ jobs:
         run: |
           set -euo pipefail
           rustc -vV
+          vc_bin="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64"
+          test -f "$vc_bin/link.exe"
+          export PATH="$vc_bin:$PATH"
           where.exe link.exe
           if ! python -B .shinki/core-ci.py --target "$CORE_TARGET" --mode signed-input --out ../build-input; then
             python -c "import json; from pathlib import Path; print('\n'.join(x['message'].get('rendered') or x['message']['message'] for x in map(json.loads, Path('../build-input/cargo.jsonl').read_text(encoding='utf-8').splitlines()) if x.get('reason') == 'compiler-message' and x['message']['level'] == 'error'))"
