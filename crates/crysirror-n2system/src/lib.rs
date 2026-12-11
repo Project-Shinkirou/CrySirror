@@ -20,3 +20,4 @@ pub mod vm;
 #[cfg(feature = "runtime")]
 pub use adapter::register;
 pub use adapter::{Config, N2SystemVm};
+pub use resource::decode as decode_script;

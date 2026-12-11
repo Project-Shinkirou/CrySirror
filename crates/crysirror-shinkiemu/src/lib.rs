@@ -71,7 +71,7 @@ const ENGINES: [Engine; 33] = [
         upstream: "SoftPAL",
         family: "softpal",
         plugin: "crysirror-softpal",
-        configuration: FAVORITE_SOFTPAL_CONFIGURATION,
+        configuration: SOFTPAL_CONFIGURATION,
     },
     Engine {
         upstream: "RFVP",
@@ -137,7 +137,7 @@ const ENGINES: [Engine; 33] = [
         upstream: "N2System",
         family: "n2system",
         plugin: "crysirror-n2system",
-        configuration: COMMON_CONFIGURATION,
+        configuration: N2SYSTEM_CONFIGURATION,
     },
     Engine {
         upstream: "Malie",
@@ -429,19 +429,34 @@ macro_rules! configuration_fields {
 }
 
 macro_rules! nls_configuration {
-    ($($value:literal => $label:literal),+ $(,)?) => {
+    ($($value:literal => $label:literal),+ $(,)? $(; $field:expr)*) => {
         configuration_fields!(enum_field(
             b"nls", b"Text encoding", b"Language",
             &[abi::Bytes::from_static(b"auto"), $(abi::Bytes::from_static($value)),+],
             &[abi::Bytes::from_static(b"Auto (engine default)"), $(abi::Bytes::from_static($label)),+],
-        ))
+        ) $(, $field)*)
     };
 }
 
 const COMMON_CONFIGURATION: &[abi::ConfigField] = configuration_fields!();
 const QLIE_CONFIGURATION: &[abi::ConfigField] =
     configuration_fields!(QLIE_DISC_CHECK, FONT_LOCALE, MIXED_RESOURCE_NAMES);
-const KIRIKIRI_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(LAUNCH_ARGUMENTS);
+const KIRIKIRI_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(
+    LAUNCH_ARGUMENTS,
+    enum_field(
+        b"locale", b"Game locale", b"Language",
+        &[
+            abi::Bytes::from_static(b"auto"), abi::Bytes::from_static(b"ja-JP"),
+            abi::Bytes::from_static(b"zh-CN"), abi::Bytes::from_static(b"zh-TW"),
+            abi::Bytes::from_static(b"en-US"),
+        ],
+        &[
+            abi::Bytes::from_static(b"System default"), abi::Bytes::from_static(b"Japanese"),
+            abi::Bytes::from_static(b"Simplified Chinese"), abi::Bytes::from_static(b"Traditional Chinese"),
+            abi::Bytes::from_static(b"English (US)"),
+        ],
+    ),
+);
 const THREE_D_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(RENDERING_PATH);
 const REALLIVE_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
     b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"big5" => b"Big5",
@@ -455,7 +470,23 @@ const FAVORITE_SOFTPAL_CONFIGURATION: &[abi::ConfigField] =
 const NSCRIPTER_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Shift-JIS", b"utf8" => b"UTF-8");
 const BGI_CONFIGURATION: &[abi::ConfigField] =
-    nls_configuration!(b"sjis" => b"Shift-JIS", b"gbk" => b"GBK");
+    nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)");
+const N2SYSTEM_CONFIGURATION: &[abi::ConfigField] =
+    nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"utf8" => b"UTF-8");
+const SOFTPAL_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
+    b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"utf8" => b"UTF-8";
+    enum_field(
+        b"lang", b"Game language", b"Language",
+        &[
+            abi::Bytes::from_static(b"auto"), abi::Bytes::from_static(b"jp"),
+            abi::Bytes::from_static(b"cn"), abi::Bytes::from_static(b"tc"),
+        ],
+        &[
+            abi::Bytes::from_static(b"Default"), abi::Bytes::from_static(b"Japanese"),
+            abi::Bytes::from_static(b"Simplified Chinese"), abi::Bytes::from_static(b"Traditional Chinese"),
+        ],
+    )
+);
 
 fn configuration<const INDEX: usize>() -> &'static [abi::ConfigField] {
     if INDEX == PACKAGE_INDEX {
@@ -587,6 +618,8 @@ unsafe fn session_options<const INDEX: usize>(
                     _ => return Err(invalid(abi::INVALID_ARGUMENT)),
                 };
             }
+            "lang" => options.softpal_language = Some(text_value()?).filter(|value| *value != "auto").map(str::to_owned),
+            "locale" => options.kirikiri_locale = Some(text_value()?).filter(|value| *value != "auto").map(str::to_owned),
             "launch_arguments" => options.launch_arguments = parse_launch_arguments(text_value()?)?,
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
             "mixed_resource_names" => options.mixed_resource_names = entry.value.integer == 1,
@@ -781,8 +814,20 @@ unsafe extern "C" fn describe<const INDEX: usize>(
     })
 }
 
-fn detect_plan(path: &Path) -> Result<crysirror_launch::detect::Plan, Failure> {
-    crysirror_launch::detect::detect(path).map_err(|error| {
+fn detect_plan(path: &Path, nls: Option<&str>, probe: bool) -> Result<crysirror_launch::detect::Plan, Failure> {
+    use crysirror_launch::{detect::detect_source_with_nls, source_path::SourcePath};
+
+    let source = SourcePath::local(path);
+    let plan = detect_source_with_nls(&source, nls).or_else(|error| {
+        // Probe has no configuration. Discover UTF-8 releases so the user
+        // can select UTF-8, while open still honors the configured default.
+        if probe && error.to_string().starts_with("N2System startup NSS ") {
+            detect_source_with_nls(&source, Some("utf8")).or(Err(error))
+        } else {
+            Err(error)
+        }
+    });
+    plan.map_err(|error| {
         let message = format!("{error:#}");
         if message.starts_with("no supported game engine recognized") {
             Failure::new(abi::NO_MATCH, "", "")
@@ -796,8 +841,8 @@ fn detect_plan(path: &Path) -> Result<crysirror_launch::detect::Plan, Failure> {
     })
 }
 
-fn detect<const INDEX: usize>(path: &Path) -> Result<usize, Failure> {
-    let engine = detect_plan(path)?.engine;
+fn detect<const INDEX: usize>(path: &Path, nls: Option<&str>, probe: bool) -> Result<usize, Failure> {
+    let engine = detect_plan(path, nls, probe)?.engine;
     let detected = ENGINES
         .iter()
         .position(|entry| entry.upstream == engine)
@@ -828,7 +873,7 @@ unsafe extern "C" fn probe<const INDEX: usize>(
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         let path = Path::new(unsafe { path.text(PATH_LIMIT) }.map_err(invalid)?);
-        let detected = detect::<INDEX>(path)?;
+        let detected = detect::<INDEX>(path, None, true)?;
         // The host copies this borrowed ID before calling the module again.
         let game_id = GAME_ID.with(|storage| {
             let mut id = storage.borrow_mut();
@@ -904,7 +949,7 @@ unsafe extern "C" fn open<const INDEX: usize>(
         if let Some(font) = &options.font_path {
             check_font_file(font)?;
         }
-        detect::<INDEX>(path)?;
+        detect::<INDEX>(path, options.nls.as_deref(), false)?;
         session::check_cancelled(&services)?;
         let (session, surface) = Session::start(services, path.to_owned(), options)?;
         if let Err(cause) = session.check_cancelled() {
@@ -1059,7 +1104,7 @@ unsafe extern "C" fn select_game(
     unsafe { output.write(ptr::null()) };
     boundary(error, || {
         let path = Path::new(unsafe { path.text(PATH_LIMIT) }.map_err(invalid)?);
-        let index = detect::<PACKAGE_INDEX>(path)?;
+        let index = detect::<PACKAGE_INDEX>(path, None, true)?;
         unsafe { output.write(&APIS[index]) };
         Ok(())
     })
@@ -1332,6 +1377,7 @@ mod tests {
         nls::<6>("softpal", b"big5");
         nls::<7>("rfvp", b"big5");
         nls::<8>("nscripter", b"gbk");
+        nls::<17>("n2system", b"gbk");
 
         let font = |value| entry(b"font_path", abi::VALUE_STRING, value, 0);
         let steps = |value| entry(b"headless_steps_per_frame", abi::VALUE_INTEGER, b"", value);
@@ -1487,6 +1533,34 @@ mod tests {
     }
 
     #[test]
+    fn engine_dropdowns_preserve_defaults_and_override_only_their_adapter() {
+        let original = serde_json::json!({"clients": [
+            {"adapter": "softpal", "config": {"lang": "jp", "nls": "gbk"}},
+            {"adapter": "krkr", "config": {"locale": "ja-JP", "arguments": {"-debugwin": "no"}}},
+        ]});
+        let mut plan = crysirror_launch::detect::Plan {
+            engine: "SoftPAL",
+            project: original.clone(),
+            profiles: Default::default(),
+            mounts: Vec::new(),
+            evidence: Vec::new(),
+        };
+        for (language, locale) in [(b"auto".as_slice(), b"auto".as_slice()), (b"tc", b"zh-TW")] {
+            let language = entry(b"lang", abi::VALUE_ENUM, language, 0);
+            let locale = entry(b"locale", abi::VALUE_ENUM, locale, 0);
+            assert!(unsafe { session_options::<3>(&[language]) }.is_err());
+            assert!(unsafe { session_options::<6>(&[locale]) }.is_err());
+            unsafe { session_options::<6>(&[language]) }.unwrap().configure(&mut plan);
+            unsafe { session_options::<3>(&[locale]) }.unwrap().configure(&mut plan);
+            if unsafe { language.value.text.text(16) }.unwrap() == "auto" {
+                assert_eq!(plan.project, original);
+            }
+        }
+        assert_eq!(plan.project["clients"][0]["config"], serde_json::json!({"lang": "tc", "nls": "gbk"}));
+        assert_eq!(plan.project["clients"][1]["config"], serde_json::json!({"locale": "zh-TW", "arguments": {"-debugwin": "no"}}));
+    }
+
+    #[test]
     fn package_selects_cocos2d_and_tyrano_installations() {
         let mut table = ptr::null();
         assert_eq!(
@@ -1615,6 +1689,7 @@ mod tests {
                 "crysirror-softpal" => "softpal",
                 "crysirror-onscripter" => "nscripter",
                 "crysirror-ethornell" => "bgi",
+                "crysirror-n2system" => "n2system",
                 _ => "",
             };
             if !adapter.is_empty() {
@@ -1645,7 +1720,8 @@ mod tests {
                 | "crysirror-com3d2"
                 | "crysirror-unity"
                 | "crysirror-naughty-dog" => expected.push("rendering_path"),
-                "crysirror-krkr" => expected.push("launch_arguments"),
+                "crysirror-krkr" => expected.extend(["launch_arguments", "locale"]),
+                "crysirror-softpal" => expected.push("lang"),
                 _ => {}
             }
             assert_eq!(

@@ -42,12 +42,16 @@ impl Core {
 }
 
 pub fn adapter_registry() -> Result<AdapterRegistry> {
+    adapter_registry_with_rfvp_font(None)
+}
+
+fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterRegistry> {
     #[allow(unused_mut)]
     let mut registry = AdapterRegistry::default();
     crysirror_siglus_integrated::register(&mut registry)?;
     crysirror_reallive::register(&mut registry)?;
     crysirror_krkr::register(&mut registry)?;
-    crysirror_rfvp_integrated::register(&mut registry)?;
+    crysirror_rfvp_integrated::register_with_font_override(&mut registry, font)?;
     crysirror_nscripter::register(&mut registry)?;
     crysirror_bgi_integrated::register(&mut registry)?;
     #[cfg(not(any(target_os = "vita", target_os = "horizon")))]
@@ -180,7 +184,7 @@ pub fn boot_headless_game(
     }
     let dir = dir.canonicalize().context("game source directory")?;
     let local = dir.local_path().context("offscreen launch requires a local game directory")?.to_path_buf();
-    let mut plan = detect::detect_source(&dir)?;
+    let mut plan = detect::detect_source_with_nls(&dir, nls)?;
     ensure!(!cancelled(), "native launch cancelled");
     let state_dir = match state_override {
         Some(path) => path.to_owned(),
@@ -195,7 +199,13 @@ pub fn boot_headless_game(
     let mut project: Project = serde_json::from_value(plan.project.clone())?;
     std::fs::create_dir_all(&state_dir)?;
     integrated_roots::bind(&mut project, &local, &state_dir, font.as_deref())?;
-    let mut rt = Runtime::with_asset_root(project, &local, &state_dir, adapter_registry()?)?;
+    let rfvp_font: Option<Arc<[u8]>> = if project.clients.iter().any(|client| client.adapter == "rfvp") {
+        font.as_deref().map(read_font).transpose()?.map(Arc::from)
+    } else {
+        None
+    };
+    let registry = adapter_registry_with_rfvp_font(rfvp_font.clone())?;
+    let mut rt = Runtime::with_asset_root(project, &local, &state_dir, registry)?;
     desktop_provider::install(&mut rt, false)?;
     rt.assets
         .decoders
@@ -206,7 +216,11 @@ pub fn boot_headless_game(
             .then(detect::system_font)
             .flatten()
     });
-    load_fonts(&mut rt, font.as_deref())?;
+    if let Some(bytes) = rfvp_font {
+        load_fonts_with_override(&mut rt, Some(&bytes))?;
+    } else {
+        load_fonts(&mut rt, font.as_deref())?;
+    }
     virtual_window::VirtualWindow::new(rt.project.canvas).publish(&mut rt);
     Ok((bootstrap_interruptible(rt, &plan, cancelled)?, font))
 }
@@ -369,20 +383,30 @@ pub fn commit_text(rt: &mut Runtime, text: &str) -> Result<()> {
 }
 
 pub fn load_fonts(rt: &mut Runtime, override_font: Option<&Path>) -> Result<()> {
+    let override_font = override_font.map(read_font).transpose()?;
+    load_fonts_with_override(rt, override_font.as_deref())
+}
+
+fn read_font(path: &Path) -> Result<Vec<u8>> {
+    const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("font {}", path.display()))?
+        .take(MAX_FONT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_FONT_BYTES, "font exceeds 32 MiB");
+    Ok(bytes)
+}
+
+fn load_fonts_with_override(rt: &mut Runtime, override_font: Option<&[u8]>) -> Result<()> {
     for (alias, path) in &rt.project.fonts {
         let bytes = rt.assets.read(path)?;
         rt.assets.text.add_font(alias, bytes.to_vec())?;
         rt.host.text.add_font(alias, bytes.to_vec())?;
     }
-    if let Some(path) = override_font {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .with_context(|| format!("font {}", path.display()))?
-            .take(32 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 32 * 1024 * 1024, "font exceeds 32 MiB");
-        rt.host.text.add_font("default", bytes.clone())?;
-        rt.assets.text.add_font("default", bytes)?;
+    if let Some(bytes) = override_font {
+        rt.host.text.add_font("default", bytes.to_vec())?;
+        rt.assets.text.add_font("default", bytes.to_vec())?;
     }
     Ok(())
 }

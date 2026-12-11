@@ -8,11 +8,20 @@ pub fn options(adapter: &str) -> &'static [&'static str] {
         "reallive" => &["sjis", "gbk", "big5", "utf8", "western", "korean"],
         "avg32" => &["sjis", "gbk", "big5", "utf8"],
         "rfvp" | "softpal" => &["sjis", "gbk", "utf8"],
-        "nscripter" => &["sjis", "utf8"],
+        "nscripter" | "n2system" => &["sjis", "utf8"],
         "bgi" => &["sjis", "gbk"],
         _ => &[],
     }
 }
+/// Convert the launch vocabulary to N2System's native configuration values.
+pub(crate) fn n2system_encoding(selected: Option<&str>) -> Result<&'static str> {
+    match selected {
+        None | Some("" | "auto" | "sjis") => Ok("shift-jis"),
+        Some("utf8") => Ok("utf-8"),
+        Some(other) => bail!("N2System script encoding {other:?} is unsupported"),
+    }
+}
+
 /// Validate every client before changing anything. None/auto preserves adapter
 /// defaults, including RealLive's per-scenario RLdev metadata precedence.
 pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
@@ -38,6 +47,7 @@ pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
         match adapter.as_str() {
             "reallive" | "avg32" | "nscripter" => config["encoding"] = json!(selected),
             "rfvp" | "softpal" => config["nls"] = json!(selected),
+            "n2system" => config["encoding"] = json!(n2system_encoding(Some(selected))?),
             "bgi" => config["gbk"] = json!(selected == "gbk"),
             _ => bail!("native NLS configuration unavailable"),
         }
@@ -64,6 +74,17 @@ mod tests {
             assert_eq!(p["clients"][0]["config"][key], value);
         }
     }
+    #[test]
+    fn n2system_keeps_the_native_default_and_maps_both_encodings() {
+        let mut project = json!({"clients":[{"adapter":"n2system","config":{"encoding":"shift-jis"}}]});
+        apply(&mut project, Some("auto")).unwrap();
+        assert_eq!(project["clients"][0]["config"]["encoding"], "shift-jis");
+        apply(&mut project, Some("utf8")).unwrap();
+        assert_eq!(project["clients"][0]["config"]["encoding"], "utf-8");
+        apply(&mut project, Some("sjis")).unwrap();
+        assert_eq!(project["clients"][0]["config"]["encoding"], "shift-jis");
+    }
+
     #[test]
     fn unsupported_choice_is_atomic() {
         let mut p = json!({"clients":[{"adapter":"reallive","config":{}},{"adapter":"siglus","config":{}}]});

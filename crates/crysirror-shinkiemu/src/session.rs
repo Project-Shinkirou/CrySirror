@@ -38,6 +38,8 @@ impl Drop for Audio {
 pub(super) struct Options {
     pub(super) font_path: Option<PathBuf>,
     pub(super) nls: Option<String>,
+    pub(super) softpal_language: Option<String>,
+    pub(super) kirikiri_locale: Option<String>,
     pub(super) rendering_path: RenderingPath,
     pub(super) launch_arguments: std::collections::BTreeMap<String, String>,
     pub(super) state_base: Option<PathBuf>,
@@ -55,6 +57,8 @@ impl Default for Options {
         Self {
             font_path: None,
             nls: None,
+            softpal_language: None,
+            kirikiri_locale: None,
             rendering_path: RenderingPath::Raster,
             launch_arguments: Default::default(),
             state_base: None,
@@ -72,13 +76,19 @@ impl Default for Options {
 impl Options {
     pub(super) fn configure(&self, plan: &mut crysirror_launch::detect::Plan) {
         // boot_headless_game selects the installed save directory before this callback.
-        if !self.launch_arguments.is_empty() {
-            for client in plan.project["clients"].as_array_mut().into_iter().flatten() {
-                if client["adapter"] == "krkr" {
-                    let config = &mut client["config"];
-                    for (name, value) in &self.launch_arguments {
-                        config["arguments"][name.as_str()] = value.as_str().into();
-                    }
+        for client in plan.project["clients"].as_array_mut().into_iter().flatten() {
+            if client["adapter"] == "krkr" {
+                let config = &mut client["config"];
+                for (name, value) in &self.launch_arguments {
+                    config["arguments"][name.as_str()] = value.as_str().into();
+                }
+                if let Some(locale) = &self.kirikiri_locale {
+                    config["locale"] = locale.as_str().into();
+                }
+            }
+            if client["adapter"] == "softpal" {
+                if let Some(language) = &self.softpal_language {
+                    client["config"]["lang"] = language.as_str().into();
                 }
             }
         }

@@ -129,6 +129,16 @@ pub fn detect_source(dir: &SourcePath) -> Result<Plan> {
 /// Preserve a file explicitly selected by the host. Directory discovery keeps
 /// the existing ranking. The selected entry must belong to this directory.
 pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result<Plan> {
+    detect_source_with_options(dir, entry, None)
+}
+
+/// Detect installed content using the selected script encoding when the
+/// detector needs to read a script (currently N2System).
+pub fn detect_source_with_nls(dir: &SourcePath, nls: Option<&str>) -> Result<Plan> {
+    detect_source_with_options(dir, None, nls)
+}
+
+fn detect_source_with_options(dir: &SourcePath, entry: Option<&str>, nls: Option<&str>) -> Result<Plan> {
     let explicit_exe = entry.filter(|s| s.to_ascii_lowercase().ends_with(".exe"));
     if let Some(entry) = explicit_exe {
         ensure!(!entry.contains(['/', '\\', ':']) && !entry.contains('\0'), "invalid executable name");
@@ -139,7 +149,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
             flash::plan(dir, movie, &name)?
         }
-        None => detect_layout(dir, explicit_exe)?,
+        None => detect_layout(dir, explicit_exe, nls)?,
     };
     // Original engines clear the game screen to black before their first
     // draw; the authored-project default is a demo colour.
@@ -212,7 +222,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
     Ok(plan)
 }
 
-fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>) -> Result<Plan> {
+fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, nls: Option<&str>) -> Result<Plan> {
     let names = listing(dir)?;
     let name = dir
         .file_name()
@@ -257,7 +267,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>) -> Result<Plan> {
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = malie::detect(dir,&names,&name)? {return Ok(plan);}
-    if let Some(plan) = n2system::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = n2system::detect(dir,&names,&name,nls)? {return Ok(plan);}
     if let Some(plan) = rscript::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = willplus::detect(dir,&names,&name)? {return Ok(plan);}
     if find(&names, "data.xp3").is_some() || find(&names, "arc").is_some() {

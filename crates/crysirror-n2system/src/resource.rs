@@ -87,7 +87,7 @@ pub fn resolve(catalog: &Catalog, path: &str) -> Result<String> {
 
 /// Preserve the original source encoding unless a BOM or explicit profile
 /// selects Unicode. No replacement characters may silently change identifiers.
-pub(crate) fn decode(bytes: &[u8], encoding: &str) -> Result<String> {
+pub fn decode(bytes: &[u8], encoding: &str) -> Result<String> {
     let (encoding, offset) = encoding_rs::Encoding::for_bom(bytes).unwrap_or_else(|| {
         (
             if encoding == "utf-8" {
