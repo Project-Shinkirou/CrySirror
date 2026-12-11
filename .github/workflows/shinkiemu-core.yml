@@ -1,40 +1,57 @@
-name: Build CrySirror for ShinkiEMU
-
+name: Diagnose CrySirror OHOS build
 on:
   workflow_dispatch:
-    inputs:
-      upload:
-        description: Upload the staged package as a CI artifact
-        type: boolean
-        default: false
-
 permissions:
   contents: read
-
 jobs:
-  stage:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Keep standalone target/runner pairs in sync with core-publish.yml.
-          - { target: x86_64-pc-windows-msvc, runner: windows-2022, mode: standalone }
-          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, mode: standalone }
-          - { target: x86_64-apple-darwin, runner: macos-15-intel, mode: standalone }
-          - { target: aarch64-apple-darwin, runner: macos-15, mode: standalone }
-          - { target: aarch64-linux-android, runner: ubuntu-24.04, mode: standalone }
-          - { target: x86_64-linux-android, runner: ubuntu-24.04, mode: standalone }
-          - { target: aarch64-apple-ios, runner: macos-15, mode: signed-input }
-          - { target: aarch64-apple-ios-sim, runner: macos-15, mode: signed-input }
-          - { target: x86_64-apple-ios, runner: macos-15-intel, mode: signed-input }
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
-    with:
-      corekit-rev: 3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
-      runner: ${{ matrix.runner }}
-      target: ${{ matrix.target }}
-      mode: ${{ matrix.mode }}
-      plugin-id: CrySirror
-      producer: crysirror-shinkiemu
-      attribution: .shinki/attribution.json
-      about-config: .shinki/about.toml
-      upload: ${{ inputs.upload }}
+  diagnose:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      CORE_TARGET: aarch64-unknown-linux-ohos
+      CARGO_BUILD_JOBS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: producer
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Project-Shinkirou/ShinkiEMU-CoreKit
+          ref: 3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
+          path: corekit
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - uses: actions/checkout@v4
+        with:
+          repository: Project-Shinkirou/ShinkiEMU
+          ref: c3e8b9fd6e8d1e678d07f5f9dd05d0abdc818a8b
+          path: manager-ci
+          persist-credentials: false
+          sparse-checkout: .github/scripts/setup-ohos.ps1
+          sparse-checkout-cone-mode: false
+      - name: Set up the pinned HarmonyOS SDK
+        shell: pwsh
+        run: ./manager-ci/.github/scripts/setup-ohos.ps1
+      - name: Compile and resolve the target closure
+        working-directory: producer
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          where.exe link.exe
+          if ! python -B .shinki/core-ci.py --target "$CORE_TARGET" --mode signed-input --out ../build-input; then
+            python -c "import json; from pathlib import Path; print('\n'.join(x['message'].get('rendered') or x['message']['message'] for x in map(json.loads, Path('../build-input/cargo.jsonl').read_text(encoding='utf-8').splitlines()) if x.get('reason') == 'compiler-message' and x['message']['level'] == 'error'))"
+            exit 1
+          fi
