@@ -19,11 +19,10 @@ jobs:
   package:
     if: github.repository == 'Project-Shinkirou/CrySirror' && github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 180
+    timeout-minutes: 330
     env:
       CORE_TARGET: ${{ inputs.target }}
       CORE_ATTRIBUTION: ${{ inputs.attribution }}
-      OHOS_SDK_NATIVE: ${{ vars.OHOS_SDK_NATIVE }}
       CARGO_BUILD_JOBS: '1'
       CMAKE_BUILD_PARALLEL_LEVEL: '1'
       CARGO_INCREMENTAL: '0'
@@ -50,6 +49,19 @@ jobs:
         if: runner.os == 'Windows'
         with:
           arch: x64
+      - uses: actions/checkout@v4
+        if: inputs.target == 'aarch64-unknown-linux-ohos'
+        with:
+          repository: Project-Shinkirou/ShinkiEMU
+          ref: c3e8b9fd6e8d1e678d07f5f9dd05d0abdc818a8b
+          path: manager-ci
+          persist-credentials: false
+          sparse-checkout: .github/scripts/setup-ohos.ps1
+          sparse-checkout-cone-mode: false
+      - name: Set up the pinned HarmonyOS SDK
+        if: inputs.target == 'aarch64-unknown-linux-ohos'
+        shell: pwsh
+        run: ./manager-ci/.github/scripts/setup-ohos.ps1
       - name: Compile and resolve the target closure
         working-directory: producer
         shell: bash

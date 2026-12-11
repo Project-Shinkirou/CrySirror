@@ -83,6 +83,7 @@ jobs:
       producer: crysirror-shinkiemu
       attribution: ${{ needs.preflight.outputs.attribution }}
       about-config: .shinki/about.toml
+      timeout-minutes: 330
       upload: true
 
   mobile:
@@ -94,7 +95,7 @@ jobs:
           - target: aarch64-apple-ios
             runner: '["macos-15"]'
           - target: aarch64-unknown-linux-ohos
-            runner: '["self-hosted","Windows","X64","shinki-ohos"]'
+            runner: '["windows-2025"]'
     uses: ./.github/workflows/shinkiemu-mobile.yml
     with:
       target: ${{ matrix.target }}
