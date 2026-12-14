@@ -1029,8 +1029,6 @@ unsafe extern "C" fn control(
     boundary(error, || {
         let session = unsafe { session_ref(handle) }?;
         match code {
-            abi::CONTROL_PAUSE => session.enqueue(Command::SetPaused(true)),
-            abi::CONTROL_RESUME => session.enqueue(Command::SetPaused(false)),
             interaction::CONTROL_TEXT_INPUT => session.request_text_input(),
             _ => Err(invalid(abi::UNSUPPORTED)),
         }

@@ -115,7 +115,6 @@ impl ReplayClock {
 
 pub(super) enum Command {
     Input(Vec<InputChange>),
-    SetPaused(bool),
     TextInput,
     Wake,
 }
@@ -620,7 +619,6 @@ fn drive(
     let mut input = InputFrame::default();
     let mut extended_keys = 0;
     let mut generation = 0u64;
-    let mut paused = false;
     #[cfg(not(target_env = "ohos"))]
     let make_audio = crysirror_audio::pcm_output::PcmOutput::default;
     #[cfg(target_env = "ohos")]
@@ -644,7 +642,7 @@ fn drive(
             raster = raster_extent(player, options.raster);
             needs_frame = true;
         }
-        if !paused && now >= deadline {
+        if now >= deadline {
             let elapsed_ms = last_tick.replace(now).map_or(0, |previous| {
                 now.duration_since(previous).as_millis().min(100) as u64
             });
@@ -740,11 +738,7 @@ fn drive(
                 )?;
         }
 
-        let wait = if paused {
-            interval
-        } else {
-            deadline.saturating_duration_since(Instant::now())
-        };
+        let wait = deadline.saturating_duration_since(Instant::now());
         let render_delay = pacer.delay(Instant::now());
         let wait = if needs_frame && !render_delay.is_zero() {
             wait.min(render_delay)
@@ -778,13 +772,7 @@ fn drive(
             }
             Ok(Command::TextInput) => {
                 let window = options.window_input.as_mut().expect("checked by control");
-                if !paused && let Some(Audio(audio)) = &mut audio {
-                    audio.pause();
-                }
                 let response = window.request(player, &shared.services);
-                if !paused && let Some(Audio(audio)) = &mut audio {
-                    audio.resume();
-                }
                 if let Err(error) = response {
                     match error.downcast_ref::<TextInputError>() {
                         Some(cause) => crate::native::report_text_input_failure(cause),
@@ -795,27 +783,6 @@ fn drive(
                 last_tick = Some(now);
                 deadline = now;
                 shared.text_target.store(WindowInput::has_target(player), Ordering::Release);
-            }
-            Ok(Command::SetPaused(value)) => {
-                paused = value;
-                if paused {
-                    if let Some(Audio(audio)) = &mut audio {
-                        audio.pause();
-                    }
-                } else {
-                    last_tick = Some(Instant::now());
-                    if let Some(Audio(audio)) = &mut audio {
-                        audio.resume();
-                    }
-                }
-                shared.state.store(
-                    if paused {
-                        abi::SESSION_PAUSED
-                    } else {
-                        abi::SESSION_RUNNING
-                    },
-                    Ordering::Release,
-                );
             }
             Ok(Command::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
