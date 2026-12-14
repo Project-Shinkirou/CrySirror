@@ -71,6 +71,7 @@ jobs:
   stage:
     needs: preflight
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@3b1d6e97dcfae94a6fa7b2991014cf89ea9059e9
@@ -89,6 +90,7 @@ jobs:
   mobile:
     needs: preflight
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         include:
