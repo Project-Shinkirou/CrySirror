@@ -163,6 +163,15 @@ pub(super) fn format(number: Number, format: &str) -> Result<String> {
             });
         }
     }
+    if crate::runtime::custom_format::is_custom(format) {
+        use crate::runtime::custom_format::{Decimal, format as custom};
+        let d = match number.kind {
+            Kind::Signed => Decimal::from_integer(number.signed() < 0, number.signed().unsigned_abs()),
+            Kind::Half => Decimal::from_f64(f64::from(number.float()), 5),
+            _ => Decimal::from_integer(false, number.bits),
+        };
+        return Ok(custom(&d, format, (".", ",", "-", "%")));
+    }
     let (code, precision) = specifier(format)?;
     let upper = code.to_ascii_uppercase();
     let negative = if number.kind == Kind::Half {
@@ -297,7 +306,7 @@ pub(super) fn format(number: Number, format: &str) -> Result<String> {
 fn whitespace(c: char) -> bool {
     c == ' ' || ('\t'..='\r').contains(&c)
 }
-fn style_valid(kind: Kind, style: i32) -> bool {
+pub(super) fn style_valid(kind: Kind, style: i32) -> bool {
     if style < 0 || style & !0x7ff != 0 {
         return false;
     }
@@ -609,7 +618,7 @@ pub(super) fn write(vm: &mut Runtime, destination: &View, units: &[u16]) -> Resu
         .collect::<Vec<_>>();
     vm.span_write_values(&destination.span, 0, &values)
 }
-fn read_text(vm: &mut Runtime, input: &Value, name: &str) -> Result<Option<String>> {
+pub(super) fn read_text(vm: &mut Runtime, input: &Value, name: &str) -> Result<Option<String>> {
     if name == "System.String" {
         if matches!(input, Value::Null) {
             return Ok(None);
@@ -667,6 +676,11 @@ pub(super) fn format_arg(vm: &mut Runtime, input: &Value, span: bool) -> Result<
 /// Integer D/default-G and radix paths resolve a provider only when they need
 /// a sign. Explicit-precision G and all other standard formats resolve it once.
 pub(super) fn format_provider(vm: &mut Runtime, number: Number, pattern: &str, provider: &Value, utf8: bool, target: crate::runtime::globalization::NumberFormatTarget) -> VmResult<Option<Vec<u16>>> {
+    if crate::runtime::custom_format::is_custom(pattern) {
+        let invariant = format(number, pattern)?;
+        return vm.number_format_output(None, &invariant, pattern, utf8, target,
+            |vm, count| charge(vm, count).map_err(Into::into));
+    }
     if number.kind != Kind::Half {
         let (code, precision) = specifier(pattern)?;
         let code = code.to_ascii_uppercase();
@@ -806,6 +820,17 @@ pub(super) fn call(
 }
 
 /// Double decimal parsing shares the invariant grammar, without narrowing through Half.
+pub(super) fn parse_single(input: &str, style: i32) -> Result<f32> {
+    // Decimal -> f64 -> f32 would round twice at adjacent f32 midpoints.
+    if input.bytes().any(|b| matches!(b, b'i' | b'I' | b'n' | b'N')) {
+        return parse_double(input, style).map(|v| v as f32);
+    }
+    let Parsed { negative, digits, scale } = decimal_grammar(input, style)?;
+    format!("{}{digits}e{scale}", if negative { "-" } else { "" })
+        .parse::<f32>()
+        .map_err(|_| format_error())
+}
+
 pub(super) fn parse_double(input: &str, style: i32) -> Result<f64> {
     if !style_valid(Kind::Half, style) {
         return Err(managed("System.ArgumentException", "style"));

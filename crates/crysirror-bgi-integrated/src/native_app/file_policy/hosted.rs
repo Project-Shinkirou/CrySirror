@@ -24,6 +24,12 @@ pub trait ResourceFiles: Send + Sync {
 pub trait UserStore: Send + Sync {
     /// `None` deletes the file.
     fn persist(&self, path: &str, bytes: Option<&[u8]>);
+
+    /// Report an optional cache write separately from required save writes.
+    fn persist_cache(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.persist(path, Some(bytes));
+        Ok(())
+    }
 }
 
 struct Backend {
@@ -331,8 +337,9 @@ impl FilePolicy {
     pub fn validate_resource_tree(&self) -> io::Result<()> {
         Ok(())
     }
-    pub fn open_manager(
+    pub fn open_manager_with_encoding(
         &self,
+        encoding: &'static encoding_rs::Encoding,
     ) -> crate::native_core::Result<crate::native_archive::ResourceManager> {
         use std::io::{Seek, SeekFrom};
         let mut files = Vec::new();
@@ -352,10 +359,11 @@ impl FilePolicy {
             files.push((self.resource.join(actual), source));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        crate::native_archive::ResourceManager::from_authorized_sources_with_limits(
+        crate::native_archive::ResourceManager::from_authorized_sources_with_encoding(
             self.resource.clone(),
             files,
             crate::native_archive::ResourceBudget::android(),
+            encoding,
         )
     }
     pub fn read_resource(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {
@@ -470,13 +478,6 @@ impl FilePolicy {
     }
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
         let normalized = user_data_alias(name);
-        if name.replace('\\', "/").starts_with("bgi-resource/")
-            && normalized.starts_with("bgi-user/")
-        {
-            // As on Unix: materialize the user-side UserData directory.
-            let marker = format!("{}/.probe-parent", normalized.trim_end_matches('/'));
-            self.hosted.user_target(&marker, true)?;
-        }
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -486,11 +487,16 @@ impl FilePolicy {
             .user_tree
             .lock()
             .map_err(|_| io::Error::other("user tree"))?;
-        if tree.is_dir(&key) {
-            Ok(())
-        } else {
-            Err(not_found())
+        // Directories are virtual in this backend. A missing chain can be
+        // created and removed exactly when no component is an existing file.
+        if Path::new(&key)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|part| tree.files.contains_key(part))
+        {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
+        Ok(())
     }
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (from_key, from_actual) = self.hosted.user_target(from, false)?;
@@ -522,6 +528,22 @@ impl FilePolicy {
         self.hosted.read_in(Root::User, &key, USER_FILE_LIMIT)
     }
     pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_user_file(name, bytes, |store, path| {
+            store.persist(path, Some(bytes));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn write_profile_cache(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_user_file(name, bytes, |store, path| store.persist_cache(path, bytes))
+    }
+
+    fn write_user_file(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        persist: impl FnOnce(&dyn UserStore, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
         if bytes.len() as u64 > USER_FILE_LIMIT {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "save too large"));
         }
@@ -534,7 +556,7 @@ impl FilePolicy {
         if tree.dirs.contains_key(&key) {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
         }
-        self.hosted.store.persist(&actual, Some(bytes));
+        persist(self.hosted.store.as_ref(), &actual)?;
         tree.files.insert(key, (actual, bytes.to_vec()));
         Ok(())
     }

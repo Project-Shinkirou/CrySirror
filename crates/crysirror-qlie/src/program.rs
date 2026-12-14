@@ -47,10 +47,6 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
 }
 /// Commas inside quoted strings, expressions or array subscripts are data.
 pub fn arguments(source: &str) -> Result<Vec<String>> {
-    split_arguments(source, None)
-}
-
-fn split_arguments(source: &str, raw_tail_after: Option<usize>) -> Result<Vec<String>> {
     let mut quote = false;
     let mut depth = 0i32;
     let mut start = 0;
@@ -65,10 +61,6 @@ fn split_arguments(source: &str, raw_tail_after: Option<usize>) -> Result<Vec<St
             }
             ',' if !quote && depth == 0 => {
                 out.push(source[start..i].trim().into());
-                if raw_tail_after == Some(out.len()) {
-                    out.push(source[i + 1..].trim().into());
-                    return Ok(out);
-                }
                 start = i + 1;
             }
             _ => {}
@@ -125,28 +117,6 @@ pub fn split_native(source: &str, delimiter: &str, strip_space: bool, raw: bool)
     }
     result
 }
-fn recover_cp932_name(name: &str) -> Option<String> {
-    if name.is_ascii() {
-        return None;
-    }
-    let (bytes, _, errors) = encoding_rs::GBK.encode(name);
-    if errors {
-        return None;
-    }
-    let decoded = encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)?;
-    (decoded != name).then(|| decoded.into_owned())
-}
-
-/// Some localized scripts contain original CP932 resource bytes decoded as GBK.
-pub(crate) fn recovered_resource_names(name: &str) -> impl Iterator<Item = String> {
-    // Keep the search prefix intact when only the final component was
-    // decoded using the other code page.
-    let basename = name.rsplit_once(['/', '\\']).and_then(|(prefix, component)| {
-        recover_cp932_name(component).map(|decoded| format!("{prefix}/{decoded}"))
-    });
-    [recover_cp932_name(name), basename].into_iter().flatten()
-}
-
 pub fn canonical(path: &str) -> Result<String> {
     let mut components = Vec::new();
     let path = path.replace('\\', "/");
@@ -171,40 +141,6 @@ pub fn canonical(path: &str) -> Result<String> {
         .to_ascii_lowercase())
 }
 impl Program {
-    /// Opt-in for the common QLIE DVD verification module. Leave its labels
-    /// and instruction positions intact so other script references remain valid.
-    pub(crate) fn skip_optical_media_check(&mut self) -> Result<()> {
-        if self.path.rsplit('/').next() != Some("dvdmediacheck.s")
-            || !self.labels.contains_key("@@!dvdmediacheck_mediafile")
-            || !self.labels.contains_key("@@!dvdmediacheck_file")
-        {
-            return Ok(());
-        }
-
-        for (label, needs_result) in [
-            ("@@!dvdmediacheck", false),
-            ("@@!dvdmediacheck_checkauthvalue", true),
-            ("@@!dvdmediacheck_checkauthfile", true),
-        ] {
-            let Some(&start) = self.labels.get(label) else { continue };
-            let count = if needs_result { 2 } else { 1 };
-            let body = self.code.get_mut(start..start + count)
-                .context("QLIE DVD verification entry has no body")?;
-            for instruction in &mut *body {
-                instruction.args.clear();
-                instruction.end = None;
-                instruction.alternate = None;
-                instruction.preprocess = false;
-            }
-            if needs_result {
-                body[0].op = "cal".into();
-                body[0].args.push("ResultInt[0]=1".into());
-            }
-            body[count - 1].op = "ret".into();
-        }
-        Ok(())
-    }
-
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
         Self::parse_text(path, &decode_text(bytes)?)
     }
@@ -293,10 +229,7 @@ impl Program {
                 for span in starts.windows(2) {
                     let raw = source[span[0] + 1..span[1]].trim();
                     let command = raw.split(',').next().unwrap_or("").chars().take(64).collect::<String>();
-                    // subp gives the callee the remaining text as a single
-                    // parameter. Its dialogue punctuation is outside the argument grammar.
-                    let raw_tail_after = command.eq_ignore_ascii_case("subp").then_some(3);
-                    let mut a = split_arguments(raw, raw_tail_after).with_context(|| {
+                    let mut a = arguments(raw).with_context(|| {
                         format!("QLIE command {command} at {path}:{}", line + 1)
                     })?;
                     // A final comma terminates a native command, including
@@ -378,32 +311,4 @@ impl Program {
         ensure!(blocks.is_empty(), "QLIE unclosed block in {path}");
         Ok(p)
     }
-}
-
-#[cfg(test)]
-#[test]
-fn disc_override_keeps_labels_and_only_changes_the_dvd_module() {
-    let source = r#"@@!DVDMediaCheck
-\draw
-\ret
-@@!DVDMediaCheck_CheckAuthFile
-\draw
-\ret
-@@!DVDMediaCheck_MediaFile
-\ret
-@@!DVDMediaCheck_File
-\ret"#;
-    let mut p = Program::parse_text("script/dvdmediacheck/dvdmediacheck.s", source).unwrap();
-    let labels = p.labels.clone();
-    let count = p.code.len();
-    p.skip_optical_media_check().unwrap();
-    assert_eq!(p.labels, labels);
-    assert_eq!(p.code.len(), count);
-    assert_eq!(p.code[labels["@@!dvdmediacheck"]].op, "ret");
-    let check = labels["@@!dvdmediacheck_checkauthfile"];
-    assert_eq!(p.code[check].args, ["ResultInt[0]=1"]);
-    assert_eq!(p.code[check + 1].op, "ret");
-    let mut other = Program::parse_text("script/other.s", source).unwrap();
-    other.skip_optical_media_check().unwrap();
-    assert_eq!(other.code[labels["@@!dvdmediacheck"]].op, "draw");
 }

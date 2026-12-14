@@ -247,6 +247,11 @@ impl StackEffectState {
             return;
         }
 
+        if let Some(layout) = instruction.opcode.getchar_layout() {
+            self.pop(1);
+            self.push(layout.outputs());
+            return;
+        }
         match instruction.opcode.name() {
             "push_byte" | "push_word" | "push_dword" | "push_base_offset" | "push_string"
             | "push_offset" | "load_base" => self.push(1),
@@ -307,7 +312,6 @@ fn builtin_stack_effect(name: &str) -> Option<(usize, usize)> {
         "memrepeat" => (4, 0),
         "memfind" | "strreplace" => (4, 1),
         "strlen" | "malloc" | "free" | "engine_state" | "clipboard_set" => (1, 1),
-        "getchar" => (1, 3),
         "tolower" | "set_memory_mode" | "message_box" | "show_number" => (1, 0),
         "sprintf" => (2, 0),
         "addmemboundary" => (3, 1),
@@ -403,9 +407,6 @@ pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
         // Tayutama2_trial_TG.exe. These entries correct older inferred ABI.
         (0x80, 0x1a) => 1,
         (0x90, 0x1f) => 6,
-        (0x90, 0x8a | 0x8c) => 2,
-        (0x90, 0x8d) => 6,
-        (0x90, 0x8e) => 2,
         (0x90, 0x20) => 6,
         (0x90, 0x53) | (0x91, 0x1d) => 5,
         (0x90, 0x65) | (0x90, 0xe8) | (0x92, 0x17) => 4,

@@ -32,7 +32,7 @@ pub(super) fn instance_call(
             return_type: result,
         },
     };
-    let target = vm.virtual_target(CallTarget::External(method), &receiver)?;
+    let target = vm.virtual_target(CallTarget::External(std::sync::Arc::new(method)), &receiver)?;
     let mut args = vec![receiver];
     args.extend(arguments);
     vm.invoke_target(target, args)
@@ -300,7 +300,7 @@ pub(super) fn decode(
                             Error::Unsupported("JSON multidimensional arrays".into()).into()
                         );
                     }
-                    if element_ty == TypeHandle::builtin(5) && !options.unity_fields {
+                    if element_ty == TypeHandle::builtin(5) {
                         if kind != 3 {
                             return Err(failure().into());
                         }
@@ -469,19 +469,8 @@ pub(super) fn decode(
                     push(vm, &mut output, value)?;
                     continue;
                 }
-                let (members, constructor) = if options.unity_fields {
-                    (
-                        metadata::unity_members(vm, &ty)?,
-                        metadata::Constructor {
-                            method: None,
-                            parameters: Vec::new(),
-                        },
-                    )
-                } else {
-                    let members = metadata::members(vm, &ty, &options)?;
-                    let constructor = metadata::constructor(vm, &ty, &members)?;
-                    (members, constructor)
-                };
+                let members = metadata::members(vm, &ty, &options)?;
+                let constructor = metadata::constructor(vm, &ty, &members)?;
                 if !constructor.parameters.is_empty() {
                     if !is_value {
                         if let Some(id) = &metadata.id {

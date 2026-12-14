@@ -28,6 +28,11 @@ const MAX_SAMPLE: usize = 16 << 20;
 /// Grain command playing a tone.
 const GRAIN_TONE: u32 = 1;
 const GRAIN_SOUND: u32 = 5;
+// Scream command 45 points into the sample section, but the bytes are a
+// NUL-terminated filename in streams.psarc, not compressed audio frames.
+const GRAIN_STREAM: u32 = 45;
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stream { pub file:String, pub volume:i8 }
 /// Sound references followed before giving up.
 const MAX_REF_DEPTH: usize = 4;
 /// Codec word of MP3 tones.
@@ -64,8 +69,52 @@ impl SoundTable {
 /// A tone of a bank sound: the sample's bytes in section 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tone {
+    /// Scream volume byte, including signed register references.
+    pub volume: i8,
     pub offset: u32,
     pub size: u32,
+}
+
+/// SoundGlobals +0x480 is a one-update override; the bank system reads
+/// global register 64 after the tick (0x2F0450, 0xA8049C).
+#[derive(Default)]
+pub(crate) struct RainRegister {
+    requested: Option<i32>,
+}
+
+impl RainRegister {
+    /// BCAS20097 sub_35AF8C selects these four render-settings records
+    /// for register 64, independently of the visual precipitation intensity.
+    pub(crate) fn area_level(settings: Option<u32>) -> i32 {
+        match settings {
+            Some(0x4caa_7507 | 0x3915_bf45 | 0x50c4_a313 | 0x919c_9fcd) => 3,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn request(&mut self, level: i32) {
+        self.requested = (level >= 0).then_some(level);
+    }
+
+    pub(crate) fn next(&mut self, area_level: i32) -> u8 {
+        self.requested.take().unwrap_or(area_level).clamp(0, 3) as u8
+    }
+}
+
+impl Tone {
+    #[cfg(test)]
+    pub(crate) fn gain(self, rain:u8)->f32 { self.weather_gain(rain,None,None) }
+    pub(crate) fn weather_gain(self, rain: u8, strength:Option<u8>, wind:Option<u8>) -> f32 {
+        match self.volume {
+            0..=127 => self.volume as f32 / 127.,
+            // sub_A84EC4 indexes the global table by (-operand)-6.
+            -69 => f32::from(rain) / 127.,
+            -65 => wind.map_or(1.,|v| f32::from(v)/127.),
+            -66 => strength.map_or(1.,|v| f32::from(v)/127.),
+            // Other selectors depend on the playing voice's local registers.
+            _ => 1.,
+        }
+    }
 }
 
 /// A sound a grain plays (command 5): `{volume, 0, flags, bank, …}`;
@@ -82,6 +131,7 @@ pub struct BankSound {
     /// Volume 0–127 (sound byte 0).
     pub volume: u8,
     pub tones: Vec<Tone>,
+    pub streams: Vec<Stream>,
     pub refs: Vec<SoundRef>,
 }
 
@@ -130,14 +180,28 @@ impl Bank {
             let n = *b.get(s + 4).context("SBlk sound")? as usize;
             let first = grain_base + be(&b, s + 8)? as usize;
             let (mut tones, mut refs) = (Vec::new(), Vec::new());
+            let mut streams = Vec::new();
             for g in 0..n {
                 let w = be(&b, first + 8 * g)?;
                 let t = data + (w & 0x00ff_ffff) as usize;
                 match w >> 24 {
+                    GRAIN_STREAM => {
+                        let off=be(&b,t+16)?;
+                        if off<s1 {
+                            let mut name=vec![0; ((s1-off) as usize).min(256)];
+                            reader.read_at(u64::from(o1)+u64::from(off),&mut name)?;
+                            if let Some(n)=name.iter().position(|&v|v==0)
+                                && let Ok(file)=std::str::from_utf8(&name[..n])
+                                && file.to_ascii_lowercase().ends_with(".xvag")
+                                && !file.contains(['/', '\\', ':']) && !file.starts_with('.') {
+                                streams.push(Stream{file:file.to_owned(),volume:b[t+1] as i8});
+                            }
+                        }
+                    }
                     GRAIN_TONE => {
                         let (offset, size) = (be(&b, t + 16)?, be(&b, t + 20)?);
                         ensure!(u64::from(offset) + u64::from(size) <= u64::from(s1), "tone outside the sample data");
-                        tones.push(Tone { offset, size });
+                        tones.push(Tone { offset, size, volume: b[t + 1] as i8 });
                     }
                     GRAIN_SOUND if be(&b, t + 12)? == u32::MAX => {
                         let text = b.get(t + 20..t + 52).context("sound reference")?;
@@ -149,7 +213,7 @@ impl Bank {
                 }
             }
             by_index[index] = sound_name.clone();
-            out.insert(sound_name, BankSound { volume, tones, refs });
+            out.insert(sound_name, BankSound { volume, tones, streams, refs });
         }
         Ok(Self { name: name.to_owned(), sounds: out, by_index, samples: (u64::from(o1), u64::from(s1)), reader })
     }
@@ -237,7 +301,7 @@ impl Banks {
     pub fn playable(&self, name: &str) -> Option<(&Bank, &BankSound)> {
         let mut at = self.sound(name)?;
         for _ in 0..MAX_REF_DEPTH {
-            if !at.1.tones.is_empty() {
+            if !at.1.tones.is_empty() || !at.1.streams.is_empty() {
                 return Some(at);
             }
             at = at.1.refs.iter().find_map(|r| match r {
@@ -245,7 +309,7 @@ impl Banks {
                 SoundRef::Index(i) => at.0.by_index.get(usize::from(*i)).and_then(|n| at.0.sounds.get(n)).map(|s| (at.0, s)),
             })?;
         }
-        (!at.1.tones.is_empty()).then_some(at)
+        (!at.1.tones.is_empty() || !at.1.streams.is_empty()).then_some(at)
     }
 }
 
@@ -296,7 +360,7 @@ mod tests {
         let bank = Bank::read("test", Arc::new(MemoryAssetReader(bank().into()))).unwrap();
         let s = &bank.sounds["boom"];
         assert_eq!(s.volume, 100);
-        assert_eq!(s.tones, vec![Tone { offset: 0, size: 32 }]);
+        assert_eq!(s.tones, vec![Tone { offset: 0, size: 32, volume: 0 }]);
         let (w, looped) = bank.wave(s.tones[0]).unwrap();
         assert_eq!(&w[..4], b"RIFF");
         assert_eq!(w.len(), 44 + 2 * 56);

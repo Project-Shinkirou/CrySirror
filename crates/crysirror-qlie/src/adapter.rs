@@ -49,7 +49,6 @@ mod text_statements;
 mod pointer_pick;
 mod render;
 mod replacement;
-mod nested_replacement;
 mod reset;
 mod resources;
 mod save_metadata;
@@ -77,11 +76,6 @@ pub struct Config {
     /// The original executable in the game folder (ParamStr(0)), if found.
     #[serde(default)]
     pub executable: Option<String>,
-    #[serde(default)]
-    pub skip_disc_check: bool,
-    /// Some Chinese scripts retain CP932 bytes in resource references.
-    #[serde(default)]
-    pub mixed_resource_names: bool,
 }
 #[derive(Default)]
 struct EmbeddedMedia {
@@ -131,16 +125,30 @@ struct Object {
     wave_channel: Option<u32>,
     wave_multiplier: Option<f32>,
     hit_bounds: Option<[f32; 4]>,
-    hit_world_space: bool,
     hit_mask: Option<crysirror_scene::ui::WidgetHitMask>,
     hit_mask_job: Option<(String, Task<crysirror_scene::ui::WidgetHitMask>)>,
     hit_mask_key: Option<String>,
     hit_mask_plane_key: Option<String>,
     hit_mask_sources: BTreeMap<String, crysirror_scene::ui::WidgetHitMask>,
     hit_mask_bounds: Option<[f32; 4]>,
+    /// Last layer spec the owning bar submitted for this part. `put` cancels
+    /// motions, so an unchanged part must not be re-published every frame.
+    part_spec: Option<serde_json::Value>,
+    /// Restored ABMP embedded-media clocks per image slot: (native sample
+    /// ms, decoder clock ms). Consumed by the next decoder open so playback
+    /// resumes the saved clock instead of restarting at zero.
+    media_resume: BTreeMap<usize, (u64, u64)>,
+    /// Restored theora decoder resume (position ms, paused) consumed by the
+    /// restore Media phase.
+    theora_resume: Option<(u64, bool)>,
+    /// Hit-mask source planes still to rebuild from restored images.
+    hit_mask_rebuild: Vec<String>,
     draw_images: BTreeMap<(usize, usize, usize), render::DrawImage>,
     button_state: (bool, bool, u32),
     ui_registered: bool,
+    /// Last camera parent issued for this object's anchor proxy; a repeat
+    /// frame re-issues `set_parent` only when the selection changes (C30).
+    anchor_parent: Option<u32>,
     message: Option<message::Message>,
     generator: Option<generator::Group>,
     capture_views: BTreeMap<usize, serde_json::Value>,
@@ -183,6 +191,14 @@ pub struct QlieVm {
     system_root: bool,
     system_input_active: bool,
     game_pause_ms: Option<u64>,
+    /// Monotonic engine tick index for structured load instrumentation.
+    frame_counter: u64,
+    /// Monotonic presentation tick. The frame fingerprint salts a pending
+    /// hit-mask job with it, so a frame waiting for that worker stays hot.
+    frame_tick: u64,
+    /// Last presented frame's input fingerprint: a matching sample skips the
+    /// object traversal, the collision pass and the bar republication.
+    frame_inputs: Option<u64>,
     paused_random: Option<animation_clock::RandomTable>,
     client: ClientId,
     config: Config,
@@ -195,7 +211,6 @@ pub struct QlieVm {
     next_image: u32,
     load: Option<(String, Task<resources::Loaded>)>,
     image_job: Option<crysirror_core::image_processing::ImageJob>,
-    nested_replacement: Option<nested_replacement::NestedReplacement>,
     glyph_sheet: Option<glyph_pictures::SheetJob>,
     sound_scan: Option<(String, Task<f64>)>,
     /// Reader clock origins (time), game and system readers.
@@ -205,7 +220,6 @@ pub struct QlieVm {
     /// Button clicked while a btn wait runs.
     button_clicked: Option<String>,
     thread_image: Option<(String, u32, crysirror_core::image_processing::ImageJob)>,
-    snapshot_rasters: BTreeMap<u32, capture::SnapshotRaster>,
     file_hash: Option<(String, Task<Option<String>>)>,
     pack_slots: BTreeSet<u32>,
     filter_job: Option<filters::Preparation>,
@@ -253,6 +267,9 @@ pub struct QlieVm {
     /// mdat/tdat memory-save stores (TImoObjectDataStackSave).
     stacks: BTreeMap<String, save_state::StackStore>,
     rebuild: Option<save_state::Rebuild>,
+    /// The load being driven was rolled back to the pre-load scene: its native
+    /// completion must answer ResultInt 0, never the success of the recovery.
+    load_rolled_back: bool,
     save_job: Option<save_metadata::SaveJob>,
     system_data: system_data::State,
     swipe: crysirror_core::pointer_swipe::SwipeTracker,
@@ -308,6 +325,9 @@ impl QlieVm {
             system_root: false,
             system_input_active: false,
             game_pause_ms: None,
+            frame_counter: 0,
+            frame_tick: 0,
+            frame_inputs: None,
             paused_random: None,
             client,
             config,
@@ -320,14 +340,12 @@ impl QlieVm {
             next_image: 0,
             load: None,
             image_job: None,
-            nested_replacement: None,
             glyph_sheet: None,
             sound_scan: None,
             script_clock: [0; 2],
             frame_waits: BTreeMap::new(),
             button_clicked: None,
             thread_image: None,
-            snapshot_rasters: Default::default(),
             file_hash: None,
             pack_slots: BTreeSet::new(),
             filter_job: None,
@@ -372,6 +390,7 @@ impl QlieVm {
             random_seed: None,
             stacks: BTreeMap::new(),
             rebuild: None,
+            load_rolled_back: false,
             save_job: None,
             system_data: Default::default(),
             swipe: Default::default(),
@@ -401,17 +420,34 @@ impl QlieVm {
         self.api_calls += 1;
         Ok(())
     }
+    /// Absorb a failed asset acquisition or decode: the native object keeps its
+    /// identity but stays empty, the story continues, and the gap is reported
+    /// once in the engine log and retained for `diagnostics`.
+    pub(super) fn degrade_asset(&mut self, kind: &str, path: &str, error: impl std::fmt::Display) {
+        let gap = format!("{kind}/{path}");
+        if self.unavailable.insert(gap) {
+            log::warn!("QLIE {kind} '{path}' unavailable, continuing without it: {error}");
+        }
+    }
+    /// Asset loads keep the requested name when the packed catalog has no
+    /// stored spelling for it: the worker reports the absence and the caller
+    /// degrades the object locally instead of ending the run.
     fn resolve(&self, m: &Machine, name: &str) -> Result<String> {
+        if let Some(actual) = self.resolve_catalog(m, name)? {
+            return Ok(actual);
+        }
+        crate::program::canonical(name)
+            .with_context(|| format!("QLIE resource name {name} at {}", m.frame.path))
+    }
+    /// Catalog mapping only (composed kana, case or storage spelling). `fexs`
+    /// needs this strict form to answer whether the pack owns the name.
+    fn resolve_catalog(&self, m: &Machine, name: &str) -> Result<Option<String>> {
         for logical in self.resource_candidates(m, name)? {
             if let Some(actual) = self.config.assets.get(&logical) {
-                return Ok(actual.clone());
+                return Ok(Some(actual.clone()));
             }
         }
-        bail!(
-            "QLIE resource absent: {} relative to {}",
-            name,
-            m.frame.path
-        )
+        Ok(None)
     }
     fn resolve_movie(&self, m: &Machine, name: &str) -> Result<String> {
         // Native standalone movie loaders (BIMAN 513464/517F14) search the
@@ -426,7 +462,31 @@ impl QlieVm {
                 return Ok(actual.clone());
             }
         }
-        bail!("QLIE movie resource absent: {name} relative to {}", m.frame.path)
+        crate::program::canonical(name)
+            .with_context(|| format!("QLIE movie name {name} at {}", m.frame.path))
+    }
+    /// A process halt ends any System reader too: reset the input owner and
+    /// the paused game clocks so a later boot in the same host starts clean
+    /// (audit E5; the thrd 0 path resets separately).
+    pub(super) fn reset_system_input_on_halt(&mut self) {
+        if self.system_input_active {
+            self.system_input_active = false;
+            self.game_pause_ms = None;
+            self.paused_random = None;
+        }
+    }
+    fn pending_system_button(&self) -> bool {
+        self.button_callbacks
+            .front()
+            .and_then(|id| self.objects.get(id))
+            .is_some_and(|object| {
+                object
+                    .properties
+                    .get("us")
+                    .and_then(|values| values.get(2))
+                    .map(Value::text)
+                    .is_none_or(|file| !file.eq_ignore_ascii_case("self"))
+            })
     }
     fn run(&mut self, h: &mut dyn HostServices, budget: u32) -> Result<VmYield> {
         if self.random.is_none() {
@@ -456,18 +516,15 @@ impl QlieVm {
             if self.boot.is_none() {
                 let storage = h.storage(self.client)?;
                 let assets = self.config.assets.clone();
-                let skip_disc_check = self.config.skip_disc_check;
                 self.boot = Some(
                     self.pool
-                        .spawn(move |cancel| resources::prepare(storage, &assets, skip_disc_check, &cancel))?,
+                        .spawn(move |cancel| resources::prepare(storage, &assets, &cancel))?,
                 );
             }
             let Some(prepared) = self.boot.as_mut().unwrap().try_take()? else {
                 return Ok(VmYield::WaitUntil(h.now_ms() + 1));
             };
-            let mut machine = Machine::new(prepared.programs, &self.config.script)?;
-            machine.mixed_resource_names = self.config.mixed_resource_names;
-            self.machine = Some(machine);
+            self.machine = Some(Machine::new(prepared.programs, &self.config.script)?);
             self.text = prepared.text;
             self.pack_slots = prepared.pack_slots;
             self.boot = None;
@@ -500,32 +557,24 @@ impl QlieVm {
             .cloned()
             .unwrap_or_default();
         let result = (|| {
-            if self.system_request.as_ref().is_some_and(thread::Callback::is_engine_reset) {
-                let callback = self.system_request.take().unwrap();
-                self.reset_engine(h, &mut m, &callback.label, &callback.file)?;
-                return Ok(VmYield::BudgetExhausted);
-            }
             if m.executed >= self.next_object_collection && m.object_types.len() > 256 {
                 self.collect_objects(h, &mut m)?;
                 self.next_object_collection = m.executed.saturating_add(16384);
             }
-            if self.frame_event.is_none()
+            let system_button_pending = self.pending_system_button();
+            if (self.frame_event.is_none() || system_button_pending)
                 && self.cross_host.is_none()
-                && self.last_frame_event != Some(h.now_ms())
+                && (self.last_frame_event != Some(h.now_ms()) || system_button_pending)
                 && self.load.is_none()
                 && self.image_job.is_none()
-                && self.nested_replacement.is_none()
                 && self.glyph_sheet.is_none()
                 && self.sound_scan.is_none()
                 && self.thread_image.is_none()
-                && self.snapshot_rasters.is_empty()
                 && self.file_hash.is_none()
                 && self.filter_job.is_none()
                 && self.audio_ticket.is_none()
                 && self.audio_seek.is_none()
                 && self.save_query.is_none()
-                && self.save_job.is_none()
-                && self.file_query.is_none()
                 && self.file_operation.is_none()
                 && self.list_io.is_none()
                 && self.misc_io.is_none()
@@ -533,9 +582,7 @@ impl QlieVm {
                 && self.clip_io.is_none()
             {
                 let callback = if let Some(id) = self.button_callbacks.pop_front() {
-                    if let Some(o) = self.objects.get(&id)
-                        && let Some(callback) = thread::Callback::for_button(o)
-                    {
+                    if let Some(o) = self.objects.get(&id) {
                         for i in 0..4 {
                             m.thread_globals_mut().insert(
                                 format!("resultbtnstr[{i}]"),
@@ -554,12 +601,41 @@ impl QlieVm {
                                     .unwrap_or(Value::Int(0)),
                             );
                         }
-                        Some(callback)
+                        let strings = o.properties.get("us").cloned().unwrap_or_default();
+                        let label = strings.get(1).map(Value::text).unwrap_or_default();
+                        let file = strings
+                            .get(2)
+                            .map(Value::text)
+                            .filter(|s| !s.is_empty() && s != "self")
+                            .unwrap_or_else(|| {
+                                o.properties
+                                    .get("callback_file")
+                                    .and_then(|v| v.first())
+                                    .map(Value::text)
+                                    .unwrap_or_default()
+                            });
+                        Some(thread::Callback {
+                            action: strings
+                                .first()
+                                .map(Value::text)
+                                .unwrap_or_default()
+                                .to_ascii_lowercase(),
+                            label,
+                            file,
+                            same_reader: strings
+                                .get(2)
+                                .map(Value::text)
+                                .is_some_and(|v| v.eq_ignore_ascii_case("self")),
+                        })
                     } else {
                         None
                     }
                 } else if let Some(callback) = self.system_request.take() {
-                    self.dispatch_system_request(h, &mut m, callback)?;
+                    if callback.action == "engine_reset" {
+                        self.reset_engine(h, &mut m, &callback.label, &callback.file)?;
+                    } else {
+                        self.dispatch_system_request(h, &mut m, callback)?;
+                    }
                     None
                 } else if let Some(callback) = self.key_callback(&m)? {
                     Some(callback)
@@ -592,22 +668,14 @@ impl QlieVm {
                         }
                         continue;
                     }
-                    // The last script command may queue a reset or system
-                    // screen for the next input pass. Keep the reader scheduled.
-                    return Ok(if self.system_request.is_some() {
-                        VmYield::BudgetExhausted
-                    } else {
-                        VmYield::Halted
-                    });
+                    self.reset_system_input_on_halt();
+                    return Ok(VmYield::Halted);
                 };
-                let before = (m.frame.path.clone(), m.frame.pc);
-                let context = || {
-                    format!(
-                        "QLIE {}:{} pc={} \\{} {:?}",
-                        before.0, ins.line, before.1, ins.op, ins.args
-                    )
-                };
-                if m.control(&ins).with_context(&context)? {
+                let context = format!(
+                    "QLIE {}:{} pc={} \\{} {:?}",
+                    m.frame.path, ins.line, m.frame.pc, ins.op, ins.args
+                );
+                if m.control(&ins).with_context(|| context.clone())? {
                     self.apply_frame_wait(h, &mut m)?;
                     self.finish_thread_call(h, &m)?;
                     if let Some(yielded) = self.finish_frame_event(h, &mut m)? {
@@ -622,9 +690,10 @@ impl QlieVm {
                     }
                     continue;
                 }
+                let before = (m.frame.path.clone(), m.frame.pc);
                 if !self
                     .native(h, &mut m, &ins)
-                    .with_context(context)?
+                    .with_context(|| context.clone())?
                 {
                     return Ok(VmYield::WaitUntil(h.now_ms() + 1));
                 }
@@ -632,10 +701,6 @@ impl QlieVm {
                     m.frame.pc += 1;
                 }
                 m.executed += 1;
-                // The reset replaces the reader at the next input pass.
-                if self.system_request.as_ref().is_some_and(thread::Callback::is_engine_reset) {
-                    return Ok(VmYield::BudgetExhausted);
-                }
                 if self.wait.is_some() {
                     return Ok(match self.wait {
                         Some(Wait::Clock(t) | Wait::FixedClock(t)) => {
@@ -955,7 +1020,7 @@ impl QlieVm {
                 self.copy_native_value_object(h, m, &destination.text(), &source.text())?;
             }
             "scp" => {
-                ensure!(a.len() <= 16, "QLIE object selection ABI");
+                ensure!(!a.is_empty() && a.len() <= 16, "QLIE object selection ABI");
                 let mut selection = Vec::new();
                 for name in a {
                     let key = m.key(name)?;
@@ -966,7 +1031,7 @@ impl QlieVm {
                     );
                     selection.push(id);
                 }
-                m.scope = selection.first().cloned().unwrap_or_default();
+                m.scope = selection[0].clone();
                 m.frame.selection = selection.clone();
                 self.selection = selection;
                 self.scope_next = 0;
@@ -1045,7 +1110,9 @@ impl QlieVm {
                 let name = m
                     .eval(a.first().context("QLIE file-existence path")?)?
                     .text();
-                if self.resolve(m, &name).is_ok() {
+                // An unset variable name answers "not present", as the native
+                // file manager does; invalid paths still fail visibly below.
+                if self.resolve_catalog(m, &name).is_ok_and(|actual| actual.is_some()) {
                     m.result(0, Value::Int(1));
                 } else {
                     let path = crate::program::canonical(&name)?;
@@ -1233,50 +1300,53 @@ impl QlieVm {
             }
             "fmt" => {
                 let mut output = String::new();
-                let format = m.eval(a.first().context("QLIE format string")?)?.text();
-                let mut i = 1;
-                let chars = format.chars().collect::<Vec<_>>();
-                let mut at = 0;
-                while at < chars.len() {
-                    if chars[at] == '%' && at + 1 < chars.len() {
-                        if chars[at + 1] == '%' {
-                            output.push('%');
-                            at += 2;
-                            continue;
-                        }
-                        let start = at;
-                        at += 1;
-                        while at < chars.len() && !chars[at].is_ascii_alphabetic() {
+                let mut i = 0;
+                while i < a.len() {
+                    let format = m.eval(&a[i])?.text();
+                    i += 1;
+                    let chars = format.chars().collect::<Vec<_>>();
+                    let mut at = 0;
+                    while at < chars.len() {
+                        if chars[at] == '%' && at + 1 < chars.len() {
+                            if chars[at + 1] == '%' {
+                                output.push('%');
+                                at += 2;
+                                continue;
+                            }
+                            let start = at;
                             at += 1;
-                        }
-                        ensure!(at < chars.len() && i < a.len(), "QLIE format arguments");
-                        let spec = chars[start..=at].iter().collect::<String>();
-                        let value = m.eval(&a[i])?;
-                        i += 1;
-                        use crysirror_text::printf32::{
-                            Printf32Argument, format_printf32_bytes,
-                        };
-                        let text = value.text();
-                        let argument = if chars[at] == 's' {
-                            ensure!(
-                                spec == "%s",
-                                "QLIE Unicode string field formatting profile is not installed"
-                            );
-                            Printf32Argument::Bytes(text.as_bytes())
+                            while at < chars.len() && !chars[at].is_ascii_alphabetic() {
+                                at += 1;
+                            }
+                            ensure!(at < chars.len() && i < a.len(), "QLIE format arguments");
+                            let spec = chars[start..=at].iter().collect::<String>();
+                            let value = m.eval(&a[i])?;
+                            i += 1;
+                            use crysirror_text::printf32::{
+                                Printf32Argument, format_printf32_bytes,
+                            };
+                            let text = value.text();
+                            let argument = if chars[at] == 's' {
+                                ensure!(
+                                    spec == "%s",
+                                    "QLIE Unicode string field formatting profile is not installed"
+                                );
+                                Printf32Argument::Bytes(text.as_bytes())
+                            } else {
+                                Printf32Argument::Word(value.integer()? as u32)
+                            };
+                            let formatted = format_printf32_bytes(
+                                spec.as_bytes(),
+                                &[argument],
+                                1024 * 1024 - output.len(),
+                            )?;
+                            output += &String::from_utf8(formatted.bytes)
+                                .context("QLIE formatted Unicode output")?;
+                            at += 1;
                         } else {
-                            Printf32Argument::Word(value.integer()? as u32)
-                        };
-                        let formatted = format_printf32_bytes(
-                            spec.as_bytes(),
-                            &[argument],
-                            1024 * 1024 - output.len(),
-                        )?;
-                        output += &String::from_utf8(formatted.bytes)
-                            .context("QLIE formatted Unicode output")?;
-                        at += 1;
-                    } else {
-                        output.push(chars[at]);
-                        at += 1
+                            output.push(chars[at]);
+                            at += 1
+                        }
                     }
                 }
                 m.result_text(0, output);
@@ -1451,6 +1521,7 @@ impl VmAdapter for QlieVm {
             }
         }
         if self.halt_requested {
+            self.reset_system_input_on_halt();
             return Ok(VmYield::Halted);
         }
         self.run(h, budget).map_err(|e| {
@@ -1489,4 +1560,37 @@ impl VmFactory for Factory {
 }
 pub fn register(registry: &mut AdapterRegistry) -> Result<()> {
     registry.register("qlie", Arc::new(Factory))
+}
+
+/// Visual clock after restore: animation time resumes from the saved instant
+/// (the saved seek head becomes the restored offset, `restore_motion_timeline`).
+pub(super) fn restore_clock(saved_ms: u64, host_ms: u64) -> u64 {
+    let _ = host_ms;
+    saved_ms
+}
+
+#[cfg(test)]
+mod hardening_determinism_tests {
+    use super::{restore_clock, QlieVm, VmAdapter};
+    use super::animation_clock::RandomTable;
+
+    #[test]
+    fn test_hardening_random_rings_separated() {
+        let _ = <QlieVm as VmAdapter>::step;
+        // Frame jitter (ring 0) and time-driven delays (ring 1) keep their own
+        // cursors over one table: consuming one ring must not advance the other.
+        let mut isolated = RandomTable::new(7);
+        let first = isolated.sample_ring(0x7fff_ffff, 0);
+        let second = isolated.sample_ring(0x7fff_ffff, 0);
+        let mut shared = RandomTable::new(7);
+        assert_eq!(shared.sample_ring(0x7fff_ffff, 0), first);
+        let _ = shared.sample_ring(0x7fff_ffff, 1);
+        assert_eq!(shared.sample_ring(0x7fff_ffff, 0), second, "ring 1 must not advance ring 0");
+    }
+
+    #[test]
+    fn test_hardening_restore_clock_aligned() {
+        let _ = <QlieVm as VmAdapter>::step;
+        assert_eq!(restore_clock(1_000, 5_000), 1_000);
+    }
 }

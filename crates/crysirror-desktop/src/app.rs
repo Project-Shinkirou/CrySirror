@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#[cfg(feature = "embedded-host")]
 pub mod embedded;
 pub(crate) use crysirror_launch::core::{Core, load_fonts, materialize_canvases, settle_vm_preparations};
 use crate::audio::Audio;
@@ -97,6 +98,7 @@ impl CoreHost for Core {
 }
 
 pub struct RunOptions {
+    pub window_track: Option<crate::input_track::InputTrack>,
     pub font: Option<PathBuf>,
     pub muted: bool,
     pub frames: Option<u64>,
@@ -111,6 +113,26 @@ pub struct RunOptions {
 
 /// Desktop accessibility/navigation policy is separate from a game's retained
 /// native window request. A standard window keeps its OS title bar by default.
+fn window_is_fullscreen(window: &winit::window::Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if winit::platform::macos::WindowExtMacOS::simple_fullscreen(window) {
+        return true;
+    }
+    window.fullscreen().is_some()
+}
+
+fn apply_game_fullscreen(window: &winit::window::Window, enabled: bool) {
+    #[cfg(target_os = "macos")]
+    if window.fullscreen().is_none() {
+        // In-place AppKit fullscreen preserves the window frame and does not
+        // require a Spaces transition or a new foreground Space on launch.
+        if winit::platform::macos::WindowExtMacOS::set_simple_fullscreen(window, enabled) {
+            return;
+        }
+    }
+    window.set_fullscreen(enabled.then_some(winit::window::Fullscreen::Borderless(None)));
+}
+
 fn window_decorations(requested: bool, fullscreen: bool, allow_borderless: bool) -> bool {
     requested || (!fullscreen && !allow_borderless)
 }
@@ -193,6 +215,7 @@ struct WindowState {
     config: wgpu::SurfaceConfiguration,
     minimized: bool,
     window_policy: Option<(bool, bool)>,
+    applied_fullscreen_request: Option<(u32, bool)>,
     fps_sample: (Instant, u32),
 }
 pub struct App {
@@ -213,10 +236,13 @@ pub struct App {
     last_tick: Instant,
     remainder: Duration,
     presented: u64,
+    replay_tick: u32,
     error: Option<anyhow::Error>,
     /// OS menu bar mirroring engine menu bars (default; opt out with
     /// `CRYSIRROR_ENGINE_MENU=1` for the engine-drawn bar).
     native_menu: Option<crate::native_menu::NativeMenu>,
+    #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+    settings: crate::settings::Host,
     cursor: crate::cursor::CursorPresenter,
 }
 
@@ -309,7 +335,7 @@ pub fn movie_on(
     Ok(
         serde_json::json!({"movie_frames": frames, "movie_dir": dir, "step_ms": step_ms,
         "hardware_rt_report":renderer.gpu.hardware_rt_report(),
-        "hardware_rt_stats":renderer.hardware_rt_stats(),"vfx":renderer.pbr().map(|p|p.vfx_stats()),"frame_samples":frame_samples,"frame_samples_dropped":frames.saturating_sub(256),"profile":renderer.profile_report_offline()?}),
+        "hardware_rt_stats":renderer.hardware_rt_stats(),"vfx":renderer.pbr().map(|p|p.vfx_stats()),"programs":renderer.pbr().map(|p|p.program_stats()),"frame_samples":frame_samples,"frame_samples_dropped":frames.saturating_sub(256),"profile":renderer.profile_report_offline()?}),
     )
 }
 /// Explicit capture fence on the live renderer, retaining GPU simulation state.
@@ -352,6 +378,7 @@ fn capture_ready_with_renderer(
                 "virtual_shadows": {"requested": v.requested, "resident": v.resident, "rendered": v.rendered, "dropped": v.dropped, "invalidations": v.invalidations},
                 "irradiance_volume": {"probes": g.probes, "refreshed": g.refreshed, "total_refreshed": g.total_refreshed, "sweeps": g.sweeps, "converged": g.converged},
                 "vfx": p.vfx_stats(),
+                "programs": p.program_stats(),
             })
         }
         None => serde_json::json!({}),
@@ -410,7 +437,10 @@ impl App {
             last_tick: Instant::now(),
             remainder: Duration::ZERO,
             presented: 0,
+            replay_tick: 0,
             native_menu: None,
+            #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+            settings: crate::settings::Host::new()?,
             cursor: Default::default(),
             error: None,
         };
@@ -485,7 +515,7 @@ impl App {
         self.core.rt().host.window_focused = Some(self.focused);
         self.core.rt().host.window_minimized=window.is_minimized();
         self.core.rt().host.window_maximized = Some(window.is_maximized());
-        self.core.rt().host.window_fullscreen=Some(window.fullscreen().is_some());
+        self.core.rt().host.window_fullscreen=Some(window_is_fullscreen(&window));
         self.core.rt().host.window_geometry=Some(crysirror_core::service::WindowGeometry{
             inner_size:[window.inner_size().width,window.inner_size().height],
             outer_size:[window.outer_size().width,window.outer_size().height],
@@ -507,13 +537,15 @@ impl App {
         // Engine menu bars are presented by the OS menu bar, outside the
         // game canvas. CRYSIRROR_ENGINE_MENU=1 keeps the engine-drawn bar
         // inside the window (debugging).
-        if !std::env::var_os("CRYSIRROR_ENGINE_MENU").is_some_and(|v| v == "1") {
+        {
             let name = self.core.rt().project.name.clone();
             match crate::native_menu::NativeMenu::new(&name, &window) {
                 Ok(menu) => self.native_menu = Some(menu),
                 Err(e) => log::warn!("native menu bar unavailable: {e:#}"),
             }
         }
+        #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+        self.settings.initialize()?;
         let surface = self.instance.create_surface(window.clone())?;
         let gpu = Arc::new(pollster::block_on(Gpu::request_for(
             &self.instance,
@@ -586,6 +618,7 @@ impl App {
             minimized: false,
             fps_sample: (Instant::now(), 0),
             window_policy: None,
+            applied_fullscreen_request: None,
         });
         self.core.rt().host.note_pointer_activity()?;
         self.last_tick = Instant::now();
@@ -658,7 +691,10 @@ impl App {
                 delta - Duration::from_millis(ms)
             };
             if let Some(menu) = &mut self.native_menu {
-                if menu.drain(&mut self.core.rt().host.engine.ui)?.quit && !self.core.rt().request_close() {
+                let selection = menu.drain(&mut self.core.rt().host.engine.ui)?;
+                #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+                if selection.settings { self.settings.show(); }
+                if selection.quit && !self.core.rt().request_close() {
                     el.exit();
                     return Ok(());
                 }
@@ -669,9 +705,18 @@ impl App {
             }
             #[allow(unused_mut)]
             let mut frame_input = self.input;
+            #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+            { frame_input = if self.settings.model.visible {InputFrame::default()} else {self.settings.model.keyboard(frame_input)?}; }
+            let keyboard_input = frame_input;
             #[cfg(feature = "gamepad")]
             if let Some(gamepad) = &mut self.gamepad {
                 let events = gamepad.poll()?;
+                #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+                let events = {
+                    let mapped=self.settings.model.events(&events,gamepad.devices())?;
+                    std::mem::take(&mut self.settings.lifecycle).into_values().chain(mapped).collect::<Vec<_>>()
+                };
+                gamepad.apply(&events)?;
                 if let Core::Scripted(app) = &mut self.core {
                     for event in events {
                         if self.focused
@@ -687,22 +732,29 @@ impl App {
                 }
                 if self.focused {
                     frame_input = gamepad.navigation_frame(frame_input);
-                } else {
-                    gamepad.reset_navigation();
                 }
             }
             if !self.focused {
                 frame_input = InputFrame::default();
             }
-            let mut sources=crysirror_core::service::InputSourcesFrame{keyboard_pointer:if self.focused{self.input}else{InputFrame::default()},extended_keys:if self.focused{self.extended_keys}else{0},..Default::default()};
+            let mut sources=crysirror_core::service::InputSourcesFrame{keyboard_pointer:if self.focused{keyboard_input}else{InputFrame::default()},extended_keys:if self.focused{self.extended_keys}else{0},..Default::default()};
             #[cfg(feature="gamepad")]
-            if let Some(gamepad)=&self.gamepad{sources.controller_backend=true;sources.controllers=gamepad.controller_samples();}
+            if let Some(gamepad)=&self.gamepad{sources.controller_backend=gamepad.ready;sources.controllers=if self.focused {gamepad.controller_samples()} else {vec![]};}
+            #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+            if self.settings.model.visible { sources.keyboard_pointer=InputFrame::default();sources.extended_keys=0;sources.controllers.clear();frame_input=InputFrame::default(); }
+            if let Some(replay)=self.options.window_track.as_ref(){
+                // Replay at simulation boundaries. Presentation and GPU-readiness
+                // polls may occur more often; none may advance the track.
+                frame_input=replay.at(self.replay_tick);
+                sources=replay.sources_at(self.replay_tick,frame_input);
+            }
             self.core.rt().host.publish_input_sources(sources)?;
             self.core.begin_tick(
                 &mut self.audio,
                 if self.presented == 0 { 0 } else { ms },
                 frame_input,
             )?;
+            self.replay_tick=self.replay_tick.saturating_add(1);
             self.input.buttons_pressed = 0;
         }
         materialize_canvases(&mut w.renderer, self.core.rt())?;
@@ -711,7 +763,7 @@ impl App {
         self.core.rt().host.engine.ui.pointer_surface=[w.config.width,w.config.height];
         self.core.rt().host.window_minimized=w.window.is_minimized();
         self.core.rt().host.window_maximized = Some(w.window.is_maximized());
-        self.core.rt().host.window_fullscreen=Some(w.window.fullscreen().is_some());
+        self.core.rt().host.window_fullscreen=Some(window_is_fullscreen(&w.window));
         self.core.rt().host.window_geometry=Some(crysirror_core::service::WindowGeometry{
             inner_size:[w.window.inner_size().width,w.window.inner_size().height],
             outer_size:[w.window.outer_size().width,w.window.outer_size().height],
@@ -745,13 +797,22 @@ impl App {
                 log::warn!("pointer warp: {e}");
             }
         }
-        if let Some((_, enabled)) = self.core.rt().host.engine.ui.fullscreen {
-            if w.window.fullscreen().is_some()!=enabled{w.window.set_fullscreen(enabled.then_some(winit::window::Fullscreen::Borderless(None)));}
+        let fullscreen_request = self.core.rt().host.engine.ui.fullscreen;
+        if w.applied_fullscreen_request != fullscreen_request {
+            w.applied_fullscreen_request = fullscreen_request;
+            if let Some((_, enabled)) = fullscreen_request
+                && window_is_fullscreen(&w.window) != enabled
+            {
+                // AppKit changes Spaces asynchronously. Reissuing the request
+                // during that animation can alternate fullscreen and windowed.
+                apply_game_fullscreen(&w.window, enabled);
+                log::debug!("applied game fullscreen request {enabled}");
+            }
         }
         if let Some((_, policy)) = self.core.rt().host.engine.ui.window_policy {
             let decorated = window_decorations(
                 policy.decorated,
-                w.window.fullscreen().is_some(),
+                window_is_fullscreen(&w.window),
                 self.options.allow_borderless,
             );
             // The desktop player permits resizing the presentation independently
@@ -906,6 +967,8 @@ impl App {
         Ok(())
     }
     fn event(&mut self, el: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+        if self.settings.model.visible && matches!(&event, WindowEvent::KeyboardInput{..}|WindowEvent::Ime(_)|WindowEvent::MouseInput{..}|WindowEvent::MouseWheel{..}|WindowEvent::ModifiersChanged(_)|WindowEvent::CursorMoved{..}|WindowEvent::CursorEntered{..}|WindowEvent::CursorLeft{..}) { return Ok(()); }
         if self.error.is_some() {
             el.exit();
             return Ok(());
@@ -948,6 +1011,8 @@ impl App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+                if !self.settings.model.visible { self.settings.model.reset_controls(); }
                 self.core.rt().host.text_input.focus(focused);
                 if !focused { self.ime_composing=false; }
                 self.core.rt().host.window_focused = Some(focused);
@@ -1246,6 +1311,30 @@ impl ApplicationHandler for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+        {
+            if self.native_menu.as_mut().is_some_and(|m|m.settings_requested()){self.settings.show();}
+            if self.settings.pump() {
+                self.input=InputFrame::default();self.extended_keys=0;self.ctrl_sides=0;
+                #[cfg(feature="gamepad")]
+                if let Some(gamepad)=&mut self.gamepad{gamepad.reset_navigation();}
+                if let Core::Scripted(app)=&mut self.core{if let Ok(state)=app.context().state(){state.actions.reset_devices();}}
+            }
+            #[cfg(feature="gamepad")]
+            if self.settings.model.visible || self.window.as_ref().is_some_and(|w|w.minimized) {
+                if let Some(gamepad)=&mut self.gamepad {
+                    match gamepad.poll().and_then(|e|self.settings.model.events(&e,gamepad.devices())) {
+                        Ok(events)=>{
+                            if let Err(e)=gamepad.apply(&events){log::warn!("settings devices: {e:#}");}
+                            for event in events{match event{
+                                crysirror_engine::input_api::GamepadEvent::Connected{id,..}|crysirror_engine::input_api::GamepadEvent::Disconnected{id}=>{self.settings.lifecycle.insert(id,event);},_=>{}
+                            }}
+                        },
+                        Err(e)=>self.settings.model.status=format!("Controller input unavailable: {e:#}"),
+                    }
+                }
+            }
+        }
         if self.error.is_some() {
             el.exit();
             return;

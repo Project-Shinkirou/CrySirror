@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Additional bounded layout/compression ports from the same pinned source.
 use super::{bitmap, util::*};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_image::{rgba_len, ImageDecodeContext, ImageSurface};
@@ -419,10 +417,12 @@ fn akb(b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageSurface> {
         }
     }
 
+    // A 24-bit canvas has no alpha channel, including outside the coded rect.
+    let background_alpha = if channels == 3 { 255 } else { bg[3] };
     let mut image = base.unwrap_or_else(|| ImageSurface {
         width: w,
         height: h,
-        rgba: [bg[2], bg[1], bg[0], bg[3]].repeat(len / 4),
+        rgba: [bg[2], bg[1], bg[0], background_alpha].repeat(len / 4),
     });
     ensure!(
         image.width == w && image.height == h,

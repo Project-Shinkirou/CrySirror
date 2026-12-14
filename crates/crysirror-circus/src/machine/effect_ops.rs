@@ -482,17 +482,26 @@ impl Machine {
         Ok(true)
     }
     pub(crate) fn reset_resource_stage(&mut self, host: &mut dyn NativeHost) -> Result<bool> {
-        if !self.state.native_live.stage_zoom_idle()? {
-            let objects: Vec<_> = [0, 1]
-                .into_iter()
-                .chain([10, 20, 30, 40, 50].into_iter().flat_map(|base| base..base + 5))
-                .collect();
-            // A background replacement resets the viewport to its identity.
-            // A regular 100% zoom still fits the old texture to the canvas.
-            if !host.effect_control(&EffectRequest::FinishObjects {
-                objects: objects.clone(),
-            })? || !host.effect_control(&EffectRequest::ResetObjects { objects })?
-            {
+        let mut active = false;
+        for object in [10, 20, 30, 40, 50] {
+            let record = self.state.native_live.object_record(object)?;
+            active |= f32::from_le_bytes(record[728..732].try_into().unwrap()) != 100.
+                || f32::from_le_bytes(record[28..32].try_into().unwrap()) != 1.
+                || u32::from_le_bytes(record[732..736].try_into().unwrap()) != 0;
+        }
+        if active {
+            self.state.effect_ops.pending.clear();
+            self.state.effect_ops.zoom_count = 0;
+            self.state.effect_ops.zoom = Some(StageOperation {
+                mode: 0,
+                selector: 255,
+                offset: [0, 0],
+                zoom: 100,
+                restore_scale: true,
+                restore_position: true,
+                apply_view: true,
+            });
+            if !self.prepare_effects_frame(host)? {
                 return Ok(false);
             }
         }

@@ -273,10 +273,18 @@ pub enum Blend {
     /// Keep the destination only under the source alpha: D·Sa, including
     /// alpha. Source RGB is ignored; use inside an isolated Canvas for masks.
     DestinationIn,
+    /// Remove the destination under the source alpha: D·(1 - Sa), including
+    /// alpha. Source RGB is ignored (erasing shapes inside an isolated target).
+    DestinationOut,
+    /// Replace the colour and keep the larger alpha: colour (ONE, ZERO) ADD,
+    /// alpha (ONE, ONE) MAX on straight texels (Effekseer's Opacity blend on
+    /// WebGL). Pair with `LayerFilter::alpha_test` for its discarded texels.
+    Opaque,
     /// Destination-reading stored-byte blend. Uses shared integer colour
     /// kernels in gamma-encoded RGB and /128 RGB tint quantization. The mode
     /// defines coverage and output alpha: legacy modes retain destination
-    /// alpha; Scalar256 writes its effective source coverage. The flags may
+    /// alpha; Scalar256 writes its effective source coverage. AlphaOver255
+    /// uses normalized tint and accumulates source-over alpha. The flags may
     /// explicitly normalize an opaque source or an XRGB output target.
     StoredByte {
         mode: crysirror_image::rgb_lut::ConstantByteBlend,
@@ -369,13 +377,33 @@ pub struct LayerFilter {
     /// Source-sampling distortion, or `null`.
     #[serde(default)]
     pub distortion: Option<Distortion>,
+    /// A translated fragment program (`crysirror_shaders::glsl_filter`)
+    /// replacing every other stage of this filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<LayerProgram>,
+}
+/// A layer fragment program: a WebGL filter fragment shader (translated by
+/// `crysirror_shaders::glsl_filter`), its std140 parameter block as 32-bit
+/// words, and up to three further image inputs (the second and later
+/// samplers).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerProgram {
+    pub glsl: String,
+    #[serde(default)]
+    pub params: Vec<u32>,
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// Nearest-neighbour sampling of every input.
+    #[serde(default)]
+    pub nearest: bool,
 }
 impl Default for LayerFilter {
     fn default() -> Self {
         Self { multiply: [1.; 3], luma_weights: None, rgb_alpha_power: 0.,
             ignore_tint_alpha: false, encoded_sampling: false, mono: 0.,
             invert: 0., bright: 0., dark: 0., color_rate: 0., color: [0.; 3],
-            add: [0.; 3], tone_curve: None, mask: None, stencil:None, alpha_test: false, distortion: None }
+            add: [0.; 3], tone_curve: None, mask: None, stencil:None, alpha_test: false, distortion: None, program: None }
     }
 }
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
@@ -546,6 +574,16 @@ impl LayerFilter {
                 ensure!(c.canvas.is_none_or(|s| s.iter().all(|v| (1..=16384).contains(v))),
                     "continuous mask canvas bounds");
             }
+        }
+        if let Some(p) = &self.program {
+            ensure!(!p.glsl.is_empty() && p.glsl.len() <= 65_536, "layer program source size");
+            ensure!(p.params.len() <= 4096 && p.params.len() % 4 == 0, "layer program parameter block");
+            ensure!(p.images.len() <= 3, "layer program image inputs");
+            for image in &p.images {
+                VfsPath::new(Mount::Asset, image).map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            let rest = LayerFilter { program: None, ..self.clone() };
+            ensure!(rest == LayerFilter::default(), "a layer program replaces the other filter stages");
         }
         if let Some(s)=&self.stencil {
             VfsPath::new(Mount::Asset,&s.asset).map_err(|e|anyhow::anyhow!("{e}"))?;
@@ -731,6 +769,10 @@ pub struct PositionedGlyphStyle {
     pub strikeout:bool,
     #[serde(default)]
     pub bold:bool,
+    /// Synthetic oblique of the face about the baseline (fake italic, slope
+    /// `ITALIC_SLOPE`), for natives that request an italic style.
+    #[serde(default)]
+    pub italic:bool,
     #[serde(default)]
     pub raster:crysirror_core::image_processing::GlyphCoverageQuality,
     #[serde(default)]
@@ -738,6 +780,9 @@ pub struct PositionedGlyphStyle {
     #[serde(default)]
     pub shadow:Option<GlyphShadow>,
 }
+/// Horizontal shift per pixel above the baseline of a synthetic italic
+/// (tan 12°, the usual oblique angle of synthesized italics).
+pub const ITALIC_SLOPE: f32 = 0.212_556_56;
 impl PositionedGlyphStyle {
     fn validate(self)->Result<()> {
         self.raster.validate()?;
@@ -1008,6 +1053,15 @@ pub enum Paint {
     Backdrop {
         #[serde(default)]
         history: bool,
+        /// Read through a mip chain, as a WebGL screen copy is after
+        /// `generateMipmap`: the capture sits at the origin of a transparent
+        /// canvas this many times the frame's width and height (1..=8; a
+        /// power-of-two canvas for an exact box filter), whose levels are
+        /// 2×2 averages of the stored colour; the layer's UV addresses the
+        /// canvas and texture reads with a level bias select levels
+        /// trilinearly. Absent: one level, UV over the frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mip_canvas: Option<[f32; 2]>,
     },
     /// The PBR World seen by its camera, rendered over a transparent
     /// background (straight colour, alpha is coverage) and fitted to this
@@ -1050,7 +1104,11 @@ impl Paint {
             Self::GlyphView{offset,range,..}=>ensure!(offset.iter().all(|v|v.is_finite()&&v.abs()<=1_000_000.) && range.is_none_or(|[start,end]|start<=end&&end<=65536),"glyph view offset/range bounds"),
             Self::Group {add,..} => ensure!(add.iter().all(|v|v.is_finite()&&v.abs()<=1.),"group additive color bounds"),
             Self::OrderedState { command } => command.validate()?,
-            Self::Backdrop { .. } | Self::WorldView => {}
+            Self::Backdrop { mip_canvas, .. } => ensure!(
+                mip_canvas.is_none_or(|c| c.iter().all(|v| v.is_finite() && (1.0..=8.).contains(v))),
+                "backdrop mip canvas scale outside 1..=8"
+            ),
+            Self::WorldView => {}
             Self::LegacyMesh { spec } => spec.validate()?,
             Self::ProjectedMesh { frame, .. } => frame.validate()?,
             Self::Image { asset, .. } => {
@@ -1176,9 +1234,10 @@ impl Paint {
 /// screen) present many canvas surfaces whose nodes each become a layer.
 pub const MAX_LAYERS: usize = 16384;
 /// Snapshots may contain snapshot draws (a captured tree that already held a
-/// frozen region); renderers rasterize inner payloads first. Bounded so that
-/// validation and rasterization recursion stay small.
-pub const MAX_SNAPSHOT_NESTING: usize = 3;
+/// frozen region); renderers rasterize inner payloads first. QLIE config/save
+/// captures can wrap transition and message snapshots, so keep the recursion
+/// bound above that native composition depth.
+pub const MAX_SNAPSHOT_NESTING: usize = 8;
 /// Levels of snapshot payloads below `layers` (0 when none holds a snapshot).
 pub fn snapshot_nesting(layers: &[LayerSpec]) -> usize {
     layers
@@ -1254,6 +1313,8 @@ fn validate_snapshot(size: [u32; 2], layers: &[LayerSpec]) -> Result<()> {
                     | Blend::AtopScreen
                     | Blend::AtopCopy
                     | Blend::DestinationIn
+                    | Blend::DestinationOut
+                    | Blend::Opaque
                     | Blend::StoredByte { .. }
             ),
             "snapshot layer blend is unsupported"
@@ -2293,7 +2354,7 @@ impl LayerSystem {
                 layer.opacity = if suppressed.contains(&id){0}else{255};
             }
             ensure!(
-                matches!(layer.blend, Blend::Normal | Blend::Add | Blend::Subtract | Blend::Multiply | Blend::Screen | Blend::Atop | Blend::AtopMultiply | Blend::AtopScreen | Blend::AtopCopy | Blend::DestinationIn | Blend::StoredByte { .. }),
+                matches!(layer.blend, Blend::Normal | Blend::Add | Blend::Subtract | Blend::Multiply | Blend::Screen | Blend::Atop | Blend::AtopMultiply | Blend::AtopScreen | Blend::AtopCopy | Blend::DestinationIn | Blend::DestinationOut | Blend::Opaque | Blend::StoredByte { .. }),
                 "snapshot layer blend is unsupported"
             );
             if let Some(frame) = self.puppet_frames.get(&(client.0, id)) {
@@ -2505,7 +2566,7 @@ impl LayerSystem {
                 }
                 LayerCommand::SetOutput { id, target } => {
                     let layer = staged.get(client, *id).context("render output layer missing")?;
-                    ensure!(matches!(layer.paint, Paint::Solid {..} | Paint::Image {..} | Paint::GlyphRun {..} | Paint::Text {..} | Paint::Group {..}), "render output requires a bitmap or text drawable");
+                    ensure!(matches!(layer.paint, Paint::Solid {..} | Paint::Image {..} | Paint::GlyphRun {..} | Paint::Text {..} | Paint::Group {..} | Paint::ProjectedMesh {..} | Paint::Mesh {..}), "render output requires a bitmap, text or mesh drawable");
                     if let Some(target) = target {
                         ensure!(staged.targets.allocations.contains_key(&(client.0, *target)), "owned render output target missing");
                         staged.targets.outputs.insert((client.0, *id), *target);
@@ -3771,5 +3832,81 @@ mod collapse_tests {
         // QLIE title sheet: local Y flattened, then turned to face the camera.
         let turned = SpriteTransform { scale_y: 0., rotate_x: -std::f32::consts::FRAC_PI_2, ..Default::default() };
         assert!(!turned.collapsed());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_nesting_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn layer(id: u32, paint: Paint) -> LayerSpec {
+        LayerSpec {
+            id,
+            parent: None,
+            rect: [0., 0., 16., 16.],
+            paint,
+            transform: SpriteTransform {
+                rotate: 0.5,
+                ..Default::default()
+            },
+            order: [0, 0],
+            tie_order: None,
+            clip: None,
+            viewport_clip: None,
+            source_crop: None,
+            opacity: 255,
+            visible: true,
+            blend: Blend::Normal,
+            uv: None,
+            sampling: ImageSampling::default(),
+            filter: Some(LayerFilter { mono: 0.5, ..Default::default() }),
+            pose_copies: None,
+            clock_paused: false,
+        }
+    }
+
+    fn nested(depth: usize) -> Paint {
+        let mut paint = Paint::Solid { color: [255; 4] };
+        for _ in 0..depth {
+            paint = Paint::Snapshot {
+                size: [16, 16],
+                layers: Arc::new(vec![layer(1, paint)]),
+            };
+        }
+        paint
+    }
+
+    fn system(depth: usize) -> LayerSystem {
+        let mut layers = LayerSystem::default();
+        layers
+            .install(ClientId(1), &[layer(10, nested(depth))])
+            .expect("nested snapshot input");
+        layers
+    }
+
+    #[test]
+    fn qlie_capture_chain_keeps_unflattenable_snapshot_payloads() {
+        // Config capture after transition/message snapshots failed at the old
+        // three-level bound because this filtered payload cannot be flattened.
+        let layers = system(3);
+        let specs = layers
+            .snapshot_subtree_specs(ClientId(1), 10)
+            .expect("QLIE-style capture chain");
+        Paint::Snapshot {
+            size: [16, 16],
+            layers: Arc::new(specs),
+        }
+        .validate()
+        .expect("captured chain stays inside the nesting bound");
+    }
+
+    #[test]
+    fn snapshot_nesting_bound_still_rejects_unflattenable_overflow() {
+        let layers = system(MAX_SNAPSHOT_NESTING);
+        let error = layers
+            .snapshot_subtree_specs(ClientId(1), 10)
+            .expect_err("overflow must not bypass the snapshot bound");
+        assert!(format!("{error:#}").contains("snapshot nesting budget"));
     }
 }

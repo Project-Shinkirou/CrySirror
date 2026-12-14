@@ -18,11 +18,14 @@ use std::{
 };
 /// Per-client resident CPU copies of published images. Visual-novel VMs keep
 /// whole ABMP frame sets resident (QLIE scenes exceed 256 MiB of members).
+/// This is the desktop-class default; an embedded mobile host raises it
+/// through [`PublishedImages::set_budget`] when a retail scene holds more
+/// (a Motion title held 534 MB of live layer frames, 2026-12-09).
 const MAX_PUBLISHED_BYTES: usize = 512 * 1024 * 1024;
 static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
-#[derive(Default)]
 struct State {
     entries: BTreeMap<(ClientId, String), Surface>,
+    limit_bytes: usize,
     bytes: usize,
     reserved_count: usize,
     reserved_bytes: usize,
@@ -33,6 +36,21 @@ struct State {
     /// asset cache has not yet dropped.
     dropped: Vec<(ClientId, String)>,
 }
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            limit_bytes: MAX_PUBLISHED_BYTES,
+            bytes: 0,
+            reserved_count: 0,
+            reserved_bytes: 0,
+            retired: BTreeSet::new(),
+            pins: BTreeMap::new(),
+            dropped: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PublishedImages(Arc<Mutex<State>>);
 impl PublishedImages {
@@ -43,6 +61,14 @@ impl PublishedImages {
             "reserved_bytes":state.reserved_bytes,
         })).unwrap_or(serde_json::Value::Null)
     }
+    /// Raises or lowers the admissible resident bytes (platform budget; the
+    /// desktop default is 512 MiB, an embedded mobile host may raise it).
+    pub fn set_budget(&self, bytes: usize) {
+        if let Ok(mut state) = self.0.lock() {
+            state.limit_bytes = bytes;
+        }
+    }
+
     /// Retain the immutable decoded lease of an owner upload. The generated
     ///file path still follows the ordinary asset route; CPU consumers can
     ///borrow these bytes without re-encoding/decoding that route.
@@ -84,7 +110,7 @@ impl PublishedImages {
         if state.bytes
             .checked_add(state.reserved_bytes)
             .and_then(|n| n.checked_add(pixels.len()))
-            .is_none_or(|n| n > MAX_PUBLISHED_BYTES)
+            .is_none_or(|n| n > state.limit_bytes)
         {
             return Err(Error::Limit("uploaded resource leases (bytes)"));
         }
@@ -129,12 +155,12 @@ impl PublishedImages {
             || s.bytes
                 .checked_add(s.reserved_bytes)
                 .and_then(|n| n.checked_add(bytes))
-                .is_none_or(|v| v > MAX_PUBLISHED_BYTES)
+                .is_none_or(|v| v > s.limit_bytes)
         {
             return Err(Error::Limit("published image resources"));
         }
         let generation = NEXT_IMAGE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| Error::Limit("published image generation"))?;
         let name = format!("__image_resource/{generation}-{id}");
         s.entries.insert(
@@ -285,12 +311,12 @@ impl PreparedImages {
                 .bytes
                 .checked_add(state.reserved_bytes)
                 .and_then(|n| n.checked_add(bytes))
-                .is_none_or(|n| n > MAX_PUBLISHED_BYTES)
+                .is_none_or(|n| n > state.limit_bytes)
         {
             return Err(Error::Limit("published image resources"));
         }
         let generation = NEXT_IMAGE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Limit("published image generation"))?;
         let name = format!("__image_resource/{generation}-{id}");
         let path = VfsPath::new(Mount::Asset, &name)?;

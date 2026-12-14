@@ -803,3 +803,53 @@ fn large_translation_does_not_hide_shear_or_perspective() {
     perspective.x_axis.w = 0.1;
     assert!(decompose_transform(perspective).is_err());
 }
+
+#[test]
+fn explicit_mass_survives_attaching_and_detaching_colliders() {
+    let mut w = world();
+    let desc = BodyDesc {
+        mass: Some(2.),
+        gravity_scale: 0.,
+        ..cube(BodyKind::Dynamic, Vec3::new(1., 2., 3.))
+    };
+    let object = key(100);
+    let h = w.upsert(object, &desc, &[]).unwrap();
+    for shapes in [vec![], vec![ColliderDesc::default()], vec![]] {
+        assert_eq!(w.upsert(object, &desc, &shapes).unwrap(), h);
+        w.set_velocity(h, Vec3::ZERO, Vec3::Y, true).unwrap();
+        w.impulse(h, Vec3::X * 4., None).unwrap();
+        assert!(w.state(h).unwrap().linear_velocity.abs_diff_eq(Vec3::X * 2., 1e-5));
+        let p = w.center_of_mass(h).unwrap();
+        assert!(w.point_velocity(h, p + Vec3::Z).unwrap().abs_diff_eq(Vec3::X * 3., 1e-5));
+        let (nearest, d2) = w.closest_collider_bounds(h, p + Vec3::Y * 2.).unwrap();
+        let extent = if shapes.is_empty() { 0. } else { 0.5 };
+        assert_eq!(nearest, p + Vec3::Y * extent);
+        assert_eq!(d2, (2.0_f32 - extent).powi(2));
+    }
+}
+
+#[test]
+fn mass_override_replaces_the_collider_distribution() {
+    let mut w = world();
+    let mut desc = cube(BodyKind::Dynamic, Vec3::new(1., 2., 3.));
+    desc.mass = Some(4.);
+    let h = put(&mut w, 1, desc.clone());
+    // The default collider is a unit cube: volume 1, centred.
+    assert!((w.collider_volume(h).unwrap() - 1.).abs() < 1e-4);
+    assert!(w.local_mass(h).unwrap().center.length() < 1e-5);
+    let r = Quat::from_rotation_y(0.5);
+    desc.mass_override = Some(MassOverride { center: Some(Vec3::new(0.25, 0., 0.)), inertia: Some((Vec3::new(1., 2., 3.), r)) });
+    let h = put(&mut w, 1, desc.clone());
+    let m = w.local_mass(h).unwrap();
+    assert!((m.mass - 4.).abs() < 1e-4, "{m:?}");
+    assert!((m.center - Vec3::new(0.25, 0., 0.)).length() < 1e-5, "{m:?}");
+    assert!((w.center_of_mass(h).unwrap() - Vec3::new(1.25, 2., 3.)).length() < 1e-4);
+    let mut moments = m.inertia.to_array();
+    moments.sort_by(f32::total_cmp);
+    assert!((Vec3::from(moments) - Vec3::new(1., 2., 3.)).length() < 1e-3, "{m:?}");
+    // Removing the override restores the collider-implied centre.
+    desc.mass_override = None;
+    let h = put(&mut w, 1, desc);
+    let m = w.local_mass(h).unwrap();
+    assert!(m.center.length() < 1e-5 && (m.mass - 4.).abs() < 1e-4, "{m:?}");
+}

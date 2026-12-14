@@ -70,24 +70,24 @@ fn attribute_constructor(
                 let owner = TypeHandle {
                     assembly: method.assembly,
                     token: definition.owner,
-                    generic_args: method.type_args.clone(),
+                    generic_args: (method.type_args.clone()).into(),
                 };
                 (
                     owner,
                     definition.name,
                     definition.signature,
                     method.assembly,
-                    method.type_args,
-                    method.method_args,
+                    (method.type_args).into(),
+                    (method.method_args).into(),
                 )
             }
             CallTarget::External(method) => (
                 method.owner.clone(),
-                method.name,
-                method.signature,
+                method.name.clone(),
+                method.signature.clone(),
                 method.assembly,
-                method.owner.generic_args,
-                method.method_args,
+                (method.owner.generic_args.clone()).into(),
+                method.method_args.clone(),
             ),
         },
     )
@@ -95,7 +95,7 @@ fn attribute_constructor(
 
 fn derived_converter(vm: &mut Runtime, ty: &TypeHandle) -> Result<bool> {
     let mut ty = ty.clone();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while !ty.is_builtin() {
         charge(vm, 1)?;
         if !seen.insert(ty.clone()) || seen.len() > 128 {
@@ -122,7 +122,7 @@ fn enum_shape(vm: &mut Runtime, assembly: usize, serialized: &str) -> Result<Att
         ));
     }
     Ok(AttributeType::Enum {
-        name,
+        name: (name).into(),
         underlying: Box::new(AttributeType::I4),
     })
 }
@@ -148,7 +148,7 @@ fn attributes(
         .cloned()
         .collect();
     let mut result = Attributes::default();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for attribute in records {
         charge(vm, 1)?;
         let (owner, ctor_name, signature, context, type_args, method_args) =
@@ -302,8 +302,8 @@ fn method_handle(ty: &TypeHandle, token: u32) -> MethodHandle {
     MethodHandle {
         assembly: ty.assembly,
         token,
-        type_args: ty.generic_args.clone(),
-        method_args: vec![],
+        type_args: (ty.generic_args.clone()).into(),
+        method_args: (vec![]).into(),
     }
 }
 
@@ -487,7 +487,7 @@ fn add_member(
 fn hierarchy(vm: &mut Runtime, ty: &TypeHandle) -> Result<Vec<TypeHandle>> {
     let mut nodes = Vec::new();
     let mut pending = vec![ty.clone()];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(current) = pending.pop() {
         charge(vm, 1)?;
         if current.is_builtin() {
@@ -682,7 +682,7 @@ pub(super) fn constructor(
         .filter(|p| p.method == method.token && p.sequence != 0)
         .cloned()
         .collect::<Vec<_>>();
-    let mut bound = HashSet::new();
+    let mut bound = HashSet::default();
     for (index, signature) in method.signature.params.iter().enumerate() {
         charge(vm, 1)?;
         let parameter_type = vm.resolve_sig(ty.assembly, signature, &ty.generic_args, &[])?;
@@ -749,63 +749,6 @@ pub(super) fn validate_type_policy(vm: &mut Runtime, ty: &TypeHandle) -> VmResul
         attributes(vm, ty.assembly, ty.token, false)?;
     }
     Ok(())
-}
-
-/// Unity serializes fields directly, including private fields marked SerializeField.
-pub(super) fn unity_members(vm: &mut Runtime, ty: &TypeHandle) -> VmResult<Vec<Member>> {
-    let mut members = Vec::new();
-    let mut names = HashSet::new();
-    for declaring in hierarchy(vm, ty)? {
-        let fields = vm.assembly(declaring.assembly)?.type_def(declaring.token)?.fields.clone();
-        for token in fields {
-            charge(vm, 1)?;
-            let field = vm.assembly(declaring.assembly)?.field(token)?.clone();
-            // Static, readonly, literal and nonserialized fields have no Unity data.
-            if field.flags & 0xf0 != 0 {
-                continue;
-            }
-            if field.flags & 7 != 6 {
-                let mut serialized = false;
-                let attributes: Vec<_> = vm.assembly(declaring.assembly)?
-                    .custom_attributes_for(token).cloned().collect();
-                for attribute in attributes {
-                    charge(vm, 1)?;
-                    let (owner, _, _, _, _, _) =
-                        attribute_constructor(vm, declaring.assembly, &attribute)?;
-                    if !owner.is_builtin()
-                        && vm.base_type_name(&owner)? == "UnityEngine.SerializeField"
-                        && matches!(vm.assembly(owner.assembly)?.name.as_str(),
-                            "UnityEngine" | "UnityEngine.CoreModule")
-                    {
-                        serialized = true;
-                        break;
-                    }
-                }
-                if !serialized {
-                    continue;
-                }
-            }
-            let ty =
-                vm.resolve_sig(declaring.assembly, &field.ty, &declaring.generic_args, &[])?;
-            if invalid_member_type(vm, &ty)? || !names.insert(field.name.clone()) {
-                continue;
-            }
-            members.push(Member {
-                name: field.name.clone(),
-                clr_name: field.name,
-                ty,
-                getter: None,
-                setter: None,
-                field: Some(FieldHandle::new(declaring.assembly, token, declaring.clone())),
-                serialize: false,
-                deserialize: true,
-                ignore: None,
-                numbers: None,
-                order: 0,
-            });
-        }
-    }
-    Ok(members)
 }
 
 pub(super) fn members(

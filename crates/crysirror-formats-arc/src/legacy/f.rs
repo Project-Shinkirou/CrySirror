@@ -1,11 +1,16 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Native layouts and codecs ported from arc_unpacker (C) 2016 rr-.
 use super::*;
+mod cpz5_cmvs;
 mod crypt;
+mod evb;
 mod pictures;
 mod tables;
 
 pub(crate) static FORMATS: &[Legacy] = &[
+    Legacy {
+        id: "evb/container",
+        probe: Some(evb::probe),
+        open: evb::open,
+    },
     Legacy {
         id: "kaguya/link",
         probe: Some(tables::probe_link),
@@ -180,6 +185,12 @@ pub(crate) static FORMATS: &[Legacy] = &[
         id: "purple-software/cpz5",
         probe: Some(|s| magic(s, 0, b"CPZ5")),
         open: |s, c| crypt::cpz(s, c, 5),
+    },
+    Legacy {
+        id: "purple-software/cpz5-cmvs",
+        // The scheme is selected by the CMVS profile; the magic also matches generic CPZ5.
+        probe: None,
+        open: cpz5_cmvs::open,
     },
     Legacy {
         id: "purple-software/cpz6",

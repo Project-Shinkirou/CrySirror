@@ -11,6 +11,10 @@ pub(super) struct Animation {
     pub depth: u32,
     pub motions: Vec<Motion>,
     pub capture_both: bool,
+    /// `*value[n]` defaults in the same raw units the script writes through
+    /// `exv`; the third field is the display scale applied by the value bank.
+    pub external: [f32; 32],
+    pub external_scale: [f32; 32],
     /// Header memo (TABMPData+3C), assigned to a list by `mem`.
     pub memo: String,
 }
@@ -29,7 +33,6 @@ pub(super) struct Track {
     pub channel: u8,
     pub frames: Vec<[i32; 115]>,
 }
-#[derive(Clone)]
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -76,34 +79,6 @@ impl Reader<'_> {
             .into())
     }
 }
-// Some ABMP headers put metadata directly after the viewport. The
-// extended layout adds a Z reference and two more fields in version 1.
-// Identify the layout by the start of the motion table.
-fn read_motion_header(
-    mut reader: Reader<'_>,
-    version: u32,
-    has_depth: bool,
-) -> Result<(Reader<'_>, u32, String, u8)> {
-    let depth = if has_depth { reader.int()? } else { 0 };
-    if has_depth && version == 1 {
-        reader.int()?;
-        reader.int()?;
-    }
-    let metadata = reader.text()?;
-    let count = reader.byte()?;
-    if count == 0 {
-        ensure!(reader.at == reader.b.len(), "ABMP empty motion table");
-    } else {
-        let mut first = reader.clone();
-        let tag = first.tag()?;
-        ensure!(
-            matches!(tag.as_str(), "abmotion10" | "abmotion11" | "abmotion12"),
-            "ABMP motion header"
-        );
-    }
-    Ok((reader, depth, metadata, count))
-}
-
 impl Animation {
     pub fn parse(bytes: &[u8], wide: bool) -> Result<Self> {
         let mut r = Reader {
@@ -116,16 +91,58 @@ impl Animation {
         ensure!(version <= 2, "ABMP data version {version}");
         let size = [r.int()?, r.int()?];
         ensure!(size.iter().all(|n| *n <= 8192), "ABMP viewport size");
-        let (next, depth, metadata, count) = read_motion_header(r.clone(), version, true)
-            .or_else(|with_depth_error| {
-                read_motion_header(r, version, false).with_context(|| {
-                    format!("ABMP header with a depth field: {with_depth_error}")
-                })
-            })?;
-        let mut r = next;
+        let depth = r.int()?;
+        ensure!(depth <= 8192, "ABMP viewport depth");
+        if version == 1 {
+            r.int()?;
+            r.int()?;
+        }
+        let metadata = r.text()?;
         let capture_both = metadata
             .lines()
             .any(|line| line.trim().eq_ignore_ascii_case("*CaptureFadein=1"));
+        // `*value[n]=default[,unused][,scale]` declares the initial raw value
+        // written through `exv` and the scale the animation applies to it.
+        let mut external = [0.; 32];
+        let mut external_scale = [1.; 32];
+        for line in metadata.lines().map(str::trim) {
+            let Some(rest) = line.strip_prefix("*value[") else {
+                continue;
+            };
+            let Some((index, rest)) = rest.split_once(']') else {
+                continue;
+            };
+            let Some(rest) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let Ok(index) = index.trim().parse::<usize>() else {
+                continue;
+            };
+            if index >= external.len() {
+                continue;
+            }
+            let fields = rest.split(',').map(str::trim).collect::<Vec<_>>();
+            let parse_value = |value: &str| {
+                value.parse::<f32>().ok()
+                    .or_else(|| crate::expression::parse_integer(value).map(|n| n as f32))
+            };
+            let default = parse_value(fields[0])
+                .with_context(|| format!("ABMP external default {line}"))?;
+            let scale = fields
+                .get(2)
+                .filter(|value| !value.is_empty())
+                .map_or(Ok(1.), |value| {
+                    parse_value(value)
+                        .with_context(|| format!("ABMP external scale {line}"))
+                })?;
+            ensure!(
+                default.is_finite() && scale.is_finite(),
+                "ABMP external value is not finite"
+            );
+            external[index] = default;
+            external_scale[index] = scale;
+        }
+        let count = r.byte()?;
         let mut motions = Vec::new();
         let mut total = 0;
         for _ in 0..count {
@@ -269,38 +286,12 @@ impl Animation {
             depth,
             motions,
             capture_both,
+            external,
+            external_scale,
             memo: metadata,
         })
     }
 }
-#[cfg(test)]
-#[test]
-fn abmp_header_reads_optional_depth_before_wide_metadata() {
-    let text: Vec<u16> = "\r\n*CaptureFadein=1\r\n".encode_utf16().collect();
-    for depth in [None, Some(64u32)] {
-        let mut bytes = Vec::new();
-        bytes.extend(0u16.to_le_bytes());
-        for value in [1u32, 1280, 720] {
-            bytes.extend(value.to_le_bytes());
-        }
-        if let Some(depth) = depth {
-            bytes.extend(depth.to_le_bytes());
-            bytes.extend(0u32.to_le_bytes());
-            bytes.extend(0u32.to_le_bytes());
-        }
-        bytes.extend((text.len() as u16).to_le_bytes());
-        for unit in &text {
-            bytes.extend(unit.to_le_bytes());
-        }
-        bytes.push(0);
-        let animation = Animation::parse(&bytes, true).unwrap();
-        assert_eq!(animation.size, [1280, 720]);
-        assert_eq!(animation.depth, depth.unwrap_or(0));
-        assert!(animation.capture_both);
-        assert!(animation.motions.is_empty());
-    }
-}
-
 pub(super) fn easing(mode: i32) -> Result<crysirror_scene::layer::Easing> {
     easing_with_strength(mode, 100)
 }
@@ -643,4 +634,46 @@ pub(super) fn blend(native:u8)->crysirror_scene::layer::Blend {
         _=>B::Normal,
     };
     crysirror_scene::layer::Blend::StoredByte{mode,force_source_opaque:false,force_output_opaque:true}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(out: &mut Vec<u8>, value: &str) {
+        let units = value.encode_utf16().collect::<Vec<_>>();
+        out.extend((units.len() as u16).to_le_bytes());
+        for unit in units {
+            out.extend(unit.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn external_value_metadata_defaults_and_scales() {
+        let mut bytes = Vec::new();
+        text(&mut bytes, "dump");
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(1280u32.to_le_bytes());
+        bytes.extend(720u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        text(
+            &mut bytes,
+            "*value[0]=6400,0,0.1\r\n*value[1]=3100,0,0.1\r\n*value[2]=1\r\n\
+             *value[8]=$FFFFFF\r\n*value[9]=-1.5,0,$10\r\n",
+        );
+        bytes.push(0);
+        let animation = Animation::parse(&bytes, true).expect("metadata");
+        assert_eq!(animation.external[0], 6400.);
+        assert_eq!(animation.external_scale[0], 0.1);
+        assert_eq!(animation.external[1], 3100.);
+        assert_eq!(animation.external[2], 1.);
+        assert_eq!(animation.external_scale[2], 1.);
+        assert_eq!(animation.external[3], 0.);
+        assert_eq!(animation.external_scale[3], 1.);
+        assert_eq!(animation.external[8], 16_777_215.);
+        assert_eq!(animation.external_scale[8], 1.);
+        assert_eq!(animation.external[9], -1.5);
+        assert_eq!(animation.external_scale[9], 16.);
+        assert!(animation.motions.is_empty());
+    }
 }

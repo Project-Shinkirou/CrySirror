@@ -30,7 +30,7 @@
 //! Catmull-Rom with clamped (open) or wrapped (closed) end points.
 use crate::collision::Edge;
 use crate::mesh::Loaded;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::Vec3;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -220,6 +220,27 @@ impl Navigation {
         self.meshes.iter().enumerate().find_map(|(m, mesh)| mesh.find(point).map(|q| (m, q)))
     }
 
+    /// Project a supported destination onto the actual nav polygon floor.
+    /// A player/zone anchor can be airborne when a companion requests a
+    /// world goal. Do not end an otherwise valid corridor in mid-air.
+    pub fn floor_point(&self, point: Vec3) -> Option<Vec3> {
+        let (m,p)=self.find(point)?;
+        let mesh=&self.meshes[m];
+        let poly=&mesh.polys[p];
+        let point=point-mesh.origin;
+        for j in 1..poly.count-1 {
+            let (a,b,c)=(poly.vertices[0],poly.vertices[j],poly.vertices[j+1]);
+            let (u,v,q)=(b-a,c-a,point-a);
+            let det=u.x*v.z-v.x*u.z;
+            if det.abs()<1e-8 {continue}
+            let (i,k)=((q.x*v.z-q.z*v.x)/det,(u.x*q.z-u.z*q.x)/det);
+            if i>=-1e-5 && k>=-1e-5 && i+k<=1.00001 {
+                return Some(mesh.origin+Vec3::new(point.x,a.y+i*u.y+k*v.y,point.z))
+            }
+        }
+        None
+    }
+
     /// Block or unblock the polygon under `point` (`sub_F4348`, the nav
     /// blockers of `sub_F44D0`); false when no polygon holds it.
     pub fn set_blocked(&mut self, point: Vec3, blocked: bool) -> bool {
@@ -244,8 +265,44 @@ impl Navigation {
     /// most 300 open nodes. `None` when either end is off the meshes or no
     /// path exists. Path smoothing is not reproduced.
     pub fn path(&self, start: Vec3, goal: Vec3) -> Option<Vec<Vec3>> {
-        let s = self.resolve(self.find(start)?)?;
-        let g = self.resolve(self.find(goal)?)?;
+        self.path_between(self.resolve(self.find(start)?)?, self.resolve(self.find(goal)?)?, start, goal)
+    }
+
+    /// Script movement uses the nearest admissible polygon, not just an XZ
+    /// containment test. 0x1a6588 validates the goal with 0.10m horizontal,
+    /// 2m vertical tolerance; 0x2aef88 can recover the start less than 1m
+    /// outside its current mesh. We only infer that start mesh when the goal
+    /// is on the same one; no straight-line fallback across unlinked islands.
+    pub fn scripted_path(&self, start:Vec3, goal:Vec3)->Option<Vec<Vec3>> {
+        if let Some(path)=self.path(start,goal){return Some(path)}
+        let project=|at:Vec3, max_xz:f32, only:Option<usize>|->Option<(PolyRef,Vec3)> {
+            let mut best=None::<(f32,PolyRef,Vec3)>;
+            for (m,mesh) in self.meshes.iter().enumerate() {
+                if only.is_some_and(|i|i!=m){continue}
+                for (i,poly) in mesh.polys.iter().enumerate(){
+                    if poly.flags & POLY_BLOCKED!=0{continue}
+                    for k in 0..poly.count {
+                        let v=mesh.origin+poly.vertices[k];let d=poly.vertices[(k+1)%poly.count]-poly.vertices[k];
+                        let t=at-v;let dz2=d.x*d.x+d.z*d.z;
+                        if dz2<1.0e-10{continue}
+                        let q=v+d*((t.x*d.x+t.z*d.z)/dz2).clamp(0.,1.);
+                        let r=q-at;let xz2=r.x*r.x+r.z*r.z;
+                        if xz2>=max_xz*max_xz || r.y.abs()>FIND_TOLERANCE{continue}
+                        let cost=xz2+r.y*r.y;
+                        if best.as_ref().is_none_or(|a|cost<a.0){best=Some((cost,(m,i),q));}
+                    }
+                }
+            }
+            best.map(|(_,poly,q)|(poly,q))
+        };
+        let (g,q)=self.find(goal).map(|g|(g,goal)).or_else(||project(goal,0.1,None))?;
+        // If its current polygon is known but disconnected, a script may
+        // need a separate traversal action. Do not invent a new connection.
+        let (s,p)=self.find(start).map(|s|(s,start)).or_else(||project(start,1.,Some(g.0)))?;
+        self.path_between(self.resolve(s)?,self.resolve(g)?,p,q)
+    }
+
+    fn path_between(&self,s:PolyRef,g:PolyRef,start:Vec3,goal:Vec3)->Option<Vec<Vec3>> {
         let mut node: HashMap<PolyRef, (Vec3, f32, Option<PolyRef>)> = HashMap::from([(s, (start, 0., None))]);
         let mut closed = std::collections::HashSet::new();
         let mut open = BinaryHeap::from([Open(start.distance(goal), 0, s)]);
@@ -317,7 +374,7 @@ pub struct Spline {
     /// Parent spawner name (`StringId`).
     pub parent: Option<u32>,
     pub flags: u32,
-    /// `{key, type, value}` properties.
+    /// `{key, type, value}` properties. String values (type 3) are stored as StringIds.
     pub properties: Vec<(u32, u32, u32)>,
     pub points: Vec<Vec3>,
     /// Cumulative segment end lengths.
@@ -327,6 +384,11 @@ pub struct Spline {
 }
 
 impl Spline {
+    pub(crate) fn fixed_pipe(&self) -> bool {
+        let tag = |key: &str, value: &str| self.properties.contains(&(crate::dc::sid(key), 3, crate::dc::sid(value)));
+        tag("type", "fixed-rope") && tag("sound-type", "pipe")
+    }
+
     pub fn closed(&self) -> bool {
         self.flags & 1 != 0
     }
@@ -391,7 +453,7 @@ impl Spline {
 
     /// Segment and parameter at arc distance `s` (`sub_35768`, `sub_33268`):
     /// closed splines wrap, open ones clamp.
-    fn locate(&self, s: f32) -> (usize, f32) {
+    pub(crate) fn locate(&self, s: f32) -> (usize, f32) {
         let length = self.length();
         let n = self.segments();
         if n == 0 || length <= 0. {
@@ -431,6 +493,20 @@ impl Spline {
     /// Arc distance of the closest sampled point to `point` (the native
     /// closest-point search, `sub_35DB8`, is not decoded).
     pub fn closest_distance(&self, point: Vec3) -> f32 {
+        if self.linear() {
+            let mut best = (f32::MAX, 0.);
+            for i in 0..self.segments() {
+                let start = self.points[i];
+                let span = self.points[(i + 1) % self.points.len()] - start;
+                let t = ((point - start).dot(span) / span.length_squared().max(1e-12)).clamp(0., 1.);
+                let d = (start + t * span).distance_squared(point);
+                if d < best.0 {
+                    let base = if i == 0 { 0. } else { self.cumulative[i - 1] };
+                    best = (d, base + span.length() * t);
+                }
+            }
+            return best.1;
+        }
         let steps = 64;
         let mut best = (f32::MAX, 0.);
         for i in 0..self.segments() {
@@ -472,7 +548,17 @@ pub fn splines(p: &Loaded, directory: &crate::package::Directory) -> Result<Vec<
             let props = p.u32(a + 0x10)? as usize;
             ensure!(props <= 256, "ND spline property count");
             let properties = match p.ptr(a + 0x14) {
-                Ok(base) => (0..props).map(|k| Ok((p.u32(base + 12 * k)?, p.u32(base + 12 * k + 4)?, p.u32(base + 12 * k + 8)?))).collect::<Result<Vec<_>>>()?,
+                Ok(base) => (0..props).map(|k| {
+                    let prop = base + 12 * k;
+                    let kind = p.u32(prop + 4)?;
+                    let value = if kind == 3 {
+                        let start = p.ptr(prop + 8)?;
+                        let bytes = p.data.get(start..).context("ND spline string address")?;
+                        let end = bytes.iter().position(|b| *b == 0).context("unterminated ND spline string")?;
+                        crate::dc::sid_bytes(&bytes[..end])
+                    } else { p.u32(prop + 8)? };
+                    Ok((p.u32(prop)?, kind, value))
+                }).collect::<Result<_>>()?,
                 Err(_) => Vec::new(),
             };
             let mut spline = Spline { id: p.u32(a)?, parent, flags: p.u32(a + 0xc)?, properties, points, cumulative: Vec::new(), arc: Vec::new() };
@@ -501,6 +587,24 @@ pub struct Cover {
     pub kind: u8,
     /// Usable by the player (`CornerNoPlayer` clear).
     pub player: bool,
+}
+
+/// 2AE090 maps the requested character radius to a grid-clearance class.
+pub fn npc_nav_clearance(radius: f32, grid: f32) -> Option<f32> {
+    if !radius.is_finite() || radius <= 0. || !grid.is_finite() || grid <= 0. { return None; }
+    // The PPU uses the stored single-precision table, not exact square roots.
+    const SIZES: [f32; 9] = [0., 1., 1.414, 2., 2.236, 2.828, 3.162, 3.606, 4.123];
+    let i = SIZES[1..].partition_point(|&threshold| radius / grid >= threshold);
+    Some(grid * SIZES[i] + (f64::from(grid) * 0.707105) as f32)
+}
+
+impl Cover {
+    /// Bound Navobj local -Z offset, used by 29B538 with 0 for ranking
+    /// and by 2CBAB0 with the actor's nav+124 for the actual path goal.
+    /// This is not a relocation of the render mesh, wall, or player edge.
+    pub fn npc_goal(self, clearance: f32) -> Vec3 {
+        self.position - self.direction * (0.1 + clearance)
+    }
 }
 
 /// Corner flags (`sub_62EC50` prints them): `CornerHandPlaced` 0x1,
@@ -550,6 +654,19 @@ mod tests {
         assert_eq!(cover(&corner(CORNER_PEEK_OVER)).unwrap().kind, 3);
         assert!(!cover(&corner(CORNER_PEEK_LEFT | CORNER_NO_PLAYER)).unwrap().player);
         assert!(cover(&corner(0x8000)).is_none());
+    }
+
+    #[test]
+    fn retail_npc_cover_ranks_and_paths_at_distinct_offsets() {
+        for (r,expected) in [(0.10,0.17677625),(0.25,0.42677623),(0.375,0.53027624),
+            (0.5,0.67677623),(0.75,0.88377625),(2.,1.2075263)] {
+            assert!((npc_nav_clearance(r,0.25).unwrap()-expected).abs()<1e-6);
+        }
+        let e=Edge { p0:Vec3::new(-99.44018,6.000259,52.77899),p1:Vec3::new(-99.44018,7.000259,52.77899),
+            n0:Vec3::new(4.768372e-7,0.,1.),n1:Vec3::Y,prev:None,next:None,flags:0x62 };
+        let c=cover(&e).unwrap();
+        assert!((c.npc_goal(0.).z-52.87899).abs()<1e-5);
+        assert!((c.npc_goal(npc_nav_clearance(0.375,0.25).unwrap()).z-53.409267).abs()<1e-5);
     }
 
     #[test]

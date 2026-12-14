@@ -62,6 +62,7 @@ fn xy(v: Option<&Value>, default: [f32; 2]) -> [f32; 2] {
 fn rgba(v: Option<&Value>) -> Option<[f32; 4]> {
     match v {
         Some(Value::Struct(s)) => Some(["r", "g", "b", "a"].map(|k| s.float(k).unwrap_or(0.) as f32)),
+        Some(Value::Floats(c)) if c.len() >= 4 => Some([c[0], c[1], c[2], c[3]]),
         _ => None,
     }
 }
@@ -265,6 +266,20 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
         out.metallic_factor = 0.;
     } else if lower.contains("unlit") {
         out.unlit = true;
+        if lower.contains("transparent") {
+            out.alpha_mode = AlphaMode::Blend;
+        }
+    } else if lower.contains("spritestudio") || lower.starts_with("sprites/") {
+        out.unlit = true;
+        out.double_sided = true;
+        out.alpha_mode = if lower.ends_with("/add")
+            || lower.ends_with("/add2")
+            || lower.contains("additive")
+        {
+            AlphaMode::Additive
+        } else {
+            AlphaMode::Blend
+        };
     } else if lower.contains("particles") || lower.contains("vfx") || lower.contains("vefects") {
         let tint = m.color("_TintColor").map(|c| [c[0] * 2., c[1] * 2., c[2] * 2., c[3] * 2.]).unwrap_or(color);
         out.base_color_factor = linear_color(tint);

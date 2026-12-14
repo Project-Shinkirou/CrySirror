@@ -1,66 +1,33 @@
 //! Native capture policy uses engine snapshots and immutable media leases.
 use super::*;
-use crysirror_core::{
-    image_processing::{ImageJob, ImageProcessState, ImageResource},
-    service::EngineQuery,
-};
-
-pub(super) struct SnapshotRaster {
-    paint: serde_json::Value,
-    phase: SnapshotRasterPhase,
-}
-
-enum SnapshotRasterPhase {
-    Pending(ImageJob),
-    Ready(std::sync::Arc<dyn ImageResource>),
-}
-
-impl QlieVm {
-    fn start_snapshot_raster(&mut self, h: &mut dyn HostServices, id: u32) -> Result<()> {
-        ensure!(
-            self.snapshot_rasters.len() < 64 && !self.snapshot_rasters.contains_key(&id),
-            "QLIE capture raster budget or repeated layer"
-        );
-        let layer: serde_json::Value =
-            serde_json::from_slice(&h.query_engine(self.client, EngineQuery::Layer(id))?)?;
-        let paint = layer["paint"].clone();
-        ensure!(paint["kind"] == "snapshot", "QLIE capture raster source changed");
-        let size = serde_json::from_value(paint["size"].clone())?;
-        let layers = paint["layers"].as_array().context("QLIE frozen layer specs")?;
-        let puts = layers.iter().map(|layer| json!({"op":"put","layer":layer})).collect::<Vec<_>>();
-        let job = h.begin_detached_layers_image(
-            self.client,
-            size,
-            [i32::MAX; 2],
-            &serde_json::to_vec(&puts)?,
-        )?;
-        self.snapshot_rasters.insert(id, SnapshotRaster {
-            paint,
-            phase: SnapshotRasterPhase::Pending(job),
-        });
-        Ok(())
+use crysirror_core::service::EngineQuery;
+/// Only `thread` participates in a single-thread scene capture.
+pub(super) fn single_thread_capture(thread: ThreadKind) -> [bool; 2] {
+    match thread {
+        ThreadKind::Game => [true, false],
+        ThreadKind::System => [false, true],
     }
-
+}
+impl QlieVm {
+    /// `threads` selects the visible roots feeding the capture: `[Game,
+    /// System]`. Object selection, media freezing and priority culling all
+    /// follow the same set, whatever thread drives the capture call.
     pub(super) fn capture_scene(
         &mut self,
         h: &mut dyn HostServices,
-        commands: Vec<serde_json::Value>,
+        mut commands: Vec<serde_json::Value>,
         priority: i32,
+        threads: [bool; 2],
     ) -> Result<bool> {
-        for raster in self.snapshot_rasters.values_mut() {
-            if let SnapshotRasterPhase::Pending(job) = &mut raster.phase {
-                match job.poll()? {
-                    ImageProcessState::Pending => return Ok(false),
-                    ImageProcessState::Failed(error) => bail!("QLIE snapshot raster: {error}"),
-                    ImageProcessState::Ready(image) => raster.phase = SnapshotRasterPhase::Ready(image),
-                }
-            }
-        }
+        let visible_thread = |thread: ThreadKind| match thread {
+            ThreadKind::Game => threads[0],
+            ThreadKind::System => threads[1],
+        };
         let mut sources = BTreeMap::new();
         for o in self
             .objects
             .values()
-            .filter(|o| o.thread == self.host_thread && o.visible && o.position[2] <= priority)
+            .filter(|o| visible_thread(o.thread) && o.visible && o.position[2] <= priority)
         {
             for media in o.embedded_media.values() {
                 let Some(frame) = h.media_frame(self.client, media.id)? else {
@@ -85,7 +52,7 @@ impl QlieVm {
         ensure!(sources.len() <= 64, "QLIE captured media budget");
         let mut paints = Vec::new();
         for o in self.objects.values().filter(|o| {
-            o.created && o.thread == self.host_thread && o.visible && o.position[2] <= priority
+            o.created && visible_thread(o.thread) && o.visible && o.position[2] <= priority
         }) {
             for id in &o.children {
                 let layer: serde_json::Value =
@@ -125,37 +92,21 @@ impl QlieVm {
             paint["asset"] = json!(frozen[&path].path.relative());
             rebound.insert(id, (paint, original));
         }
-        let mut stale = Vec::new();
-        let mut rasters = Vec::new();
-        for (&id, raster) in &self.snapshot_rasters {
-            let layer: serde_json::Value =
-                serde_json::from_slice(&h.query_engine(self.client, EngineQuery::Layer(id))?)?;
-            if layer["paint"] != raster.paint {
-                stale.push(id);
-                continue;
-            }
-            let SnapshotRasterPhase::Ready(resource) = &raster.phase else {
-                unreachable!("pending capture rasters yield before binding")
-            };
-            self.next_image = self.next_image.checked_add(1).context("QLIE capture raster id")?;
-            let image = h.publish_image_resource(self.client, self.next_image, resource.clone())?;
-            rebound.insert(id, (json!({"kind":"image","asset":image.path.relative()}), raster.paint.clone()));
-            rasters.push(image);
-        }
-        for stale in stale {
-            self.snapshot_rasters.remove(&stale);
-        }
         // QLIE multiplies object/state alpha into each draw, before blend
         // (5A7BA4), rather than isolating the whole object's composed screen.
         // Express that native capture policy with ordinary engine operations:
         // temporarily move inherited alpha from structural nodes to each
         // paint. Canvas still freezes/renders every actual paint.
         let mut tree = BTreeMap::<u32, serde_json::Value>::new();
-        let mut ids = vec![self.root_layer_for(self.host_thread)];
+        let mut ids = [ThreadKind::Game, ThreadKind::System]
+            .into_iter()
+            .filter(|thread| visible_thread(*thread))
+            .map(|thread| self.root_layer_for(thread))
+            .collect::<Vec<_>>();
         for o in self
             .objects
             .values()
-            .filter(|o| o.thread == self.host_thread && o.created)
+            .filter(|o| visible_thread(o.thread) && o.created)
         {
             ids.push(o.layer);
             ids.extend(o.children.iter().copied());
@@ -179,28 +130,36 @@ impl QlieVm {
             .values()
             .filter_map(|l| l["parent"].as_u64().map(|v| v as u32))
             .collect();
-        let mut opacity = BTreeMap::new();
-        let mut ancestry = Vec::new();
+        // Both thread roots may be requested before the first System frame.
+        // The engine returns null for an unpublished layer. Do not submit a
+        // copy from that root, but preserve every other canvas operation.
+        commands.retain(|command| {
+            if command["op"] != "copy_subtree" { return true; }
+            let source = command["source"].as_u64().and_then(|id| u32::try_from(id).ok());
+            !source.and_then(|id| tree.get(&id)).is_some_and(serde_json::Value::is_null)
+        });
         for (&id, layer) in &tree {
+            if layer.is_null() { continue; }
             let original = layer["opacity"]
                 .as_u64()
                 .context("QLIE capture layer alpha")?;
-            let mut parent = Some(id);
-            let mut effective = loop {
-                let Some(node) = parent else { break 255 };
-                if let Some(&calculated) = opacity.get(&node) {
-                    break calculated;
-                }
-                ensure!(ancestry.len() < tree.len(), "QLIE capture layer {id} has a parent cycle");
-                let ancestor = tree.get(&node).context("QLIE capture alpha parent")?;
-                ancestry.push((node, ancestor["opacity"].as_u64().context("QLIE ancestor alpha")?));
-                parent = ancestor["parent"].as_u64().map(|parent| parent as u32);
-            };
-            // Match the engine's root-to-leaf byte multiplication order.
-            while let Some((node, alpha)) = ancestry.pop() {
-                effective = effective * alpha / 255;
-                opacity.insert(node, effective);
+            let mut chain = Vec::new();
+            let mut parent = layer["parent"].as_u64();
+            while let Some(id) = parent {
+                ensure!(chain.len() < 30, "QLIE capture alpha ancestor budget");
+                let p = tree
+                    .get(&(id as u32))
+                    .context("QLIE capture alpha parent")?;
+                if p.is_null() { break; }
+                chain.push(p["opacity"].as_u64().context("QLIE ancestor alpha")?);
+                parent = p["parent"].as_u64();
             }
+            // Match the engine's root-to-leaf byte multiplication order.
+            let mut inherited = 255;
+            for p in chain.into_iter().rev() {
+                inherited = inherited * p / 255;
+            }
+            let effective = inherited * original / 255;
             if parents.contains(&id) {
                 // A structural node passes alpha to its leaves. When it also
                 // draws its own paint, that draw receives the same product
@@ -228,7 +187,7 @@ impl QlieVm {
         // Capture is below the native priority plane. Object selection is VM
         // policy; shared Layers/Canvas still own all sampling and composition.
         for o in self.objects.values().filter(|o| {
-            o.thread == self.host_thread
+            visible_thread(o.thread)
                 && o.created
                 && o.visible
                 && o.position[2] > priority
@@ -250,24 +209,14 @@ impl QlieVm {
             self.submit(h, json!({"layers":restore}))
         };
         let mut retired = Ok(());
-        for image in frozen.values().chain(&rasters) {
+        for image in frozen.values() {
             if let Err(e) = h.release_image_resource(self.client, image.path.relative()) {
                 retired = Err(e)
             }
         }
+        captured?;
         restored?;
         retired?;
-        if let Err(error) = captured {
-            if let Some(crysirror_core::Error::SnapshotRasterRequired(id)) =
-                error.downcast_ref::<crysirror_core::Error>()
-            {
-                self.start_snapshot_raster(h, *id)?;
-                return Ok(false);
-            }
-            self.snapshot_rasters.clear();
-            return Err(error);
-        }
-        self.snapshot_rasters.clear();
         Ok(true)
     }
 }

@@ -39,6 +39,7 @@ pub(crate) enum NumberFormatTarget {
 
 enum NumberPart<'a> {
     Ascii(&'a [u8]),
+    Text(&'a str),
     Symbol(usize),
     Literal(u8),
 }
@@ -61,6 +62,9 @@ impl NumberFormat {
         Self { strings: ["+", "-", ".", ",", "¤", ".", ",", "%", "‰", ".", ",", "NaN", "Infinity", "-Infinity"].iter().map(|s| s.encode_utf16().collect()).collect(),
             integers: [2, 1, 2, 0, 0, 2, 0, 0, 1], groups: [vec![3], vec![3], vec![3]],
             native_digits: (b'0'..=b'9').map(|n| vec![n as u16]).collect() }
+    }
+    pub(crate) fn parse_symbols(&self) -> Vec<String> {
+        self.strings.iter().map(|s| String::from_utf16_lossy(s)).collect()
     }
     pub(crate) fn standard_format(&self, format: &str) -> String {
         if format.len() == 1 {
@@ -154,6 +158,7 @@ impl Runtime {
         let mut measure = |part: NumberPart<'_>| -> Result<()> {
             let size = match part {
                 NumberPart::Ascii(bytes) => bytes.len(),
+                NumberPart::Text(text) => if utf8 { text.len() } else { text.encode_utf16().count() },
                 NumberPart::Literal(_) => 1,
                 NumberPart::Symbol(at) => {
                     if let Some(size) = symbol_lengths[at] { size }
@@ -174,7 +179,7 @@ impl Runtime {
             Ok(())
         };
         if let Some(profile) = profile { profile.visit_output(invariant, format, &mut measure)?; }
-        else { measure(NumberPart::Ascii(invariant.as_bytes()))?; }
+        else { measure(NumberPart::Text(invariant))?; }
         charge(self, count)?;
         if matches!(target, NumberFormatTarget::String) { self.heap.check_string_allocation(count)?; }
         if matches!(target, NumberFormatTarget::Span(capacity) if count > capacity) { return Ok(None); }
@@ -182,6 +187,8 @@ impl Runtime {
         let mut emit = |part: NumberPart<'_>| -> Result<()> {
             match part {
                 NumberPart::Ascii(bytes) => output.extend(bytes.iter().copied().map(u16::from)),
+                NumberPart::Text(text) if utf8 => output.extend(text.bytes().map(u16::from)),
+                NumberPart::Text(text) => output.extend(text.encode_utf16()),
                 NumberPart::Literal(byte) => output.push(u16::from(byte)),
                 NumberPart::Symbol(at) => {
                     let units = &profile.ok_or_else(|| invalid("numeric symbol profile"))?.strings[at];
@@ -199,7 +206,7 @@ impl Runtime {
             Ok(())
         };
         if let Some(profile) = profile { profile.visit_output(invariant, format, &mut emit)?; }
-        else { emit(NumberPart::Ascii(invariant.as_bytes()))?; }
+        else { emit(NumberPart::Text(invariant))?; }
         debug_assert_eq!(output.len(), count);
         Ok(Some(output))
     }
@@ -279,7 +286,18 @@ impl Runtime {
             .ok_or_else(||invalid("unbounded numeric output was truncated").into())
     }
     pub(crate) fn format_float_provider_output(&mut self,number:f64,single:bool,format:&str,provider:&Value,utf8:bool,target:NumberFormatTarget,charge:impl FnOnce(&mut Runtime,usize)->VmResult<()>)->VmResult<Option<Vec<u16>>>{
-        let profile=self.number_format_profile(provider)?;let standard=profile.standard_format(format);
+        let profile = self.number_format_profile(provider)?;
+        if number.is_finite() && crate::runtime::custom_format::is_custom(format) {
+            use crate::runtime::custom_format::{self, Decimal};
+            let [point, group, sign, percent] = [2, 3, 1, 7].map(|i| String::from_utf16_lossy(&profile.strings[i]));
+            let decimal = Decimal::from_f64(number, if single { 7 } else { 15 });
+            let text = custom_format::format(&decimal, format, (&point, &group, &sign, &percent));
+            return self.number_format_output(None, &text, format, utf8, target, |vm, count| {
+                vm.global_work(count)?;
+                charge(vm, count)
+            });
+        }
+        let standard = profile.standard_format(format);
         let invariant=numeric_types::format_float(number,single,&standard)?;
         self.number_format_output(Some(&profile),&invariant,format,utf8,target,|vm,count|{vm.global_work(count)?;charge(vm,count)})
     }

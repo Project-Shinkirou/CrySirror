@@ -5,7 +5,7 @@ use crysirror_core::image_processing::GlyphCoverageQuality;
 use crysirror_scene::layer::{
     GlyphOutline, GlyphOutlineKernel, GlyphShadow, LayerSpec, PositionedGlyph, PositionedGlyphStyle,
 };
-use crysirror_text::grid::{layout_cells_with_width, CellCursor, CellLayoutOptions};
+use crysirror_text::grid::{layout_cells_with_breaks, CellCursor, CellLayoutOptions};
 //5051A4 ->4FF2B4 builds the original sixteen face/style passes. The
 //eight radius-one neighbours plus four radius-two cardinals are exactly
 //the shared integer Disk2 kernel, rather than a square radius-two border.
@@ -21,6 +21,7 @@ pub(super) fn native_glyph_style(flags: i32, aa: i32, color: i32) -> Result<Posi
         underline:false,
         strikeout:false,
         bold: flags & 1 != 0,
+        italic: false,
         raster: match aa {
             0 => GlyphCoverageQuality::Binary { threshold: 128 },
             1 => GlyphCoverageQuality::Supersample { factor: 2 },
@@ -187,7 +188,7 @@ fn integer(a: &[Value], i: usize, default: i32) -> Result<i32> {
         .map(|v| v.unwrap_or(default))
 }
 fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()> {
-    let [width, size] = message.style.size;
+    let size = message.style.size[1];
     let options = CellLayoutOptions {
         bounds: [
             (message.area[2] - message.area[0] - message.margin[0] * 2).clamp(1, 32767),
@@ -197,7 +198,7 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
         spacing: message.style.pitch,
         half_width: true,
         half_spacing: false,
-        hanging: message.kinsoku_length.max(0).saturating_mul(width / 2),
+        hanging: message.kinsoku_length.max(0).saturating_mul(size / 2),
         forbidden_line_start: message.kinsoku_begin.clone(),
         indent_pairs: if message.indent_enabled {
             message
@@ -218,12 +219,11 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
     let mut remaining = text;
     while !remaining.is_empty() {
         let cursor = message.cursor.clone();
-        let layout = layout_cells_with_width(
+        let layout = layout_cells_with_breaks(
             remaining,
             &options,
             &mut message.cursor,
             &message.kinsoku_end,
-            width,
         )
         .with_context(|| format!("QLIE message layout {remaining:?} at {cursor:?}"))?;
         for glyph in layout.glyphs {
@@ -256,9 +256,7 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
         }
         remaining = &remaining[layout.consumed..];
         if !remaining.is_empty() {
-            if !message.auto_scroll {
-                break;
-            }
+            ensure!(message.auto_scroll, "QLIE message text area overflow");
             let shift = (size + message.style.pitch[1]).max(1);
             for g in &mut message.glyphs {
                 g.baseline[1] -= shift as f32;
@@ -269,33 +267,6 @@ fn glyphs(h: &dyn HostServices, message: &mut Message, text: &str) -> Result<()>
     ensure!(message.glyphs.len() <= 65536, "QLIE message glyph budget");
     Ok(())
 }
-fn inline_tag(source: &str) -> Option<(&str, &str)> {
-    let mut quoted = false;
-    let mut brackets = 0;
-    for (index, character) in source.char_indices() {
-        match character {
-            '"' => quoted = !quoted,
-            '[' if !quoted => brackets += 1,
-            ']' if !quoted && brackets == 0 => {
-                return Some((&source[..index], &source[index + 1..]));
-            }
-            ']' if !quoted => brackets -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-#[test]
-fn inline_tag_keeps_quoted_and_nested_brackets() {
-    assert_eq!(
-        inline_tag("pc,\"中文 [名称]\",50]正文"),
-        Some(("pc,\"中文 [名称]\",50", "正文"))
-    );
-    assert_eq!(inline_tag("i,value[0]]text"), Some(("i,value[0]", "text")));
-    assert_eq!(inline_tag("literal opening bracket"), None);
-}
-
 fn markup(
     h: &dyn HostServices,
     message: &mut Message,
@@ -304,7 +275,7 @@ fn markup(
 ) -> Result<()> {
     let mut rest = text;
     while let Some((prefix, after_open)) = rest.split_once('[') {
-        let Some((body, after_tag)) = inline_tag(after_open) else {
+        let Some((body, after_tag)) = after_open.split_once(']') else {
             break;
         };
         glyphs(h, message, prefix)?;

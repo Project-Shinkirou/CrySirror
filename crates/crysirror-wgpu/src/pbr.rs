@@ -17,6 +17,9 @@ use glam::{Mat4, Vec3};
 use std::{collections::HashMap, sync::Arc};
 use wgpu::util::DeviceExt;
 
+#[path = "hdr_probe.rs"]
+mod hdr_probe;
+mod model_images;
 pub(crate) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CASCADES: usize = 4;
@@ -24,6 +27,39 @@ const PREFILTER_W: u32 = 1024;
 const PREFILTER_MIPS: u32 = 7;
 const BLOOM_LEVELS: usize = 6;
 const OBJECT_STRIDE: u64 = 256;
+
+/// Rigid built-in shadow vertex position is exactly cascade * model * position.
+/// Test only the four side planes in light space (never the camera frustum):
+/// off-camera geometry can still shadow visible receivers.  Compare intervals
+/// rather than corners so a caster surrounding the volume is kept.
+fn rigid_shadow_xy_visible(clip: Mat4, bounds: (Vec3, Vec3)) -> bool {
+    let (lo, hi) = bounds;
+    if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all() { return true; }
+    let center = clip * ((lo + hi) * 0.5).extend(1.0);
+    let half = (hi - lo) * 0.5;
+    let extent = clip.x_axis.abs() * half.x + clip.y_axis.abs() * half.y + clip.z_axis.abs() * half.z;
+    if !center.is_finite() || !extent.is_finite() { return true; }
+    // Projective coordinates aren't used by our directional cascades. If a
+    // non-affine transform ever reaches this path, don't cull it.
+    if extent.w != 0.0 || (center.w - 1.0).abs() > 1e-5 { return true; }
+    let margin = 1e-4 * (1.0 + extent.x.max(extent.y));
+    center.x.abs() <= 1.0 + extent.x + margin && center.y.abs() <= 1.0 + extent.y + margin
+}
+
+#[cfg(test)]
+#[test]
+fn rigid_shadow_xy_rejects_only_wholly_outside_affine_casters() {
+    let b = (Vec3::splat(-0.5), Vec3::splat(0.5));
+    let t = |x,y,z| Mat4::from_translation(Vec3::new(x,y,z));
+    assert!(rigid_shadow_xy_visible(t(1.5,0.,2000.),b));
+    assert!(!rigid_shadow_xy_visible(t(1.51,0.,0.),b));
+    assert!(!rigid_shadow_xy_visible(t(0.,-1.51,0.),b));
+    assert!(rigid_shadow_xy_visible(t(1.6,0.,0.) * Mat4::from_rotation_z(0.79),b));
+    assert!(rigid_shadow_xy_visible(Mat4::IDENTITY,(Vec3::splat(-9.),Vec3::splat(9.))));
+    assert!(rigid_shadow_xy_visible(t(3.,0.,0.),(Vec3::NAN,b.1)));
+    assert!(rigid_shadow_xy_visible(Mat4::perspective_rh(1.,1.,0.1,100.),b));
+}
+
 
 struct VfxResident {
     generation: u64,
@@ -34,6 +70,7 @@ struct VfxResident {
 
 fn vfx_draw_metadata(g: &crysirror_vfx::GpuEmitterFrame) -> crysirror_vfx::EmitterFrame {
     crysirror_vfx::EmitterFrame {
+        draw_stage:g.emitter.spec.draw_stage,root_priority:g.emitter.spec.root_priority,
         screen:None,screen_uvs:None,
         key: g.key,
         system_key: g.system_key,
@@ -219,6 +256,17 @@ struct FrameUniform {
     toon_dir: [f32; 4],
     toon_color: [f32; 4],
     baked_lighting: [f32; 4],
+    planar_vp: [[f32;4];4],
+    planar_clip: [f32;4],
+    planar_mode: [f32;4],
+    material_directional_radiance: [f32;4],
+    fog_noise: [f32;4],
+    snow_rim:[f32;4],
+    snow_scatter:[f32;4],
+    snow_angles:[f32;4],
+    raster_inverse:[[f32;4];4],
+    reduced_fog:[f32;4],
+    post_fog_bank:[[f32;4];6],
 }
 /// Byte offset of the irradiance probes in the shadow-data buffer
 /// (after 64 tile matrices and the virtual shadow page table).
@@ -230,6 +278,7 @@ const GI_PROBE_BYTES: u64 = 64;
 const GI_VIS_OFFSET: u64 = GI_OFFSET
     + GI_PROBE_BYTES * crysirror_scene::components::IrradianceVolumeSpec::MAX_PROBES as u64;
 const GI_VIS_BYTES: u64 = 512;
+const UV_MASK_OFFSET:u64=GI_VIS_OFFSET+GI_VIS_BYTES*crysirror_scene::components::IrradianceVolumeSpec::MAX_PROBES as u64;
 /// Probes seeing more back faces than this fraction are inside geometry.
 const GI_BACKFACE_LIMIT: f32 = 0.25;
 #[repr(C)]
@@ -526,6 +575,7 @@ struct MaterialUniform {
     /// a 1 when the layer's textures are bound).
     liquid_tiling: [f32; 4],
     liquid_color: [f32; 4],
+    indirect: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -545,6 +595,8 @@ struct ObjectUniform {
     uv: [f32; 4],
     /// Liquid levels of the four regions (`AnimationState::liquid_levels`).
     liquid: [f32; 4],
+    // Last 16 bytes of the existing 256-byte object stride; unobserved in production.
+    diagnostic: [u32; 4],
 }
 
 struct GpuPrim {
@@ -747,7 +799,7 @@ struct GpuModel {
     /// Whether static primitives were given cluster DAGs at load.
     lod_built: bool,
     materials: Vec<GpuMaterial>,
-    _textures: Vec<wgpu::Texture>,
+    _textures: Vec<Arc<wgpu::Texture>>,
     /// Views of `_textures`, for materials derived from the model's.
     views: Vec<wgpu::TextureView>,
 }
@@ -758,6 +810,12 @@ struct GpuEnv {
     sh: [[f32; 4]; 9],
     _textures: [wgpu::Texture; 2],
 }
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FogPatternUniform {
+    inverse_vp:[[f32;4];4], view:[[f32;4];4],
+    eye:[f32;4], far_scale:[f32;4], near_scale:[f32;4], far_offset:[f32;4], near_offset:[f32;4],
+}
 struct Targets {
     size: [u32; 2],
     msaa_color: Option<wgpu::TextureView>,
@@ -765,6 +823,7 @@ struct Targets {
     resolved: wgpu::TextureView,
     composite: wgpu::TextureView,
     pre_depth: wgpu::TextureView,
+    dof_targets: Option<[wgpu::TextureView; 2]>,
     transparency_depth: Option<wgpu::TextureView>,
     normal: wgpu::TextureView,
     rt_ao: Option<wgpu::TextureView>,
@@ -778,6 +837,12 @@ struct Targets {
     ssr: wgpu::TextureView,
     pixel_gi: wgpu::TextureView,
     lighting_array: wgpu::TextureView,
+    screen_surface: Option<wgpu::TextureView>,
+    reduced_particles:Option<(wgpu::TextureView,wgpu::TextureView)>,
+    normal_read: wgpu::TextureView,
+    lighting_no_planar: wgpu::TextureView,
+    planar_color: Option<wgpu::TextureView>,
+    fog_pattern: Option<wgpu::TextureView>,
     prev_hdr: wgpu::TextureView,
     prev_valid: bool,
 }
@@ -826,7 +891,11 @@ pub struct PbrRenderer {
     gi: GiGpu,
     local_shadows: LocalShadows,
     pipelines: SurfacePipelines,
+    screen_surface_pipe: wgpu::RenderPipeline,
+    reduced_pipes:Option<(wgpu::RenderPipeline,crate::vfx_reduced::HalfParticleDepth,crate::vfx_reduced::ReducedParticleComposite)>,
     custom_pipelines: HashMap<String, SurfacePipelines>,
+    programs: crate::program::ProgramRenderer,
+    program_errors: std::collections::HashSet<String>,
     gpu: Arc<Gpu>,
     frame_bgl: wgpu::BindGroupLayout,
     /// `Geometry::Lines`: depth-tested and overlay pipelines.
@@ -851,8 +920,13 @@ pub struct PbrRenderer {
     /// Per-draw morphed vertex buffers keyed by draw key: (weights hash, buffer, vertex count).
     morph_buffers: HashMap<u64, (u64, wgpu::Buffer, usize)>,
     ssao_bgl: wgpu::BindGroupLayout,
+    fog_pattern_bgl:wgpu::BindGroupLayout,
+    fog_pattern_pipe:wgpu::RenderPipeline,
+    fog_pattern_image:Option<(u32,String,wgpu::TextureView)> ,
     blur_bgl: wgpu::BindGroupLayout,
     taa_bgl: wgpu::BindGroupLayout,
+    dof_bgl: wgpu::BindGroupLayout,
+    dof_pipes: [wgpu::RenderPipeline; 2],
     ssao_pipe: wgpu::RenderPipeline,
     ssr_bgl: wgpu::BindGroupLayout,
     ssr_pipe: wgpu::RenderPipeline,
@@ -876,6 +950,10 @@ pub struct PbrRenderer {
     env_sampler: wgpu::Sampler,
     material_sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
+    projected_normal_words: Vec<u32>,
+    projected_normal_revision: u64,
+    projected_normal_field: Option<Arc<crysirror_scene::surface_print::ProjectedNormals>>,
+    drawable_uv_mask:Option<Arc<Vec<u32>>>,
     frame_buf: wgpu::Buffer,
     post_buf: wgpu::Buffer,
     object_buf: wgpu::Buffer,
@@ -886,6 +964,7 @@ pub struct PbrRenderer {
     defaults: [wgpu::TextureView; 4],
     _owned: Vec<wgpu::Texture>,
     models: HashMap<String, GpuModel>,
+    model_textures: model_images::Images,
     env: Option<GpuEnv>,
     targets: Option<Targets>,
     scene: Option<PbrScene>,
@@ -954,8 +1033,8 @@ fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 }
 /// `_AUX` stream of `vs_aux` (location 6).
 fn aux_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![6 => Float32x4];
-    wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS }
+    const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![6 => Float32x4, 7 => Float32];
+    wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS }
 }
 fn skin_layout() -> wgpu::VertexBufferLayout<'static> {
     const ATTRS: [wgpu::VertexAttribute; 2] =
@@ -1124,6 +1203,8 @@ struct SurfacePipelines {
     opaque_double: wgpu::RenderPipeline,
     opaque_skin: wgpu::RenderPipeline,
     opaque_skin_double: wgpu::RenderPipeline,
+    opaque_skin_aux: wgpu::RenderPipeline,
+    opaque_skin_aux_double: wgpu::RenderPipeline,
     /// Static primitives with an `_AUX` stream (`vs_aux`).
     opaque_aux: wgpu::RenderPipeline,
     opaque_aux_double: wgpu::RenderPipeline,
@@ -1152,18 +1233,18 @@ impl SurfacePipelines {
         cull: Option<wgpu::Face>, skinned: bool, alpha: AlphaMode, depth_write: bool, geometry: bool, authored: bool, samples: u32) -> wgpu::RenderPipeline {
         Self::forward_pipeline_streams(d, layout, module, cull, skinned, false, alpha, depth_write, geometry, authored, samples)
     }
-    /// `aux`: static primitives with an `_AUX` stream (`vs_aux`, buffer 1).
+    /// The optional auxiliary stream follows packed vertex and optional skin streams.
     fn forward_pipeline_streams(d: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule,
         cull: Option<wgpu::Face>, skinned: bool, aux: bool, alpha: AlphaMode, depth_write: bool, geometry: bool, authored: bool, samples: u32) -> wgpu::RenderPipeline {
-        let buffers = [Some(vertex_layout()), Some(if aux { aux_layout() } else { skin_layout() })];
+        let buffers = [Some(vertex_layout()), Some(if skinned { skin_layout() } else { aux_layout() }), Some(aux_layout())];
         d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             cache: None,
             label: Some("pbr forward"),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some(if skinned { "vs_skinned" } else if aux { "vs_aux" } else { "vs_main" }),
-                buffers: &buffers[..if skinned || aux { 2 } else { 1 }],
+                entry_point: Some(if skinned && aux { "vs_skinned_aux" } else if skinned { "vs_skinned" } else if aux { "vs_aux" } else { "vs_main" }),
+                buffers: &buffers[..1 + usize::from(skinned) + usize::from(aux)],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1294,6 +1375,8 @@ impl SurfacePipelines {
         let opaque_double = opaque_pipeline(None, false, AlphaMode::Opaque, true, true, false);
         let opaque_skin = opaque_pipeline(Some(wgpu::Face::Back), true, AlphaMode::Opaque, true, true, false);
         let opaque_skin_double = opaque_pipeline(None, true, AlphaMode::Opaque, true, true, false);
+        let opaque_skin_aux = Self::forward_pipeline_streams(d, &main_layout, &pbr_sh, Some(wgpu::Face::Back), true, true, AlphaMode::Opaque, true, true, false, samples);
+        let opaque_skin_aux_double = Self::forward_pipeline_streams(d, &main_layout, &pbr_sh, None, true, true, AlphaMode::Opaque, true, true, false, samples);
         let opaque_aux = Self::forward_pipeline_streams(d, &main_layout, &pbr_sh, Some(wgpu::Face::Back), false, true, AlphaMode::Opaque, true, true, false, samples);
         let opaque_aux_double = Self::forward_pipeline_streams(d, &main_layout, &pbr_sh, None, false, true, AlphaMode::Opaque, true, true, false, samples);
         let mut transparent = Vec::new();
@@ -1397,6 +1480,8 @@ impl SurfacePipelines {
             opaque_double,
             opaque_skin,
             opaque_skin_double,
+            opaque_skin_aux,
+            opaque_skin_aux_double,
             opaque_aux,
             opaque_aux_double,
             prepass,
@@ -1486,9 +1571,7 @@ impl LocalShadows {
         let matrices = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("local shadow matrices"),
             // Local tile matrices, then the virtual shadow page table (ADR 0027).
-            size: GI_VIS_OFFSET
-                + GI_VIS_BYTES
-                    * crysirror_scene::components::IrradianceVolumeSpec::MAX_PROBES as u64,
+            size: UV_MASK_OFFSET+4096,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -1829,7 +1912,7 @@ impl PbrRenderer {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::R32Float,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                        | wgpu::TextureUsages::TEXTURE_BINDING | hdr_probe::copy_usage(),
                     view_formats: &[],
                 });
                 let v = t.create_view(&Default::default());
@@ -1877,6 +1960,17 @@ impl PbrRenderer {
                 unfiltered(4),
             ],
         });
+        let dof_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{
+            label:Some("camera depth of field"),
+            entries:&[uniform_entry(0,frag,false),unfiltered(1),depth_tex(2),unfiltered(3)],
+        });
+        let dof_sh=shader(d,"depth of field",format!("{fs}\n{}",crysirror_shaders::wgsl::DOF));
+        let dof_pipes=["fs_horizontal","fs_vertical"].map(|name|fullscreen("depth of field",&dof_sh,name,&dof_bgl,HDR,None));
+        let fog_pattern_bgl=d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{
+            label:Some("fog pattern"),entries:&[uniform_entry(0,frag,false),depth_tex(1),float_tex(2),sampler_entry(3,wgpu::SamplerBindingType::Filtering)]
+        });
+        let fog_sh=shader(d,"fog pattern",format!("{fs}\n{}",include_str!("../../crysirror-shaders/wgsl/fog_pattern.wgsl")));
+        let fog_pattern_pipe=fullscreen("fog pattern",&fog_sh,"fs_fog",&fog_pattern_bgl,HDR,None);
         let ao_format = wgpu::TextureFormat::Rgba8Unorm;
         let ssao_pipe = fullscreen("ssao", &ssao_sh, "fs_ssao", &ssao_bgl, ao_format, None);
         let blur_pipe = fullscreen("ssao blur", &ssao_sh, "fs_blur", &blur_bgl, ao_format, None);
@@ -1936,7 +2030,7 @@ impl PbrRenderer {
         let cascade_bufs: Vec<wgpu::Buffer> = (0..CASCADES)
             .map(|_| uniform("cascade light", std::mem::size_of::<ShadowUniform>() as u64))
             .collect();
-        let post_buf = uniform("post", 96);
+        let post_buf = uniform("post", 112);
         let object_capacity = 256;
         let object_buf = uniform("pbr objects", OBJECT_STRIDE * object_capacity);
         let particles = crate::particles::Particles::new(d, HDR, samples)?;
@@ -2057,6 +2151,14 @@ impl PbrRenderer {
             None,
             samples,
         )?;
+        let screen_layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("shared surface lighting"),
+            bind_group_layouts:&[Some(&frame_bgl)],immediate_size:0});
+        let screen_surface_pipe=d.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+            label:Some("shared surface lighting"),layout:Some(&screen_layout),cache:None,
+            vertex:wgpu::VertexState{module:&pipelines.forward_module,entry_point:Some("vs_screen_light"),buffers:&[],compilation_options:Default::default()},
+            fragment:Some(wgpu::FragmentState{module:&pipelines.forward_module,entry_point:Some("fs_screen_light"),targets:&[Some(HDR.into())],compilation_options:Default::default()}),
+            primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview_mask:None,
+        });
         let lines_pipe = line_pipelines(d, &frame_bgl);
         Ok(Self {
             quality,
@@ -2094,6 +2196,8 @@ impl PbrRenderer {
             local_shadows: LocalShadows::new(d, &shadow_bgl),
             pipelines,
             custom_pipelines: HashMap::new(),
+            programs: Default::default(),
+            program_errors: Default::default(),
             gpu,
             line_pipelines: lines_pipe,
             frame_bgl,
@@ -2111,10 +2215,10 @@ impl PbrRenderer {
             bound_clips: HashMap::new(),
             spring_states: HashMap::new(),
             morph_buffers: HashMap::new(),
-            ssao_bgl,
+            ssao_bgl, fog_pattern_bgl, fog_pattern_pipe, fog_pattern_image:None,
             blur_bgl,
-            taa_bgl,
-            ssao_pipe,
+            taa_bgl, dof_bgl, dof_pipes,
+            ssao_pipe, screen_surface_pipe, reduced_pipes:None,
             ssr_bgl,
             ssr_pipe,
             blur_pipe,
@@ -2136,6 +2240,10 @@ impl PbrRenderer {
             env_sampler,
             material_sampler,
             shadow_sampler,
+            projected_normal_words: Vec::new(),
+            projected_normal_revision: 0,
+            projected_normal_field: None,
+            drawable_uv_mask:None,
             frame_buf,
             photo_alpha: false,
             post_buf,
@@ -2147,6 +2255,7 @@ impl PbrRenderer {
             defaults,
             _owned: owned,
             models: HashMap::new(),
+            model_textures: model_images::Images::default(),
             env: None,
             targets: None,
             scene: None,
@@ -2177,7 +2286,7 @@ impl PbrRenderer {
             ],
         })
     }
-    fn upload_rgba(
+    pub(crate) fn upload_rgba(
         gpu: &Gpu,
         w: u32,
         h: u32,
@@ -2254,7 +2363,9 @@ impl PbrRenderer {
     pub fn set_scene(&mut self, scene: Option<PbrScene>) {
         if scene.is_none() {
             self.gpu_particles.clear();
+            self.fog_pattern_image=None;
             self.models.clear();
+            self.model_textures.clear();
             self.overrides.clear();
             if let Some(rt) = &mut self.hardware_rt {
                 rt.clear();
@@ -2449,6 +2560,11 @@ impl PbrRenderer {
     pub fn live_particles(&self) -> usize {
         self.particles.live()
     }
+    /// Program draws of the last prepared frame and the distinct errors of
+    /// programs that could not be drawn.
+    pub fn program_stats(&self) -> serde_json::Value {
+        serde_json::json!({"draws": self.programs.draw_count(), "errors": self.program_errors.iter().collect::<Vec<_>>()})
+    }
     pub fn vfx_stats(&self) -> serde_json::Value {
         serde_json::json!({"render":self.particles.stats(),"gpu_simulations":self.gpu_particles.values().map(|r|r.sim.stats()).collect::<Vec<_>>(),"resident_gpu_simulation_bytes":self.gpu_particles.values().map(|r|r.sim.draw_particles().size()+r.sim.draw_indices().size()+r.sim.draw_indirect().size()).sum::<u64>(),"live_gpu_particles":null})
     }
@@ -2565,6 +2681,7 @@ impl PbrRenderer {
             },
             toon: m.toon.as_ref().map_or([0.; 4], |t| t.shadow_rim),
             toon_light: m.toon.as_ref().map_or([0.; 4], |t| t.shadow_light),
+            indirect: [m.indirect_light_scale,if m.uv_mask_diffuse.is_some(){1.}else{0.},m.uv_mask_diffuse.unwrap_or(1.),0.],
             liquid_tiling: m.toon.as_ref().map_or([1., 1., 0., 0.], |t| t.liquid_tiling),
             liquid_color: m.toon.as_ref().map_or([0.; 4], |t| [t.liquid_color[0], t.liquid_color[1], t.liquid_color[2], if t.liquid_blobs.is_some() && t.liquid_regions.is_some() { 1. } else { 0. }]),
             raster: [m.raster_queue.map_or(0., |q| if q.cull_front { 1. } else if !m.double_sided { 2. } else { 0. }), if m.toon.as_ref().is_some_and(|t| t.outline_texture.is_some()) { 1. } else { 0. }, if m.alpha_mode.transparent() { m.blend_alpha_test } else { 0. }, if m.tone_mapped { 0. } else { 1. }],
@@ -2672,10 +2789,13 @@ impl PbrRenderer {
             });
         GpuPrim {
             lod,
-            aux: p.aux.as_ref().filter(|a| p.skin_attrs.is_none() && a.len() == p.vertices.len()).map(|a| {
+            aux: p.aux.as_ref().filter(|a| a.len() == p.vertices.len()).map(|a| {
+                // A negative visibility marks legacy assets without the separate attribute.
+                let stream: Vec<[f32;5]> = a.iter().enumerate().map(|(i, v)|
+                    [v[0],v[1],v[2],v[3],p.baked_sun.as_ref().map_or(-1.,|s| s[i].clamp(0.,1.))]).collect();
                 d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("pbr aux"),
-                    contents: bytemuck::cast_slice(a.as_slice()),
+                    contents: bytemuck::cast_slice(stream.as_slice()),
                     usage: wgpu::BufferUsages::VERTEX,
                 })
             }),
@@ -2907,9 +3027,30 @@ impl PbrRenderer {
         {
             return Ok(true);
         }
-        let Some(model) = assets.model_for(ClientId(client), asset)? else {
+        let Some(mut model) = assets.model_for(ClientId(client), asset)? else {
             return Ok(false);
         };
+        // Optional provenance for draw picking. Keep the small glTF descriptor
+        // only: never copy buffers or embedded texture data into the trace.
+        if let Some(dir)=hdr_probe::model_descriptor_dir() {
+            if let Some(file)=std::path::Path::new(asset).file_name() {
+                let out=dir.join(file).with_extension("json");
+                if !out.exists() {
+                    if let Ok(b)=assets.read_for(ClientId(client),asset) {
+                        if b.get(..4)==Some(b"glTF") && b.get(16..20)==Some(b"JSON") {
+                            if let Some(n)=b.get(12..16).and_then(|v|v.try_into().ok()).map(u32::from_le_bytes) {
+                                if let Some(j)=20usize.checked_add(n as usize).and_then(|e|b.get(20..e)) {
+                                    if let Ok(v)=serde_json::from_slice::<serde_json::Value>(j) {
+                                        let slim=serde_json::json!({"meshes":v["meshes"],"nodes":v["nodes"],"materials":v["materials"]});
+                                        if let Ok(data)=serde_json::to_vec(&slim) {let _=std::fs::write(out,data);}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let shader_keys = model
             .materials
             .iter()
@@ -2917,10 +3058,16 @@ impl PbrRenderer {
             .collect::<Result<Vec<_>>>()?;
         let mut textures = Vec::new();
         let mut views = Vec::new();
-        for img in &model.images {
-            let (t, v) = Self::upload_rgba(&self.gpu, img.width, img.height, &img.levels, img.srgb);
-            textures.push(t);
-            views.push(v);
+        let sources = assets.take_generated_upload(ClientId(client), asset, &model);
+        for (index, img) in model.images.iter().enumerate() {
+            let source = sources.as_ref().map(|list| &list[index]);
+            let (texture, view) = self.model_textures.upload(&self.gpu, img, source);
+            textures.push(texture);
+            views.push(view);
+        }
+        if sources.is_some() && let Some(owned) = Arc::get_mut(&mut model) {
+            // Posing uses nodes and geometry. Materials index the GPU views.
+            owned.images.clear();
         }
         let materials = model
             .materials
@@ -3039,7 +3186,7 @@ impl PbrRenderer {
                 }),
                 meshes: vec![vec![gp]],
                 materials: vec![mat],
-                _textures: vec![tex],
+                _textures: vec![Arc::new(tex)],
                 views: vec![view],
             },
         );
@@ -3152,8 +3299,8 @@ impl PbrRenderer {
         Ok(())
     }
 
-    fn ensure_targets(&mut self, size: [u32; 2]) {
-        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+    fn ensure_targets(&mut self, size: [u32; 2], planar:bool, fog_pattern:bool,shared:bool) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size && t.planar_color.is_some()==planar && t.fog_pattern.is_some()==fog_pattern && t.screen_surface.is_some()==shared) {
             return;
         }
         let d = &self.gpu.device;
@@ -3175,7 +3322,7 @@ impl PbrRenderer {
             .create_view(&Default::default())
         };
         let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let rs = ra | wgpu::TextureUsages::TEXTURE_BINDING;
+        let rs = ra | wgpu::TextureUsages::TEXTURE_BINDING | hdr_probe::copy_usage();
         let mut bloom = Vec::new();
         let mut s = size;
         for _ in 0..BLOOM_LEVELS {
@@ -3190,7 +3337,7 @@ impl PbrRenderer {
             size: wgpu::Extent3d {
                 width: size[0],
                 height: size[1],
-                depth_or_array_layers: 2,
+                depth_or_array_layers: 3 + u32::from(planar) + u32::from(fog_pattern) + u32::from(shared),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -3221,9 +3368,12 @@ impl PbrRenderer {
             msaa_depth: mk("depth msaa", size, DEPTH, self.quality.samples, ra),
             resolved: mk("hdr resolved", size, HDR, 1, rs),
             composite: mk("HDR transparency composite", size, HDR, 1, rs),
+            dof_targets: None, reduced_particles:None,
             pre_depth: mk("prepass depth", size, DEPTH, 1, rs | wgpu::TextureUsages::COPY_SRC),
             transparency_depth: None,
-            normal: mk("view normals", size, HDR, 1, rs),
+            // Reuse the allocation of the pre-existing normal attachment as the
+            // last sampled layer. No extra surface, binding, or copy at 720p.
+            normal: lighting_layer(2+u32::from(planar)+u32::from(fog_pattern)),
             rt_ao: self.hardware_rt.as_ref().map(|_| {
                 mk(
                     "hardware RT AO/visibility",
@@ -3250,6 +3400,16 @@ impl PbrRenderer {
             bloom,
             ssr: lighting_layer(0),
             pixel_gi: lighting_layer(1),
+            lighting_no_planar:lighting.create_view(&wgpu::TextureViewDescriptor {
+                dimension:Some(wgpu::TextureViewDimension::D2Array),array_layer_count:Some(2),..Default::default()
+            }),
+            planar_color:planar.then(||lighting_layer(2)),
+            fog_pattern:fog_pattern.then(||lighting_layer(2+u32::from(planar))),
+            screen_surface:shared.then(||lighting_layer(3+u32::from(planar)+u32::from(fog_pattern))),
+            normal_read:lighting.create_view(&wgpu::TextureViewDescriptor{
+                dimension:Some(wgpu::TextureViewDimension::D2Array),base_array_layer:2+u32::from(planar)+u32::from(fog_pattern),
+                array_layer_count:Some(1),..Default::default()
+            }),
             lighting_array,
             prev_hdr: mk("previous HDR frame", size, HDR, 1, rs),
             prev_valid: false,
@@ -3281,6 +3441,23 @@ impl PbrRenderer {
             self.vfx_epoch = scene.vfx_epoch;
         }
         let env = scene.environment.clone();
+        if match (&self.drawable_uv_mask,&env.drawable_uv_mask){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true}{
+            let blank=[0u32;1024];
+            let pix=env.drawable_uv_mask.as_ref().map_or(blank.as_slice(),|m|m.as_slice());
+            self.gpu.queue.write_buffer(&self.local_shadows.matrices,UV_MASK_OFFSET,bytemuck::cast_slice(pix));
+            self.drawable_uv_mask=env.drawable_uv_mask.clone();
+        }
+        let field_changed = match (&self.projected_normal_field, &env.projected_normals) {
+            (Some(a),Some(b)) => !Arc::ptr_eq(a,b),
+            (None,None) => false,
+            _ => true,
+        };
+        if field_changed {
+            self.projected_normal_words=env.projected_normals.as_deref().map_or_else(Vec::new, |f| f.gpu_words());
+            self.projected_normal_revision=self.projected_normal_revision.wrapping_add(1);
+            self.projected_normal_field = env.projected_normals.clone();
+        }
+
         self.load_env(
             assets,
             scene.environment_client,
@@ -3301,6 +3478,7 @@ impl PbrRenderer {
             })
             .collect();
         self.models.retain(|key, _| active_models.contains(key));
+        self.model_textures.prune();
         let mut ready_models = std::collections::HashSet::new();
         for inst in &scene.instances {
             match &inst.drawable {
@@ -3313,7 +3491,13 @@ impl PbrRenderer {
                 PbrDrawable::Terrain { client, spec } => {
                     self.load_terrain(assets, *client, spec)?
                 }
-                PbrDrawable::Triangles { .. } | PbrDrawable::Lines { .. } => {}
+                PbrDrawable::Triangles { .. } | PbrDrawable::Lines { .. } | PbrDrawable::Program { .. } => {}
+            }
+        }
+        if self.programs.surface_frame.is_none(){self.programs.surface_frame=Some(self.frame_bgl.clone());}
+        for error in self.programs.prepare(&self.gpu, assets, &scene, self.quality.samples)? {
+            if self.program_errors.len() < 256 {
+                self.program_errors.insert(error);
             }
         }
         let models_complete = scene
@@ -3350,6 +3534,7 @@ impl PbrRenderer {
         });
         let mut pose_keys = Vec::new();
         let mut pose_requests: Vec<crysirror_asset::anim::LocalPoseRequest> = Vec::new();
+        let mut joint_deltas = Vec::new();
         let mut pose_links: Vec<(Option<u64>, Option<&str>, &[(String, crysirror_scene::components::NodePose)])> =
             Vec::new();
         let mut live_clips = std::collections::HashSet::new();
@@ -3368,6 +3553,7 @@ impl PbrRenderer {
                 let key = format!("{client}@{}:{asset}", assets.revision(ClientId(*client)));
                 let model = self.models[&key].cpu.clone();
                 let mut layers = Vec::with_capacity(animation.len());
+                let mut offsets = Vec::new();
                 for l in animation {
                     let (source_key, source) = match &l.source {
                         None => (key.clone(), model.clone()),
@@ -3396,6 +3582,11 @@ impl PbrRenderer {
                         }
                     };
                     live_clips.insert(id);
+                    // A validated pair always shares its source. If the
+                    // library is still importing both entries are skipped.
+                    if l.joint_delta {
+                        offsets.push(layers.len());
+                    }
                     layers.push(crysirror_asset::anim::PoseLayer {
                         clip,
                         time: l.time,
@@ -3408,12 +3599,13 @@ impl PbrRenderer {
                 pose_keys.push(instance.key);
                 pose_matrices.push(Mat4::from_cols_array_2d(&instance.matrix));
                 pose_requests.push((model, layers));
+                joint_deltas.push(offsets);
                 pose_links.push((*follow, attach.as_deref(), nodes.as_slice()));
             }
         }
         self.bound_clips.retain(|id, _| live_clips.contains(id));
         let mut locals =
-            crysirror_asset::anim::local_poses_parallel(&assets.cpu_tasks(), &pose_requests)?;
+            crysirror_asset::anim::local_poses_parallel_with_joint_deltas(&assets.cpu_tasks(), &pose_requests, &joint_deltas)?;
         // Followers take their leader's final local pose, then their own
         // procedural nodes; chains resolve leader-first, cycles are cut.
         let slot: HashMap<u64, usize> = pose_keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
@@ -3509,13 +3701,26 @@ impl PbrRenderer {
         for pipelines in self.custom_pipelines.values_mut() {
             if !pipelines.validation.ready()? { return Err(crate::pipeline::PreparationPending.into()); }
         }
-        self.ensure_targets(canvas);
+        let pattern=env.fog.as_ref().and_then(|f|f.texture_modulation.as_ref()).filter(|n|n.strength>0.);
+        if let Some(n)=pattern {
+            if !self.fog_pattern_image.as_ref().is_some_and(|(c,p,_)|*c==scene.environment_client && p==&n.texture) {
+                let image=crysirror_image::decode_standard(&assets.read_for(ClientId(scene.environment_client), &n.texture)?)?;
+                // The post texture is a scalar data texture, not a colour map.
+                let mips=cpu::mip_chain(image.width,image.height,image.rgba,false);
+                let (_,v)=Self::upload_rgba(&self.gpu,image.width,image.height,&mips,false);
+                self.fog_pattern_image=Some((scene.environment_client,n.texture.clone(),v));
+            }
+        } else {self.fog_pattern_image=None;}
+        let fog_size=canvas.map(|n|n.div_ceil(8));
+        self.ensure_targets(canvas,env.planar_reflection.is_some(),pattern.is_some(),env.screen_surface_lighting);
 
         // Flat drawables get transient buffers/materials for this frame.
         let mut flat: Vec<(GpuPrim, GpuMaterial)> = Vec::new();
         let mut flat_cpu: Vec<Arc<cpu::PbrPrimitive>> = Vec::new();
         struct DrawRef {
             raster: RasterPolicy,
+            /// Camera and shadow-map participation of the instance.
+            casting: crysirror_scene::components::ShadowCasting,
             /// Stable identity across frames (instance and primitive).
             key: u64,
             override_key: Option<String>,
@@ -3534,6 +3739,7 @@ impl PbrRenderer {
             morph: bool,
         }
         let mut palettes: Vec<[[f32; 4]; 4]> = Vec::new();
+        let mut diffuse_probe_words = Vec::<u32>::new();
         let mut next_prev_palettes: HashMap<u64, Vec<[[f32; 4]; 4]>> = HashMap::new();
         // Morph targets: (draw key, weights hash, blended vertices to upload).
         let mut morph_uploads: Vec<(u64, u64, Vec<cpu::PbrVertex>)> = Vec::new();
@@ -3554,13 +3760,21 @@ impl PbrRenderer {
             let obj = objects.len() as u32;
             let prev_model = *self.prev_models.get(&inst.key).unwrap_or(&inst.matrix);
             next_prev_models.insert(inst.key, inst.matrix);
+            // Fragment-visible clustered-light storage already exists on downlevel
+            // renderers. Only instances with an authored local probe append words.
+            let probe_slot = if let Some(sh) = &inst.diffuse_probe {
+                let slot = diffuse_probe_words.len() as u32 + 1;
+                diffuse_probe_words.extend(sh.iter().flatten().map(|v| v.to_bits()));
+                slot
+            } else { 0 };
             objects.push(ObjectUniform {
                 model: inst.matrix,
                 normal: m.inverse().transpose().to_cols_array_2d(),
                 prev_model,
-                skin: [0; 4],
+                skin: [0,0,0,probe_slot],
                 uv: [0.; 4],
                 liquid: [0.; 4],
+                diagnostic: [0;4],
             });
             let grow = |b: (Vec3, Vec3), lo: &mut Vec3, hi: &mut Vec3| {
                 for i in 0..8 {
@@ -3575,6 +3789,8 @@ impl PbrRenderer {
                 }
             };
             match &inst.drawable {
+                // Drawn by the program renderer.
+                PbrDrawable::Program { .. } => {}
                 PbrDrawable::Lines { positions, colors, overlay } => {
                     let list = if *overlay { &mut overlay_lines } else { &mut lines };
                     for (p, c) in positions.iter().zip(colors) {
@@ -3597,6 +3813,7 @@ impl PbrRenderer {
                         grow(p.bounds, &mut lo, &mut hi);
                         draws.push(DrawRef {
                             raster: RasterPolicy::default(),
+                            casting: inst.shadow_casting,
                             key: draw_key(inst.key, pi as u64),
                             override_key: override_key.clone(),
                             object: obj,
@@ -3618,6 +3835,7 @@ impl PbrRenderer {
                     grow(p.bounds, &mut lo, &mut hi);
                     draws.push(DrawRef {
                         raster: RasterPolicy::default(),
+                        casting: inst.shadow_casting,
                         key: inst.key,
                         override_key: override_key.clone(),
                         object: obj,
@@ -3651,6 +3869,17 @@ impl PbrRenderer {
                     let global = poses
                         .remove(&inst.key)
                         .context("prepared animation pose missing")?;
+                    // Optional actual evaluated bones, not bind locations or character proxies.
+                    static POSE_PROBE_DIR:std::sync::OnceLock<Option<std::path::PathBuf>>=std::sync::OnceLock::new();
+                    if let Some(dir)=POSE_PROBE_DIR.get_or_init(||std::env::var_os("ND_POSE_PROBE_DIR").map(Into::into)){
+                        let bones:Vec<_>=model.nodes.iter().zip(&global).filter(|(n,_)|
+                            ["pelvis","spine","neck","head","hand","forearm","elbow","knee","calf","foot","ankle",
+                             "hip","thigh","clavicle","chest","wrist","upperarm"].iter().any(|part|n.name.to_lowercase().contains(part)))
+                            .map(|(n,t)|(&n.name,(m* *t).transform_point3(Vec3::ZERO).to_array())).collect();
+                        if !bones.is_empty() && let Ok(b)=serde_json::to_vec(&bones){
+                            let _=std::fs::write(std::path::PathBuf::from(dir).join(format!("bones-{}.json",inst.key as u32)),b);
+                        }
+                    }
                     // Subtrees of hidden nodes are not drawn.
                     let mut skip = vec![false; model.nodes.len()];
                     if !hidden.is_empty() {
@@ -3668,9 +3897,12 @@ impl PbrRenderer {
                             }
                         }
                     }
+                    let lod_distance=if model.mesh_distance_lods.is_empty(){0.}else{
+                        m.transform_point3(Vec3::ZERO).distance(Vec3::from_array(scene.camera.eye))
+                    };
                     for (ni, node) in model.nodes.iter().enumerate() {
                         let Some(mesh) = node.mesh else { continue };
-                        if skip[ni] {
+                        if skip[ni] || !model.mesh_visible_at(mesh,lod_distance) {
                             continue;
                         }
                         let world = m * global[ni];
@@ -3685,6 +3917,42 @@ impl PbrRenderer {
                                     .iter()
                                     .map(|x| x.to_cols_array_2d())
                                     .collect();
+                            // Developer-only: evaluate the actually selected mesh's foot
+                            // vertices with its final four-weight GPU palette. A pelvis
+                            // or ankle joint alone cannot establish a floating shoe.
+                            static FOOT_IDS:std::sync::OnceLock<Vec<u32>>=std::sync::OnceLock::new();
+                            let foot_ids=FOOT_IDS.get_or_init(||std::env::var("ND_PROBE_FOOT_ENTITIES").unwrap_or_default()
+                                .split(',').filter_map(|s|s.trim().parse().ok()).collect());
+                            if foot_ids.contains(&(inst.key as u32)) && inst.shadow_casting.visible()
+                                && let Some(dir)=POSE_PROBE_DIR.get().and_then(Option::as_ref) {
+                                let skin_joints=&model.skins[si].joints;
+                                let side:Vec<_>=skin_joints.iter().map(|&j|{
+                                    let n=model.nodes[j].name.to_ascii_lowercase();
+                                    if !["ankle","foot","toe"].iter().any(|x|n.contains(x)){return None}
+                                    if n.starts_with("l_"){Some(0usize)}else if n.starts_with("r_"){Some(1usize)}else{None}
+                                }).collect();
+                                let matrices:Vec<_>=pal.iter().map(Mat4::from_cols_array_2d).collect();
+                                let mut evidence=Vec::new();
+                                for (pi,cp) in model.meshes[mesh].iter().enumerate(){
+                                    if model.materials[cp.material].shadow_only {continue}
+                                    let Some(attrs)=&cp.skin_attrs else {continue};
+                                    let morphed=cp.morphed(|n|morphs.iter().find(|(k,_)|k==n).map_or(0.,|(_,w)|*w));
+                                    let verts=morphed.as_deref().unwrap_or(&cp.vertices);
+                                    let used:std::collections::BTreeSet<_>=cp.indices.iter().map(|&j| j as usize).collect();
+                                    for j in used{
+                                        let (Some(&(joints,weights)),Some(v))=(attrs.get(j),verts.get(j)) else {continue};
+                                        let mut sw=[0f32;2];
+                                        for (&n,&w) in joints.iter().zip(&weights){if let Some(Some(i))=side.get(usize::from(n)){sw[*i]+=w;}}
+                                        if sw[0].max(sw[1])<0.5 {continue}
+                                        if let Some(sm)=crysirror_asset::anim::skin_matrix(&matrices,joints,weights){
+                                            evidence.push((pi,j,usize::from(sw[1]>sw[0]),(world*sm).transform_point3(Vec3::from_array(v.position)).to_array()));
+                                        }
+                                    }
+                                }
+                                if !evidence.is_empty() && let Ok(data)=serde_json::to_vec(&evidence){
+                                    let _=std::fs::write(dir.join(format!("feet-{}-{ni}.json",inst.key as u32)),data);
+                                }
+                            }
                             let prev_pal = self
                                 .prev_palettes
                                 .get(&sub)
@@ -3700,6 +3968,7 @@ impl PbrRenderer {
                             palettes.extend_from_slice(&prev_pal);
                             next_prev_palettes.insert(sub, pal);
                         }
+                        skin[3] = probe_slot;
                         let obj = objects.len() as u32;
                         let blend = base_blend.iter().find(|(n, _)| *n == node.name).map_or(0., |(_, w)| *w);
                         let [u, v] = uv_offsets.iter().find(|(n, _)| *n == node.name).map_or([0.; 2], |(_, uv)| *uv);
@@ -3711,8 +3980,15 @@ impl PbrRenderer {
                             skin,
                             uv,
                             liquid: liquid_levels.iter().find(|(n, _)| *n == node.name).map_or([0.; 4], |(_, l)| *l),
+                            diagnostic:[0;4],
                         });
                         for (pi, p) in self.models[&key].meshes[mesh].iter().enumerate() {
+                            // Per-subset authored shadow proxies still cast but must not write
+                            // the colour/prepass, probes or reflections. Entity-level Off wins.
+                            let casting = if self.models[&key].cpu.materials[p.material].shadow_only {
+                                if !inst.shadow_casting.casts() { continue; }
+                                crysirror_scene::components::ShadowCasting::Only
+                            } else { inst.shadow_casting };
                             let dk = draw_key(sub, pi as u64);
                             let mut morph = false;
                             if let Some(cp) = model.meshes.get(mesh).and_then(|m| m.get(pi)) {
@@ -3752,6 +4028,7 @@ impl PbrRenderer {
                             }
                             draws.push(DrawRef {
                                 raster: RasterPolicy::default(),
+                                casting,
                                 key: dk,
                                 override_key: if opacity.is_some() || tone_mapped.is_some() {
                                     Some(Self::fade_key(&key, p.material, opacity, tone_mapped))
@@ -3818,6 +4095,7 @@ impl PbrRenderer {
                     ));
                     draws.push(DrawRef {
                         raster: RasterPolicy::default(),
+                        casting: inst.shadow_casting,
                         key: inst.key,
                         override_key: override_key.clone(),
                         object: obj,
@@ -3945,6 +4223,7 @@ impl PbrRenderer {
                     0
                 };
                 out.push(crate::rt_pbr::PbrRtDraw {
+                    ray_mask: u8::from(draw.casting.casts()) | (u8::from(draw.casting.visible()) << 1),
                     geometry: if dynamic {
                         hash(("dynamic", draw.key))
                     } else {
@@ -3974,6 +4253,20 @@ impl PbrRenderer {
         } else {
             None
         };
+        if let Some(dir)=hdr_probe::draw_table_dir(scene.time) {
+            use std::fmt::Write;
+            let mut table=String::from("id\tmodel\tmesh\tprimitive\tmaterial\tflat\tobject\n");
+            for (i,d) in draws.iter_mut().enumerate() {
+                let id=i as u32+1;
+                let mut u=objects[d.object as usize];
+                u.diagnostic=[id,0,0,0];
+                let mat=d.model.as_ref().and_then(|k|self.models.get(k)).and_then(|m|m.meshes.get(d.mesh as usize)).and_then(|m|m.get(d.prim)).map(|p|p.material);
+                let _=writeln!(table,"{id}\t{}\t{}\t{}\t{mat:?}\t{}\t{}",d.model.as_deref().unwrap_or("flat"),d.mesh,d.prim,d.flat,d.object);
+                d.object=objects.len() as u32;objects.push(u);
+            }
+            let tsv=if hdr_probe::surface_channel(scene.time)==14.{dir.join(format!("frame-{:010}-draws.tsv",(scene.time*1000.).round()as i64))}else{dir.join("draws.tsv")};
+            let _=std::fs::write(tsv,table);
+        }
         // Object uniforms with dynamic offsets.
         if objects.len() as u64 > self.object_capacity {
             self.object_capacity = (objects.len() as u64).next_power_of_two();
@@ -4029,6 +4322,15 @@ impl PbrRenderer {
             Vec3::from_array(cam.up),
         );
         let proj = cam.projection(aspect);
+        let mirrored=env.planar_reflection.and_then(|p|{
+            let n=Vec3::new(p[0],p[1],p[2]);let nn=n.length_squared();
+            if nn<1e-10 || !nn.is_finite(){return None;}
+            let reflect=|x:Vec3,w:f32|x-n*(2.*(n.dot(x)+w)/nn);
+            let eye=Vec3::from_array(cam.eye);let pos=reflect(eye,p[3]);
+            let target=reflect(Vec3::from_array(cam.target),p[3]);let up=reflect(Vec3::from_array(cam.up),0.);
+            let side=if n.dot(eye)+p[3]>=0.{1.}else{-1.};
+            Some((pos,Mat4::look_at_rh(pos,target,up),p.map(|v|v*side)))
+        });
         let view_proj_nojitter = proj * view;
         self.frame_index = self.frame_index.wrapping_add(1);
         let mut jproj = proj;
@@ -4158,6 +4460,59 @@ impl PbrRenderer {
             }
         }
         self.lod_stats = lod_stats;
+        // Optional native geometry continuity trace. It observes the existing
+        // submitted transforms/draw list and camera; it does not replace a
+        // shader, camera, input, culling choice or pose. Repeated capture
+        // renders of the same simulation instant retain their own frame number.
+        static PROP_TRACE:std::sync::OnceLock<Option<(std::path::PathBuf,Vec<u32>)>>=std::sync::OnceLock::new();
+        if let Some((dir,ids))=PROP_TRACE.get_or_init(||{
+            let dir=std::path::PathBuf::from(std::env::var_os("CRYSIRROR_PROP_TRACE_DIR")?);
+            let ids=std::env::var("CRYSIRROR_PROP_TRACE_IDS").ok()?.split(',').map(|s|s.trim().parse().ok()).collect::<Option<Vec<u32>>>()?;
+            (dir.is_dir()&&!ids.is_empty()).then_some((dir,ids))
+        }) {
+            let refs: HashMap<_,_>=draws.iter().map(|d|(d.key,d)).collect();
+            let mut entities=Vec::new();
+            for inst in scene.instances.iter().filter(|i|ids.contains(&(i.key as u32))) {
+                let PbrDrawable::Scene{client,asset,..}=&inst.drawable else{continue};
+                let key=format!("{client}@{}:{asset}",assets.revision(ClientId(*client)));
+                let Some(model)=self.models.get(&key)else{continue};
+                let mut nodes=Vec::new();
+                for (ni,node) in model.cpu.nodes.iter().enumerate(){
+                    let Some(mesh)=node.mesh else{continue};
+                    let sub=inst.key.wrapping_mul(0x9E37_79B9_7F4A_7C15)^(ni as u64+1);
+                    let mut selected=Vec::new();let mut model_matrix=None;
+                    for (pi,p) in model.meshes[mesh].iter().enumerate(){
+                        let Some(d)=refs.get(&draw_key(sub,pi as u64))else{continue};
+                        let o=&objects[d.object as usize];model_matrix=Some(o.model);
+                        let c=Mat4::from_cols_array_2d(&o.model).transform_point3((p.bounds.0+p.bounds.1)*0.5);
+                        let ndc=view_proj_nojitter.project_point3(c);
+                        let mut landmarks=Vec::new();
+                        if let Some(cp)=model.cpu.meshes.get(mesh).and_then(|v|v.get(pi)) && !cp.vertices.is_empty() {
+                            for k in [0,cp.vertices.len()/3,2*cp.vertices.len()/3,cp.vertices.len()-1] {
+                                let v=Vec3::from_array(cp.vertices[k].position);let mut deformed=v;
+                                if d.skinned && let Some((j,w))=cp.skin_attrs.as_ref().and_then(|s|s.get(k)) {
+                                    let skinned=j.iter().zip(w).filter(|(_,weight)|**weight!=0.).filter_map(|(joint,weight)|
+                                        palettes.get(o.skin[0]as usize+*joint as usize).map(|p|Mat4::from_cols_array_2d(p).transform_point3(v)* *weight));
+                                    deformed=skinned.fold(Vec3::ZERO,|acc,p|acc+p);
+                                }
+                                let actual=Mat4::from_cols_array_2d(&o.model).transform_point3(deformed);
+                                landmarks.push([actual.to_array(),view_proj_nojitter.project_point3(actual).to_array()]);
+                            }
+                        }
+                        selected.push(serde_json::json!([pi,p.material,d.skinned,c.to_array(),ndc.to_array(),d.ranges.len(),d.gpu.is_some(),landmarks]));
+                    }
+                    let joint_palette=node.skin.and_then(|si| {
+                        let n=model.cpu.skins.get(si)?.joints.len();
+                        let d=refs.get(&draw_key(sub,0))?; let begin=objects[d.object as usize].skin[0]as usize;
+                        palettes.get(begin..begin.checked_add(n)?)
+                    });
+                    nodes.push(serde_json::json!({"node":ni,"mesh":mesh,"name":node.name,"skin":node.skin,"joint_palette":joint_palette,"native_lod":model.cpu.mesh_distance_lods.get(&mesh),"matrix":model_matrix,"selected":selected}));
+                }
+                entities.push(serde_json::json!({"id":inst.key as u32,"asset":asset,"matrix":inst.matrix,"nodes":nodes}));
+            }
+            let state=serde_json::json!({"seconds":scene.time,"render_index":self.frame_index,"view_projection":view_proj_nojitter.to_cols_array(),"eye":cam.eye,"target":cam.target,"fov":cam.fov_y_degrees,"near":cam.near,"far":cam.far,"entities":entities});
+            if let Ok(bytes)=serde_json::to_vec(&state){let _=std::fs::write(dir.join(format!("{:010}-{:06}.json",(scene.time*1000.).round()as u64,self.frame_index)),bytes);}
+        }
         let prev_view_proj = self.prev_view_proj.unwrap_or(view_proj_nojitter);
         if lo.x > hi.x {
             (lo, hi) = (Vec3::splat(-1.), Vec3::splat(1.));
@@ -4231,6 +4586,9 @@ impl PbrRenderer {
             prev_split = *split;
         }
         let e = self.env.as_ref().unwrap();
+        // Keep ordinary MSAA for world geometry. Reduced particles and the post-
+        // resolve foreground use independent single-sample raster pipelines.
+        let reduced_edge=env.reduced_particle_edge.filter(|x|x.is_finite() && *x>=0. && !self.photo_alpha && hdr_probe::surface_channel(scene.time)==0. && !hdr_probe::geometry_only(scene.time));
         let mut fu = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -4324,6 +4682,23 @@ impl PbrRenderer {
                 [c[0], c[1], c[2], 0.]
             },
             // y/z: the tone mapping and exposure materials exempt from it undo.
+            planar_vp:mirrored.map_or(Mat4::IDENTITY, |(_,m,_)|proj*m).to_cols_array_2d(),
+            planar_clip:[0.;4],planar_mode:[if mirrored.is_some(){1.}else{0.},0.,hdr_probe::surface_channel(scene.time),f32::from(env.screen_surface_lighting)],
+            material_directional_radiance: env.material_directional_radiance.map_or([0.;4],|[r,g,b]|[r,g,b,1.]),
+            snow_rim:env.snow_sheen.map_or([0.;4],|s|[s.rim[0],s.rim[1],s.rim[2],0.]),
+            snow_scatter:env.snow_sheen.map_or([0.;4],|s|[s.scatter[0],s.scatter[1],s.scatter[2],0.]),
+            raster_inverse:view_proj.inverse().to_cols_array_2d(),
+            reduced_fog:[f32::from(reduced_edge.is_some()),f32::from(reduced_edge.is_some() && env.post_fog_layers.is_some()),0.,0.],
+            post_fog_bank:env.post_fog_layers.map_or([[0.;4];6],|p|[
+                p.range,p.density,[p.color[0],p.color[1],p.color[2],0.],
+                [p.floor_height[0],p.floor_height[1],0.,0.],p.remote_range,
+                [p.remote_color[0],p.remote_color[1],p.remote_color[2],p.remote_density]]),
+            snow_angles:env.snow_sheen.map_or([0.;4],|s|{
+                let [a,b,c,d]=s.cosines;
+                let inv=|v:f32|if v.abs()>1e-6 {v.recip()}else{0.};
+                [inv(b-a),-a*inv(b-a),inv(d-c),-c*inv(d-c)]
+            }),
+            fog_noise:pattern.map_or([0.;4],|n|[n.strength,fog_size[0] as f32,fog_size[1] as f32,2.+u32::from(env.planar_reflection.is_some()) as f32]),
             baked_lighting: [env.baked_vertex_scale, match env.tonemap {
                 Tonemap::PbrNeutral => 0.,
                 Tonemap::Aces => 1.,
@@ -4495,7 +4870,7 @@ impl PbrRenderer {
                 let lc = light_view.transform_point3(c);
                 dirty.push((lc.x, lc.y, r));
             };
-            for d in &draws {
+            for d in draws.iter().filter(|d| d.casting.casts()) {
                 let m = Mat4::from_cols_array_2d(&objects[d.object as usize].model);
                 let b = if d.kind == 0 {
                     self.models[d.model.as_ref().unwrap()].meshes[d.mesh as usize][d.prim].bounds
@@ -4737,7 +5112,7 @@ impl PbrRenderer {
         }
         fu.clusters[2] = clusters.lights.len() as f32;
         self.light_bufs
-            .upload(&self.gpu.device, &self.gpu.queue, &clusters);
+            .upload_with_normals(&self.gpu.device, &self.gpu.queue, &clusters, &self.projected_normal_words,self.projected_normal_revision, &diffuse_probe_words);
         self.gpu
             .queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&fu));
@@ -4781,7 +5156,7 @@ impl PbrRenderer {
                 0.,
                 grading.contrast,
                 grading.saturation,
-                0.,
+                grading.pre_filter_desaturation,
                 0.,
                 curve[0][0],
                 curve[0][1],
@@ -4791,12 +5166,42 @@ impl PbrRenderer {
                 curve[1][1],
                 curve[1][2],
                 curve[1][3],
+                grading.color_offset[0],
+                grading.color_offset[1],
+                grading.color_offset[2],
+                0.,
             ]),
         );
 
         let d = &self.gpu.device;
         let late_writer = draws.iter().any(|r| r.raster.queue.is_some_and(|q| q.order > 2500 && q.depth_write));
+        if reduced_edge.is_some() && self.reduced_pipes.is_none(){
+            let screen_layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("reduced particle fog"),bind_group_layouts:&[Some(&self.frame_bgl)],immediate_size:0});
+        let reduced_fog_pipe=d.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+            label:Some("reduced target initial fog"),layout:Some(&screen_layout),cache:None,
+            vertex:wgpu::VertexState{module:&self.pipelines.forward_module,entry_point:Some("vs_screen_light"),buffers:&[],compilation_options:Default::default()},
+            fragment:Some(wgpu::FragmentState{module:&self.pipelines.forward_module,entry_point:Some("fs_reduced_scene_fog"),targets:&[Some(HDR.into())],compilation_options:Default::default()}),
+            primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview_mask:None,
+        });
+        let reduced_depth_pipe=crate::vfx_reduced::HalfParticleDepth::new(d);
+        let reduced_resolve_pipe=crate::vfx_reduced::ReducedParticleComposite::new(d,HDR,1);
+            self.reduced_pipes=Some((reduced_fog_pipe,reduced_depth_pipe,reduced_resolve_pipe));
+        }
         let targets = self.targets.as_mut().unwrap();
+        if reduced_edge.is_some() && targets.reduced_particles.is_none() {
+            let size=wgpu::Extent3d{width:targets.size[0].div_ceil(2),height:targets.size[1].div_ceil(2),depth_or_array_layers:1};
+            let mk=|label,format|d.create_texture(&wgpu::TextureDescriptor{label:Some(label),size,mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|hdr_probe::copy_usage(),view_formats:&[]}).create_view(&Default::default());
+            targets.reduced_particles=Some((mk("reduced scene fog and particles",HDR),mk("reduced scene depth",DEPTH)));
+        } else if reduced_edge.is_none() {targets.reduced_particles=None;}
+        self.particles.configure_reduced(d,targets.reduced_particles.as_ref().map(|(_,z)|z));
+        let dof=env.depth_of_field.filter(|opt|opt.active());
+        if dof.is_some() && targets.dof_targets.is_none() {
+            targets.dof_targets=Some(["depth of field horizontal","depth of field resolved"].map(|name|d.create_texture(&wgpu::TextureDescriptor{
+                label:Some(name),size:targets.pre_depth.texture().size(),mip_level_count:1,sample_count:1,
+                dimension:wgpu::TextureDimension::D2,format:HDR,
+                usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::RENDER_ATTACHMENT,view_formats:&[],
+            }).create_view(&Default::default())));
+        } else if dof.is_none() { targets.dof_targets=None; }
         if late_writer && targets.transparency_depth.is_none() {
             let texture = d.create_texture(&wgpu::TextureDescriptor {
                 label: Some("transparent forward depth"),
@@ -4825,6 +5230,10 @@ impl PbrRenderer {
                 camera: Vec3::from_array(cam.eye),
                 viewport: canvas,
                 time: scene.time,
+                particle_tint: env.particle_tint.unwrap_or([1.;3]),
+                particle_ambient_tint: env.particle_ambient_tint.unwrap_or([1.;3]),
+                particle_field_lighting:env.particle_field_lighting,
+                particle_layer_distances:env.particle_layer_distances,
                 fog_color: fog.map_or([0.; 3], |f| f.color),
                 fog: fog.map_or([0.; 4], |f| match f.model {
                     // Smoothstep: active flag, end distance, unused, start.
@@ -4838,7 +5247,7 @@ impl PbrRenderer {
         let frame_bind_with =
             |opaque_depth: &wgpu::TextureView,
              frame_buf: &wgpu::Buffer,
-             light_bufs: &crate::lights::LightBuffers| {
+             light_bufs: &crate::lights::LightBuffers, light_array:&wgpu::TextureView| {
                 d.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("pbr frame"),
                     layout: &self.frame_bgl,
@@ -4903,7 +5312,7 @@ impl PbrRenderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 14,
-                            resource: wgpu::BindingResource::TextureView(&t.lighting_array),
+                            resource: wgpu::BindingResource::TextureView(light_array),
                         },
                         wgpu::BindGroupEntry {
                             binding: 15,
@@ -4913,7 +5322,7 @@ impl PbrRenderer {
                 })
             };
         let frame_bind_for = |opaque_depth: &wgpu::TextureView| {
-            frame_bind_with(opaque_depth, &self.frame_buf, &self.light_bufs)
+            frame_bind_with(opaque_depth, &self.frame_buf, &self.light_bufs,&t.lighting_array)
         };
         let frame_bind = frame_bind_for(&t.pre_depth);
         // Morphed vertex buffers: upload changed blends, drop unused ones.
@@ -4942,7 +5351,7 @@ impl PbrRenderer {
         }
         self.morph_buffers.retain(|k, _| morph_live.contains(k));
         // Do not bind the writable prepass attachment as a sampled texture.
-        let pre_frame_bind = frame_bind_for(&self.cascade_layers[0]);
+        let pre_frame_bind = frame_bind_with(&self.cascade_layers[0],&self.frame_buf,&self.light_bufs,&t.lighting_no_planar);
         let morph_buffers = &self.morph_buffers;
         let vertex_buffer = |r: &DrawRef, p: &'_ GpuPrim| -> wgpu::Buffer {
             if r.morph {
@@ -4994,7 +5403,7 @@ impl PbrRenderer {
             mat.outline
         };
         let mut transparent_draws: Vec<_> =
-            draws.iter().filter(|r| !r.raster.geometry(get(r).3)).collect();
+            draws.iter().filter(|r| r.casting.visible() && !r.raster.geometry(get(r).3)).collect();
         // Back to front per mesh instance (the centre of all its primitives'
         // bounds), then primitive order inside one mesh: overlapping
         // transparent submeshes (decals, eye highlights) keep their authored
@@ -5019,7 +5428,7 @@ impl PbrRenderer {
                 .then(a.object.cmp(&b.object))
                 .then(a.prim.cmp(&b.prim))
         });
-        let mut geometry_draws: Vec<_> = draws.iter().filter(|r| r.raster.geometry(get(r).3)).collect();
+        let mut geometry_draws: Vec<_> = draws.iter().filter(|r| r.casting.visible() && r.raster.geometry(get(r).3)).collect();
         if geometry_draws.iter().any(|r| r.raster.queue.is_some()) {
             geometry_draws.sort_by_key(|r| r.raster.queue.map_or(2000, |q| q.order));
         }
@@ -5126,6 +5535,10 @@ impl PbrRenderer {
             }};
         }
 
+        // Opt-out for paired real-window capture/profiling. Production
+        // defaults to identical-image conservative caster rejection.
+        static PROFILE_UNCULLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cull_static_casters = !*PROFILE_UNCULLED.get_or_init(|| std::env::var_os("CRYSIRROR_PROFILE_UNCULLED_SUN").is_some());
         // 1. Shadow cascades.
         for c in 0..CASCADES {
             let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5152,12 +5565,18 @@ impl PbrRenderer {
                 occlusion_query_set: None,
             });
             if sun.shadows && vsm_cfg.is_none() {
+                let light_clip = Mat4::from_cols_array_2d(&cascades[c]);
                 pass.set_bind_group(0, &bind, &[]);
                 for r in &draws {
                     let (p, mat, _, alpha, pipelines) = get(r);
-                    if alpha.transparent() && r.raster.queue.is_none() {
+                    if !r.casting.casts() || alpha.transparent() && r.raster.queue.is_none() {
                         continue;
                     }
+                    if cull_static_casters && !r.skinned && !r.morph && std::ptr::eq(pipelines, &self.pipelines)
+                        && !rigid_shadow_xy_visible(
+                            light_clip * Mat4::from_cols_array_2d(&objects[r.object as usize].model),
+                            p.bounds,
+                        ) { continue; }
                     pass.set_bind_group(2, mat, &[]);
                     pass.set_pipeline(if r.skinned {
                         &pipelines.shadow_skin
@@ -5249,7 +5668,7 @@ impl PbrRenderer {
                             continue;
                         }
                         let (p, mat, _, alpha, pipelines) = get(r);
-                        if alpha.transparent() && r.raster.queue.is_none() {
+                        if !r.casting.casts() || alpha.transparent() && r.raster.queue.is_none() {
                             continue;
                         }
                         pass.set_bind_group(2, mat, &[]);
@@ -5302,7 +5721,7 @@ impl PbrRenderer {
                         continue;
                     }
                     let (p, mat, _, alpha, pipelines) = get(r);
-                    if alpha.transparent() && r.raster.queue.is_none() {
+                    if !r.casting.casts() || alpha.transparent() && r.raster.queue.is_none() {
                         continue;
                     }
                     pass.set_bind_group(2, mat, &[]);
@@ -5323,6 +5742,52 @@ impl PbrRenderer {
                     draw_prim!(pass, r, p, 1);
                 }
             }
+        }
+        // Camera-projected planar reflection. Draw the opposite eye's view, not a
+        // sky lookup or a reprojection of the primary framebuffer. A binding
+        // restricted to layers 0/1 prevents reading back the layer we're writing.
+        if let (Some((pos,mview,clip)),Some(dst))=(mirrored,t.planar_color.as_ref()) {
+            let vp=proj*mview;let mut f=fu;
+            f.view_proj=vp.to_cols_array_2d();f.view_proj_nojitter=f.view_proj;f.prev_view_proj=f.view_proj;
+            f.view=mview.to_cols_array_2d();f.inv_view_proj=vp.inverse().to_cols_array_2d();
+            f.camera_pos=pos.extend(1.).to_array();f.planar_mode=[0.,1.,0.,0.];f.planar_clip=clip;
+            f.misc[0]=0.;f.misc[3]=0.;f.ssr=[0.;4];f.rt_shadow=[0.;4];
+            let cl=crate::lights::build(&scene.lights,&crate::lights::ClusterView {
+                view:mview, fov_y_radians:cam.fov_y_degrees.to_radians(),orthographic:cam.orthographic,
+                aspect,near:cam.near,far:cam.far,
+            },|i|alloc.slots[i]);
+            f.clusters[2]=cl.lights.len() as f32;
+            let mut lb=crate::lights::LightBuffers::new(d);lb.upload(d,&self.gpu.queue,&cl);
+            let uniform=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{
+                label:Some("planar reflected camera"),contents:bytemuck::bytes_of(&f),usage:wgpu::BufferUsages::UNIFORM,
+            });
+            let bind=frame_bind_with(&self.cascade_layers[0],&uniform,&lb,&t.lighting_no_planar);
+            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label:Some("planar reflected opaque scene and sky"),multiview_mask:None,
+                color_attachments:&[Some(wgpu::RenderPassColorAttachment{depth_slice:None,
+                    view:t.msaa_color.as_ref().unwrap_or(dst),resolve_target:t.msaa_color.as_ref().map(|_|dst),
+                    ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
+                depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&t.msaa_depth,
+                    depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(1.),store:wgpu::StoreOp::Store}),stencil_ops:None}),
+                timestamp_writes:None,occlusion_query_set:None,
+            });
+            pass.set_bind_group(0,&bind,&[]);
+            for r in &draws {
+                let (p,mat,double,alpha,pipelines)=get(r);
+                if alpha.transparent() || !r.casting.visible(){continue;}
+                let a=p.aux.as_ref();
+                pass.set_pipeline(match (r.skinned,a.is_some(),double) {
+                    (false,false,false)=>&pipelines.opaque,(false,false,true)=>&pipelines.opaque_double,
+                    (false,true,false)=>&pipelines.opaque_aux,(false,true,true)=>&pipelines.opaque_aux_double,
+                    (true,false,false)=>&pipelines.opaque_skin,(true,false,true)=>&pipelines.opaque_skin_double,
+                    (true,true,false)=>&pipelines.opaque_skin_aux,(true,true,true)=>&pipelines.opaque_skin_aux_double,
+                });
+                if r.skinned{pass.set_vertex_buffer(1,p.skin.as_ref().unwrap().slice(..));}
+                if let Some(a)=a{pass.set_vertex_buffer(1+u32::from(r.skinned),a.slice(..));}
+                pass.set_bind_group(1,mat,&[]);pass.set_bind_group(2,&self.object_bind,&[(r.object as u64*OBJECT_STRIDE) as u32]);
+                pass.set_vertex_buffer(0,vertex_buffer(r,p).slice(..));draw_prim!(pass,r,p,1);
+            }
+            if env.show_sky {pass.set_pipeline(&self.sky);pass.set_bind_group(0,&bind,&[]);pass.draw(0..3,0..1);}
         }
         // 1c. Reflection captures (ADR 0024): six 90° faces of the opaque scene
         // and sky (no AO/SSR/probes; sun cascades are the main view's), then
@@ -5400,7 +5865,7 @@ impl PbrRenderer {
                         contents: bytemuck::bytes_of(&ffu),
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
-                    let bind = frame_bind_with(&self.cascade_layers[0], &fbuf, &lb);
+                    let bind = frame_bind_with(&self.cascade_layers[0], &fbuf, &lb,&t.lighting_no_planar);
                     let face_view = crate::probes::ProbeResources::layer_view(
                         if gi { &pr.gi_faces } else { &pr.faces },
                         k as u32,
@@ -5451,22 +5916,25 @@ impl PbrRenderer {
                             continue;
                         }
                         let (p, mat, double, alpha, pipelines) = get(r);
-                        if alpha.transparent() {
+                        if alpha.transparent() || !r.casting.visible() {
                             continue;
                         }
-                        let aux = (!r.skinned).then_some(p.aux.as_ref()).flatten();
+                        let aux = p.aux.as_ref();
                         pass.set_pipeline(match (r.skinned, aux.is_some(), double || gi) {
                             (false, false, false) => &pipelines.opaque,
                             (false, false, true) => &pipelines.opaque_double,
                             (false, true, false) => &pipelines.opaque_aux,
                             (false, true, true) => &pipelines.opaque_aux_double,
-                            (true, _, false) => &pipelines.opaque_skin,
-                            (true, _, true) => &pipelines.opaque_skin_double,
+                            (true, false, false) => &pipelines.opaque_skin,
+                            (true, false, true) => &pipelines.opaque_skin_double,
+                            (true, true, false) => &pipelines.opaque_skin_aux,
+                            (true, true, true) => &pipelines.opaque_skin_aux_double,
                         });
                         if r.skinned {
                             pass.set_vertex_buffer(1, p.skin.as_ref().unwrap().slice(..));
-                        } else if let Some(aux) = aux {
-                            pass.set_vertex_buffer(1, aux.slice(..));
+                        }
+                        if let Some(aux) = aux {
+                            pass.set_vertex_buffer(1 + u32::from(r.skinned), aux.slice(..));
                         }
                         pass.set_bind_group(1, mat, &[]);
                         pass.set_bind_group(
@@ -5686,7 +6154,7 @@ impl PbrRenderer {
             pass.set_bind_group(0, &pre_frame_bind, &[]);
             for r in &draws {
                 let (p, mat, double, alpha, pipelines) = get(r);
-                if !r.raster.geometry(alpha) {
+                if !r.casting.visible() || !r.raster.geometry(alpha) {
                     continue;
                 }
                 pass.set_pipeline(match (r.skinned, double) {
@@ -5707,6 +6175,25 @@ impl PbrRenderer {
                 pass.set_vertex_buffer(0, vertex_buffer(r, p).slice(..));
                 draw_prim!(pass, r, p, 0);
             }
+        }
+        // Skinned and blend-shape program draws deform first.
+        self.programs.deform(&self.gpu, encoder);
+        // Opaque program draws join the prepass depth, which later stages
+        // (transparency, screen-space effects) read.
+        if self.programs.has_depth() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
+                label: Some("program depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.pre_depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.programs.draw_depth(&mut pass);
         }
         // 2b. Mark the virtual shadow pages this frame's pixels sample.
         if let (Some(cfg), Some((light_view, _, footprint, centers))) = (&vsm_cfg, &vsm_setup) {
@@ -5770,6 +6257,29 @@ impl PbrRenderer {
                 );
                 vsm_marked = Some(centers.clone());
             }
+        }
+        // The reduced fog-pattern resolve consumes the opaque depth prepass.
+        // A separate layer of the existing lighting array avoids an additional
+        // sampled texture in the forward stage (already at the 16-slot limit).
+        if let (Some(pattern),Some(dst),Some((_,_,texture)))=(pattern,&t.fog_pattern,&self.fog_pattern_image) {
+            let scale=|v:[f32;3]| [1./v[0],1./v[1],1./v[2],0.];
+            let offset=|v:[f32;3],s:[f32;3]|[v[0]*scene.time/s[0],v[1]*scene.time/s[1],v[2]*scene.time/s[2],0.];
+            let u=FogPatternUniform{inverse_vp:view_proj.inverse().to_cols_array_2d(),view:view.to_cols_array_2d(),
+                eye:[cam.eye[0],cam.eye[1],cam.eye[2],pattern.near_fade],
+                far_scale:scale(pattern.far_range),near_scale:scale(pattern.near_range),
+                far_offset:offset(pattern.far_velocity,pattern.far_range),near_offset:offset(pattern.near_velocity,pattern.near_range)};
+            let ub=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("fog pattern"),contents:bytemuck::bytes_of(&u),usage:wgpu::BufferUsages::UNIFORM});
+            let bind=d.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("fog pattern"),layout:&self.fog_pattern_bgl,entries:&[
+                wgpu::BindGroupEntry{binding:0,resource:ub.as_entire_binding()},
+                wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&t.pre_depth)},
+                wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(texture)},
+                wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::Sampler(&self.material_sampler)}]});
+            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("fog pattern"),multiview_mask:None,
+                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:dst,depth_slice:None,resolve_target:None,
+                    ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
+                depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
+            pass.set_viewport(0.,0.,fog_size[0] as f32,fog_size[1] as f32,0.,1.);
+            pass.set_pipeline(&self.fog_pattern_pipe);pass.set_bind_group(0,&bind,&[]);pass.draw(0..3,0..1);
         }
         // 3. SSAO + blur.
         {
@@ -6013,8 +6523,28 @@ impl PbrRenderer {
             });
             simple_pass(encoder, "ssr", &t.ssr, &self.ssr_pipe, &bind);
         }
+        // The producer sees the existing normal attachment as a one-layer
+        // array. Never bind a sampled view overlapping the writable resolve.
+        if let Some(dst)=&t.screen_surface {
+            let source=frame_bind_with(&t.pre_depth,&self.frame_buf,&self.light_bufs,&t.normal_read);
+            simple_pass(encoder,"local irradiance + solar visibility",dst,&self.screen_surface_pipe,&source);
+        }
+        // Program draws that receive sun shadows sample them screen-space.
+        if self.programs.needs_shadow_mask() {
+            self.programs.bind_shadow_mask(&self.gpu, encoder, &self.frame_bgl, &frame_bind, t.pre_depth.texture().size())?;
+        }
         // 4. Opaque + sky, with an HDR resolve when multisampling is enabled.
-        self.particles.render_coverage_layer(d, encoder, &t.pre_depth);
+        if let Some((low,z))=&t.reduced_particles {
+            let (fog,depth,_) = self.reduced_pipes.as_ref().expect("selected reduced mode");
+            depth.encode(d,encoder,&t.pre_depth,z)?;
+            let source=frame_bind_for(z);
+            simple_pass(encoder,"write fog before reduced particles",low,fog,&source);
+            let mut lp=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("far / middle / near world particles"),
+                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:low,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
+                depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:z,depth_ops:None,stencil_ops:None}),
+                timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
+            self.particles.draw_bucket_range(&mut lp,1);
+        } else {self.particles.render_coverage_layer(d, encoder, &t.pre_depth);}
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 multiview_mask: None,
@@ -6054,16 +6584,19 @@ impl PbrRenderer {
                         (false, false, true) => &pipelines.opaque_double,
                         (false, true, false) => &pipelines.opaque_aux,
                         (false, true, true) => &pipelines.opaque_aux_double,
-                        (true, _, false) => &pipelines.opaque_skin,
-                        (true, _, true) => &pipelines.opaque_skin_double,
+                        (true, false, false) => &pipelines.opaque_skin,
+                        (true, false, true) => &pipelines.opaque_skin_double,
+                        (true, true, false) => &pipelines.opaque_skin_aux,
+                        (true, true, true) => &pipelines.opaque_skin_aux_double,
                     }
                 };
-                let aux_pipeline = !r.skinned && p.aux.is_some() && alpha != AlphaMode::Blend && write;
+                let aux_pipeline = p.aux.is_some() && alpha != AlphaMode::Blend && write;
                 pass.set_pipeline(pipeline);
                 if r.skinned {
                     pass.set_vertex_buffer(1, p.skin.as_ref().unwrap().slice(..));
-                } else if aux_pipeline {
-                    pass.set_vertex_buffer(1, p.aux.as_ref().unwrap().slice(..));
+                }
+                if aux_pipeline {
+                    pass.set_vertex_buffer(1 + u32::from(r.skinned), p.aux.as_ref().unwrap().slice(..));
                 }
                 pass.set_bind_group(1, mat, &[]);
                 pass.set_bind_group(
@@ -6077,7 +6610,7 @@ impl PbrRenderer {
             // Toon outlines: the opaque hull again, extruded, front faces culled.
             for r in &draws {
                 let (p, mat, _, alpha, pipelines) = get(r);
-                if alpha.transparent() || !outlined(r) {
+                if alpha.transparent() || !r.casting.visible() || !outlined(r) {
                     continue;
                 }
                 pass.set_pipeline(if r.skinned { &pipelines.outline_skin } else { &pipelines.outline });
@@ -6093,12 +6626,27 @@ impl PbrRenderer {
                 pass.set_vertex_buffer(0, vertex_buffer(r, p).slice(..));
                 draw_prim!(pass, r, p, 0);
             }
+            self.programs.draw(&mut pass, false,&frame_bind);
             if env.show_sky {
                 pass.set_pipeline(&self.sky);
                 pass.set_bind_group(0, &frame_bind, &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.particles.draw(&mut pass);
+            // A surface readback must not mix translucent particle radiance into
+            // albedo, world coordinates, or the measured shadow visibility.
+            if hdr_probe::surface_channel(scene.time) == 0. && !hdr_probe::geometry_only(scene.time) {
+                if reduced_edge.is_some(){self.particles.draw_bucket_range(&mut pass,0);}
+                else {self.particles.draw(&mut pass);}
+            }
+        }
+        if let (Some(edge),Some((low,z)))=(reduced_edge,&t.reduced_particles) {
+            let (_,_,resolve)=self.reduced_pipes.as_ref().expect("selected reduced mode");
+            let source=resolve.bind(d,low,&t.pre_depth,z,edge)?;
+            let color=||Some(wgpu::RenderPassColorAttachment{view:&t.resolved,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}});
+            {let mut rp=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("composite reduced fog and world effects"),color_attachments:&[color()],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
+                resolve.draw(&mut rp,&source);}
+            {let mut rp=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("full resolution foreground effects"),color_attachments:&[color()],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&t.pre_depth,depth_ops:None,stencil_ops:None}),timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
+                self.particles.draw_bucket_range(&mut rp,2);}
         }
         // 5. TAA resolve into the history ping-pong.
         let write = (self.frame_index % 2) as usize;
@@ -6144,7 +6692,7 @@ impl PbrRenderer {
         } else {
             &t.resolved
         };
-        let hdr_out = if transparent_draws.is_empty() && lines.is_empty() && overlay_lines.is_empty() {
+        let hdr_out = if transparent_draws.is_empty() && lines.is_empty() && overlay_lines.is_empty() && !self.programs.has_transparent() {
             hdr_out
         } else {
             let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -6172,6 +6720,15 @@ impl PbrRenderer {
                 &self.copy_hdr,
                 &bind,
             );
+            // Later blended world draws must still be fogged at *their own*
+            // depth; the earlier half-resolution layer only covers opaque depth.
+            let transparent_bind=reduced_edge.map(|_|{
+                let mut f=fu;f.reduced_fog=[0.;4];
+                let b=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("late-surface fog frame"),contents:bytemuck::bytes_of(&f),usage:wgpu::BufferUsages::UNIFORM});
+                frame_bind_with(&t.pre_depth,&b,&self.light_bufs,&t.lighting_array)
+            });
+            let transparent_frame=transparent_bind.as_ref().unwrap_or(&frame_bind);
+            self.programs.bind_scene(&self.gpu, encoder, hdr_out, &t.pre_depth, t.pre_depth.texture().size());
             let depth_attachment = if let Some(writable) = &t.transparency_depth {
                 let source = t.pre_depth.texture();
                 encoder.copy_texture_to_texture(source.as_image_copy(), writable.texture().as_image_copy(), source.size());
@@ -6197,7 +6754,7 @@ impl PbrRenderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_bind_group(0, &frame_bind, &[]);
+                pass.set_bind_group(0, transparent_frame, &[]);
                 for r in transparent_draws {
                     let (p, mat, double, alpha, pipelines) = get(r);
                     let mode = match alpha {
@@ -6230,6 +6787,7 @@ impl PbrRenderer {
                     pass.set_vertex_buffer(0, vertex_buffer(r, p).slice(..));
                     draw_prim!(pass, r, p, 0);
                 }
+                self.programs.draw(&mut pass, true,transparent_frame);
                 // Lines after the blended stage: depth-tested, then overlays.
                 for (list, overlay) in [(&lines, false), (&overlay_lines, true)] {
                     if list.is_empty() {
@@ -6247,6 +6805,8 @@ impl PbrRenderer {
             }
             &t.composite
         };
+        let warped=self.particles.encode_heat(d,encoder,hdr_out,&t.pre_depth)?;
+        let hdr_out=warped.as_ref().unwrap_or(hdr_out);
         // 5b. Keep this frame's HDR color for next frame's reflections.
         let reflections = env.reflections.is_some();
         if reflections {
@@ -6427,6 +6987,27 @@ impl PbrRenderer {
             self.exposure.valid = false;
             self.exposure.last_time = None;
         }
+        // Optics operate on the scene, including transparent scene draws, not on
+        // composited HUD. The thresholded bloom pyramid and exposure meter remain separate.
+        let camera_hdr=if let (Some(opt),Some(views))=(dof,t.dof_targets.as_ref()){
+            let mut packed=[0f32;24];
+            packed[..4].copy_from_slice(&opt.distances);
+            packed[4..6].copy_from_slice(&opt.strengths);
+            packed[8..12].copy_from_slice(&[proj.z_axis.z,proj.w_axis.z,proj.z_axis.w,proj.w_axis.w]);
+            packed[12..21].copy_from_slice(&opt.kernel);
+            let ub=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("camera focus curve"),contents:bytemuck::cast_slice(&packed),usage:wgpu::BufferUsages::UNIFORM});
+            for j in 0..2 {
+                let source=if j==0 {hdr_out}else{&views[0]};
+                let bind=d.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("camera focus"),layout:&self.dof_bgl,entries:&[
+                    wgpu::BindGroupEntry{binding:0,resource:ub.as_entire_binding()},
+                    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(source)},
+                    wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(&t.pre_depth)},
+                    wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(hdr_out)},
+                ]});
+                run(encoder,&views[j],&self.dof_pipes[j],&bind,wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            }
+            &views[1]
+        } else {hdr_out};
         // 7. Tonemap into the caller's target.
         let post_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tonemap"),
@@ -6438,7 +7019,7 @@ impl PbrRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_out),
+                    resource: wgpu::BindingResource::TextureView(camera_hdr),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -6477,6 +7058,14 @@ impl PbrRenderer {
             pass.set_pipeline(&self.tonemap);
             pass.set_bind_group(0, &post_bind, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if hdr_probe::enabled() {
+            let normal_layer=2+u32::from(env.planar_reflection.is_some())+u32::from(pattern.is_some());
+            let mut views=vec![("scene",hdr_out,0),("opaque",&t.resolved,0),("bloom",&t.bloom[0].0,0),("meter",&self.exposure.state[self.exposure.current].1,0),("final",target,0),("pre-normal",&t.normal,normal_layer)];
+            if let Some(light)=&t.screen_surface{views.push(("surface-diffuse-sun",light,normal_layer+1));}
+            if let Some(field)=self.particles.heat_probe(){views.push(("effect-heat-field",field,0));}
+            if let Some((low,z))=&t.reduced_particles{views.push(("fog-particles-rgba",low,0));views.push(("particle-half-depth",z,0));}
+            hdr_probe::record(d,encoder,scene.time,&views);
         }
         // History for the next frame.
         self.targets.as_mut().unwrap().history_valid = env.temporal_aa;
@@ -6608,6 +7197,7 @@ fn fog_model(f: &crysirror_scene::view::Fog) -> f32 {
     match f.model {
         crysirror_scene::view::FogModel::Exponential => 0.,
         crysirror_scene::view::FogModel::Gaussian => 1.,
+        crysirror_scene::view::FogModel::GaussianViewDepth => 3.,
         crysirror_scene::view::FogModel::Smoothstep => 2.,
     }
 }

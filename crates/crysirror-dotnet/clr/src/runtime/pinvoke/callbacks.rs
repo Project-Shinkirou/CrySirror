@@ -758,7 +758,7 @@ impl Runtime {
                         element_type: part.ty.clone(),
                         lengths: vec![1],
                         lower_bounds: vec![0],
-                        elements: vec![value],
+                        elements: vec![value].into(),
                     })?;
                     value = Value::ByRef(ManagedByRef::ArrayElement { array, index: 0 });
                     self.transient_roots.push(value.clone());
@@ -813,7 +813,7 @@ impl Runtime {
                         element_type: part.ty.clone(),
                         lengths: vec![1],
                         lower_bounds: vec![0],
-                        elements: vec![value],
+                        elements: vec![value].into(),
                     })?;
                     let reference = ManagedByRef::ArrayElement { array, index: 0 };
                     homes.push(OutputHome::Converted(RefHome {
@@ -1072,6 +1072,9 @@ impl Runtime {
                     )
                     .into());
                 }
+                if self.game_host {
+                    return Ok(Some(Value::NativeInt(self.game_callback_handle(value.as_object()?)?)));
+                }
                 return Ok(Some(Value::NativeInt(
                     self.native_callback_pointer(&value, &ty)? as isize,
                 )));
@@ -1127,6 +1130,9 @@ impl Runtime {
                     if generic { "TDelegate" } else { "t" },
                     "Type must be a non-generic delegate.",
                 ));
+            }
+            if self.game_host {
+                return Ok(Some(Value::Object(self.game_callback(pointer as isize, &ty)?)));
             }
             let value = self.native_delegate_from_pointer(pointer, &ty)?;
             if generic && !self.assignable(&value, &ty)? {
@@ -1209,7 +1215,7 @@ impl Runtime {
             };
             let mut args = vec![invocation.target.clone()];
             args.extend_from_slice(arguments);
-            Ok((CallTarget::External(target), args))
+            Ok((CallTarget::External(std::sync::Arc::new(target)), args))
         })())
     }
 }

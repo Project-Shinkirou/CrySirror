@@ -19,19 +19,16 @@ impl Runtime {
         object: ObjectRef,
         ty: &TypeHandle,
     ) -> VmResult<Value> {
-        let actual = self.base_type_name(ty)?;
-        let type_name = match actual.as_str() {
-            LIST_KEYS => "System.Collections.Generic.SortedDictionary`2+KeyCollection+Enumerator".into(),
-            LIST_VALUES => "System.Collections.Generic.SortedDictionary`2+ValueCollection+Enumerator".into(),
-            _ => actual.clone() + "+Enumerator",
-        };
-        let enum_ty = self.ordered_generic(&type_name, &ty.generic_args);
+        let enum_ty = self.ordered_generic(
+            &(self.base_type_name(ty)? + "+Enumerator"),
+            &ty.generic_args,
+        );
         let mode = i32::from(self.base_type_name(&e.owner)? == "System.Collections.IDictionary");
         let path = self.ordered_left_path(self.ordered_link(object, ROOT)?)?;
         let stack = self.make_array(TypeHandle::builtin(28), path)?;
         let record = StructValue {
             ty: enum_ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&enum_ty, OWNER), Value::Object(object)),
                 (field(&enum_ty, NODE), Value::Null),
                 (field(&enum_ty, POSITION), Value::I32(0)),
@@ -41,9 +38,7 @@ impl Runtime {
             ]),
         };
         let value = Value::Struct(Box::new(record));
-        let list_interface = matches!(actual.as_str(), LIST_KEYS | LIST_VALUES)
-            || (actual == LIST && matches!(e.signature.return_type, TypeSig::GenericInst { is_value_type: false, .. }));
-        if e.owner == *ty && !list_interface {
+        if e.owner == *ty {
             Ok(value)
         } else {
             Ok(Value::Object(
@@ -204,7 +199,7 @@ impl Runtime {
                 return Err(invalid("ordered cursor stack is not an array").into());
             };
             lengths[0] = path.len();
-            *elements = path;
+            *elements = path.into();
             record.fields.insert(field(ty, POSITION), Value::I32(0));
             record.fields.insert(field(ty, NODE), Value::Null);
             self.ordered_write_record(&args[0], record)?;
@@ -218,7 +213,7 @@ impl Runtime {
             .as_object()?;
         let next = match self.heap.get(stack)? {
             ObjectData::Array { elements, .. } => {
-                elements.last().map(Value::as_object).transpose()?
+                elements.last().map(|v| v.as_object()).transpose()?
             }
             _ => return Err(invalid("ordered cursor stack is not an array").into()),
         };
@@ -234,7 +229,7 @@ impl Runtime {
                 .try_reserve(path.len())
                 .map_err(|_| managed("System.OutOfMemoryException", "ordered cursor stack"))?;
             elements.pop();
-            elements.extend(path);
+            elements.extend(path)?;
             lengths[0] = elements.len();
         }
         record.fields.insert(

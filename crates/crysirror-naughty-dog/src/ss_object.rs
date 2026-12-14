@@ -36,7 +36,7 @@ impl Ctx<'_> {
     /// process's entity handle, independently of the process name.
     pub(super) fn object(&self, name: u32) -> u32 {
         if name == sid("self") {
-            return self.proc.and_then(|p| self.inner.procs[p].spawner).unwrap_or(0);
+            return self.proc.map(|p| { let p = &self.inner.procs[p]; p.spawner.unwrap_or(p.name) }).unwrap_or(0);
         }
         self.inner.process(name).and_then(|p| self.inner.procs[p].spawner).unwrap_or(name)
     }
@@ -202,8 +202,12 @@ impl Ctx<'_> {
                 if let Some(agent) = self.world.agents_ref().and_then(|x| x.get(who)) {
                     return ok(agent.health.to_bits());
                 }
+                // The active player can also have a registered spawner.
+                // 146670 uses the character component, not the object type.
+                if who == sid("player") && self.world.locator(who).is_some() {
+                    return ok(self.world.player_health().to_bits());
+                }
                 match self.world.object_type(who) {
-                    None if who == sid("player") => ok(self.world.player_health().to_bits()),
                     None => {
                         self.inner.error(format!("get-object-health: Object {who:#010x} was not found"));
                         ok(0)
@@ -240,7 +244,7 @@ impl Ctx<'_> {
                     return ok(0);
                 }
                 let who = self.object(a[0]);
-                self.world.stop_animation(who);
+                self.world.stop_animation(who, if n>1 {a[1]} else {6});
                 ok(0)
             }
             // (spline-activate spline on?): bit 61 of the spline's flags

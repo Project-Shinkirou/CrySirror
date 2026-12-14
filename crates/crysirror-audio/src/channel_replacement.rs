@@ -211,7 +211,7 @@ impl ChannelAudio {
         let budget = self.jobs.budget.clone();
         ensure!(
             budget
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n
                     .checked_add(bytes)
                     .filter(|n| *n <= 512 * 1024 * 1024))
                 .is_ok(),
@@ -219,6 +219,7 @@ impl ChannelAudio {
         );
         let charge = Arc::new(Charge { budget, bytes });
         let realtime = self.jobs.nonblocking;
+        let midi_bank = self.midi_banks.get(&owner).and_then(std::sync::Weak::upgrade);
         let workers = pool.clone();
         let task = pool.spawn(move |cancel| {
             let mut out = Vec::with_capacity(inputs.len());
@@ -256,9 +257,9 @@ impl ChannelAudio {
                     } => {
                         let gain = p.decode_gain;
                         (
-                            asset(encoded, gain, storage.as_ref())?,
+                            asset(encoded, gain, storage.as_ref(), midi_bank.as_deref())?,
                             intro
-                                .map(|s| asset(s, gain, storage.as_ref()))
+                                .map(|s| asset(s, gain, storage.as_ref(), midi_bank.as_deref()))
                                 .transpose()?,
                             p,
                         )
@@ -312,7 +313,7 @@ impl ChannelAudio {
                         .context("replacement resident PCM sum")?;
                     let budget = charge.budget.clone();
                     budget
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                             used.checked_add(output)
                                 .filter(|used| *used <= 512 * 1024 * 1024)
                         })

@@ -387,9 +387,11 @@ pub fn exec_storage(rt: &mut Rt, name: &str) -> Result<Variant> { exec_storage_w
 
 // Original Scripts.execStorage/evalStorage take context as argument THREE,
 // unlike the string variants whose name/line arguments put it at FOUR.
+// The mode string carries the `o<N>` offset KAG bookmarks use to skip the
+// thumbnail image in front of the save payload; the host splits offset and
+// codec letters (`split_stream_offset`), it is not read-mode specific.
 fn script_storage_context(args:&[Variant])->Result<(String,Option<ObjectHandle>)> {
     let mode=match args.get(1) {None|Some(Variant::Void)=>String::new(),Some(v)=>v.to_tjs_string()?};
-    if !mode.is_empty() {return Err(unsupported("Scripts storage read mode","offset/encoding-specific stream modes"));}
     let context=match args.get(2) {None|Some(Variant::Void|Variant::Null)=>None,Some(v)=>Some(object_arg(v).ok_or_else(||TjsError::runtime("Scripts storage context must be an object or null"))?)};
     Ok((mode,context))
 }
@@ -757,7 +759,10 @@ fn install_storages(rt: &mut Rt) {
                     crate::varfile_plugin::exists(rt,&name)?
                 } else if crate::psbfile_plugin::is_uri(&name) {
                     crate::psbfile_plugin::exists(rt, &name)?
-                } else { rt.host().storage()?.resolve(&name).is_some() };
+                } else {
+                    let storage = rt.host().storage()?;
+                    storage.resolve(&name).is_some() || storage.save_exists(&name)
+                };
                 if !found && std::env::var_os("CRYSIRROR_KRKR_TRACE_STORAGE").is_some() {
                     rt.host_mut().push_log(format!("[storage miss] {name}"));
                 }
@@ -2926,10 +2931,7 @@ fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> R
     if int(&a, 1, 0x1fffffff)? != 0x1fffffff {
         return Err(unsupported("Layer.loadImages colour key", "colour-keyed image decoding"));
     }
-    if crate::storage::save_path(&name)
-        .map_err(|e| TjsError::runtime(e.to_string()))?
-        .is_some()
-    {
+    if rt.host().storage()?.save_exists(&name) {
         let mut bytes = rt.host().storage()?.read_limited(&name, 64 * 1024 * 1024)
             .map_err(|e| TjsError::runtime(format!("read save image `{name}`: {e}")))?;
         let end = crate::plugin_ports::packinone::image_end(&bytes)

@@ -204,6 +204,13 @@ pub(super) struct CallIndex<'m> {
     names: Vec<&'m str>,
     targets: Vec<(u64, u32, u32)>,
 }
+#[derive(Debug)]
+pub(crate) struct UnregisteredCallee(pub u64);
+impl std::fmt::Display for UnregisteredCallee {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {write!(f,"no registered native callee at guest VA {:#x}",self.0)}
+}
+impl std::error::Error for UnregisteredCallee {}
+
 impl<'m> CallIndex<'m> {
     pub(super) fn build(
         meta: &crate::Metadata<'m>,
@@ -246,7 +253,7 @@ impl<'m> CallIndex<'m> {
             .targets
             .get(i)
             .filter(|entry| entry.0 == va)
-            .with_context(|| format!("no registered native callee at guest VA {va:#x}"))?;
+            .ok_or(UnregisteredCallee(va))?;
         ensure!(
             self.targets.get(i + 1).is_none_or(|entry| entry.0 != va),
             "ambiguous shared native destination {va:#x}"
@@ -491,6 +498,52 @@ mod tests {
             );
         }
         assert_eq!(module.compiled_count(), 1);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires an empty private CRYSIRROR_CLR_LLVM_CACHE and system clang"]
+    fn llvm_pe32_domain_keeps_method_identity_across_reload() -> Result<()> {
+        use std::time::{Duration, Instant};
+        // Use the actual PE/metadata loader and let the domain publish origins.
+        // Resolve the same two methods in opposite orders to vary CLR handles.
+        for (wrapper_first, changed) in [(true, false), (false, false), (true, true)] {
+            let (metadata, mut image) = pe32_fixture();
+            if changed {
+                image[0x22] ^= 1; // Unused DOS header byte, same method body.
+            }
+            let mut module = crate::LoadedModule::load(metadata, image)?;
+            let runtime = module.shared_runtime();
+            let start = Instant::now();
+            for i in 0..512i32 {
+                let x = i.wrapping_mul(0x7fff_ffff);
+                let y = i.wrapping_sub(200);
+                if (i % 2 == 0) == wrapper_first {
+                    let result = module.invoke_static(
+                        "Example", "", "Math", "CallSubtractThenAddSeven", &[x, y],
+                    )?;
+                    assert_eq!(result, Some(x.wrapping_sub(y).wrapping_add(7)));
+                } else {
+                    let result = module.invoke_static_token("Example.dll", 0x0600_0001, &[x, y])?;
+                    assert_eq!(result, Some(x.wrapping_sub(y)));
+                }
+                if i == 255 {
+                    loop {
+                        let (cold, hits, _, _, rejected) = runtime.lock()?.llvm_stats().unwrap();
+                        assert_eq!(rejected, 0);
+                        if cold + hits == 1 {
+                            assert_eq!(hits, usize::from(!wrapper_first));
+                            break;
+                        }
+                        assert!(start.elapsed() < Duration::from_secs(5), "LLVM timeout");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+            assert_eq!(module.compiled_count(), 2);
+            assert!(runtime.lock()?.llvm_stats().unwrap().3 > 100);
+        }
         Ok(())
     }
 

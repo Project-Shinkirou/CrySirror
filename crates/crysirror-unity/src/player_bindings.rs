@@ -3,10 +3,7 @@
 //! The player owns the clock and publishes one snapshot for each callback phase.
 use anyhow::{Context, Result, ensure};
 use crysirror_dotnet::clr::{Error, Runtime, Value, runtime::MethodKey};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 pub struct PlayerIdentity {
     pub company_name: String,
@@ -66,6 +63,28 @@ impl PlayerClock {
     }
 }
 
+/// The serialized file header contains UnityEditor.BuildTarget, while guest
+/// code compares UnityEngine.RuntimePlatform. Width-specific standalone builds
+/// report the same platform. Unknown build targets may still be inspected.
+pub(crate) fn install_platform(vm: &mut Runtime, build_target: i32) {
+    vm.bind(
+        MethodKey::new("UnityEngine.Application", "get_platform", &[], true),
+        move |_, _| {
+            let runtime_platform = match build_target {
+                2 | 3 | 4 | 27 => 1, // OSXPlayer
+                5 | 19 => 2,         // WindowsPlayer
+                17 | 24 | 25 => 13,  // LinuxPlayer
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "Unity RuntimePlatform for BuildTarget {build_target}"
+                    )));
+                }
+            };
+            Ok(Some(Value::I32(runtime_platform)))
+        },
+    );
+}
+
 /// Registers the no-argument internal calls present in the 2017.4, 2018.2,
 /// and 2019.4 player CoreModule assemblies. In 2017.4 isEditor is an
 /// internal call. Later players supply its managed method body.
@@ -90,31 +109,12 @@ pub fn install(vm: &mut Runtime, identity: PlayerIdentity) -> PlayerClock {
         |_, _| Ok(Some(Value::I32(0))),
     );
 
-    // The embedded player runs with profiling disabled. A null marker
-    // keeps scoped managed instrumentation inert without native pointers.
-    vm.bind(
-        MethodKey::new(
-            "Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility",
-            "CreateMarker",
-            &[
-                "System.String",
-                "System.UInt16",
-                "Unity.Profiling.LowLevel.MarkerFlags",
-                "System.Int32",
-            ],
-            true,
-        ),
-        |_, _| Ok(Some(Value::NativeInt(0))),
-    );
-
     let clock = PlayerClock::default();
     let getters: &[(&str, fn(FrameTime) -> Value)] = &[
         ("get_frameCount", |t| Value::I32(t.frame_count)),
         ("get_time", |t| Value::F32(t.time as f32)),
         ("get_deltaTime", |t| Value::F32(t.delta_time)),
         ("get_unscaledTime", |t| Value::F32(t.unscaled_time as f32)),
-        ("get_realtimeSinceStartup", |t| Value::F32(t.unscaled_time as f32)),
-        ("get_realtimeSinceStartupAsDouble", |t| Value::F64(t.unscaled_time)),
         ("get_unscaledDeltaTime", |t| {
             Value::F32(t.unscaled_delta_time)
         }),
@@ -135,104 +135,6 @@ pub fn install(vm: &mut Runtime, identity: PlayerIdentity) -> PlayerClock {
     clock
 }
 
-/// Keep the managed focus getter tied to the host's window observation.
-pub fn install_focus(vm: &mut Runtime, focused: bool) -> Arc<AtomicBool> {
-    let focus = Arc::new(AtomicBool::new(focused));
-    let observed = Arc::clone(&focus);
-    vm.bind(
-        MethodKey::new("UnityEngine.Application", "get_isFocused", &[], true),
-        move |_, _| Ok(Some(Value::I32(i32::from(observed.load(Ordering::Relaxed))))),
-    );
-    focus
-}
-
-const INPUT_SYSTEM: &str = "UnityEngineInternal.Input.NativeInputSystem";
-const DESKTOP_INPUT_DEVICES: &[&str] = &["Keyboard", "Mouse"];
-
-pub(crate) struct InputDiscovery {
-    enabled: Arc<AtomicBool>,
-    assembly: usize,
-    next_device: usize,
-}
-
-impl InputDiscovery {
-    pub(crate) fn publish(&mut self, vm: &mut Runtime) -> Result<()> {
-        while self.enabled.load(Ordering::Relaxed)
-            && let Some(device) = DESKTOP_INPUT_DEVICES.get(self.next_device)
-        {
-            let descriptor = serde_json::json!({"type": device}).to_string();
-            let descriptor = Value::Object(vm.string(&descriptor)?);
-            let id = i32::try_from(self.next_device + 1)?;
-            vm.invoke_static(
-                self.assembly,
-                INPUT_SYSTEM,
-                "NotifyDeviceDiscovered",
-                &[Value::I32(id), descriptor],
-            )?;
-            self.next_device += 1;
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn install_input_discovery(
-    vm: &mut Runtime,
-    clock: &PlayerClock,
-) -> Option<InputDiscovery> {
-    let assembly = vm
-        .assemblies()
-        .find(|(id, assembly)| {
-            assembly.name == "UnityEngine.InputModule"
-                && vm.find_type(*id, INPUT_SYSTEM).is_ok()
-        })?
-        .0;
-    let enabled = Arc::new(AtomicBool::new(false));
-    let requested = Arc::clone(&enabled);
-    vm.bind(
-        MethodKey::new(
-            INPUT_SYSTEM,
-            "set_hasDeviceDiscoveredCallback",
-            &["System.Boolean"],
-            true,
-        ),
-        move |_, args| {
-            requested.store(args[0].as_i32()? != 0, Ordering::Relaxed);
-            Ok(None)
-        },
-    );
-    // Keyboard and mouse are supplied by the host. Only polled hardware uses
-    // Unity's requested device polling frequency.
-    vm.bind(
-        MethodKey::new(INPUT_SYSTEM, "SetPollingFrequency", &["System.Single"], true),
-        |_, args| {
-            if !matches!(args, [Value::F32(hertz)] if hertz.is_finite() && *hertz > 0.0) {
-                return Err(Error::Host("Unity input polling frequency must be positive".into()));
-            }
-            Ok(None)
-        },
-    );
-    let clock = clock.clone();
-    vm.bind(
-        MethodKey::new(INPUT_SYSTEM, "get_currentTime", &[], true),
-        move |_, _| Ok(Some(Value::F64(clock.sample()?.unscaled_time))),
-    );
-    // Both input timestamps and Time.realtimeSinceStartup use the player clock.
-    vm.bind(
-        MethodKey::new(
-            INPUT_SYSTEM,
-            "get_currentTimeOffsetToRealtimeSinceStartup",
-            &[],
-            true,
-        ),
-        |_, _| Ok(Some(Value::F64(0.0))),
-    );
-    Some(InputDiscovery {
-        enabled,
-        assembly,
-        next_device: 0,
-    })
-}
-
 /// The logical game render target, shared by window presentation and headless capture.
 pub fn install_screen(vm: &mut Runtime, canvas: [u32; 2]) -> Result<()> {
     for (getter, extent) in [("get_width", canvas[0]), ("get_height", canvas[1])] {
@@ -244,6 +146,35 @@ pub fn install_screen(vm: &mut Runtime, canvas: [u32; 2]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(feature = "player")]
+pub(crate) fn string_array(
+    vm: &mut Runtime,
+    items: impl ExactSizeIterator<Item = String>,
+) -> Result<Value, Error> {
+    use crysirror_dotnet::clr::{TypeHandle, value::ObjectData};
+    vm.heap.check_array_allocation_for_type(
+        &TypeHandle::builtin(14),
+        items.len(),
+        1,
+        &Value::Null,
+    )?;
+    let mut roots = Vec::with_capacity(items.len());
+    for name in items {
+        let obj = vm.string(&name)?;
+        roots.push(vm.root(obj)?);
+    }
+    let elements = roots
+        .iter()
+        .map(|r| Value::Object(r.object()))
+        .collect::<Vec<_>>();
+    Ok(Value::Object(vm.heap.allocate(ObjectData::Array {
+        element_type: TypeHandle::builtin(14),
+        lengths: vec![elements.len()],
+        lower_bounds: vec![0],
+        elements: elements.into(),
+    })?))
 }
 
 #[cfg(test)]
@@ -259,6 +190,68 @@ mod tests {
         assert_eq!(player.product_name, "Game 2");
         assert_eq!(player.unity_version, "2019.4.9f1");
         assert!(PlayerIdentity::from_app_info("2019.4.9f1", b"studio only").is_err());
+    }
+
+    #[test]
+    #[ignore = "set UNITY_DATA to the original Koikatsu Sunshine data directory"]
+    fn installed_addressables_select_the_windows_player_target() -> Result<()> {
+        use crysirror_core::service::MemoryAssetReader;
+        use std::{fs, path::PathBuf};
+        let data = PathBuf::from(std::env::var_os("UNITY_DATA").context("UNITY_DATA")?);
+        let managers = crate::SerializedFile::open(Arc::new(MemoryAssetReader(
+            fs::read(data.join("globalgamemanagers"))?.into(),
+        )))?;
+        ensure!(
+            matches!(managers.platform, 5 | 19),
+            "expected original Windows build target, found {}",
+            managers.platform
+        );
+        let mut vm = Runtime::new();
+        let managed = data.join("Managed");
+        for f in [
+            "mscorlib.dll",
+            "System.dll",
+            "System.Core.dll",
+            "netstandard.dll",
+        ] {
+            vm.load_assembly(&fs::read(managed.join(f))?)?;
+        }
+        let core = vm.load_assembly(&fs::read(managed.join("UnityEngine.CoreModule.dll"))?)?;
+        let addressables = vm.load_assembly(&fs::read(managed.join("Unity.Addressables.dll"))?)?;
+        install_platform(&mut vm, managers.platform);
+        for (name, value) in [
+            ("get_platform", 2),
+            ("get_isMobilePlatform", 0),
+            ("get_isConsolePlatform", 0),
+        ] {
+            assert_eq!(
+                vm.invoke_static(core, "UnityEngine.Application", name, &[])?,
+                Some(Value::I32(value))
+            );
+        }
+        assert_eq!(
+            vm.invoke_static(
+                addressables,
+                "UnityEngine.AddressableAssets.PlatformMappingService",
+                "GetPlatform",
+                &[]
+            )?,
+            Some(Value::I32(1))
+        );
+        assert!(data.join("StreamingAssets/aa/Windows").is_dir());
+        for (build_target, platform) in [(5, 2), (2, 1), (24, 13)] {
+            install_platform(&mut vm, build_target);
+            assert_eq!(
+                vm.invoke_static(core, "UnityEngine.Application", "get_platform", &[])?,
+                Some(Value::I32(platform))
+            );
+        }
+        install_platform(&mut vm, -2);
+        assert!(
+            vm.invoke_static(core, "UnityEngine.Application", "get_platform", &[])
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

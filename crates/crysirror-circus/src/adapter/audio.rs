@@ -5,16 +5,50 @@ use crate::machine::{MixerControls, MusicAsset};
 mod duck;
 const GROUPS: [&str; 3] = ["circus/music", "circus/sfx", "circus/voice"];
 
-#[derive(Default)]
 pub(super) struct AudioMetadata {
     pub loops:BTreeMap<String,[u64;2]>,
     pub sfx_prefixes:Vec<String>,
 }
-pub(super) fn load_music_loops(storage: &dyn ClientStorage) -> Result<AudioMetadata> {
-    // The table contains frame ranges and dedicated channel prefixes. The
-    // mixer already handles whole-source looping and ordinary channels when
-    // that metadata is unavailable.
-    super::resource::read_native_metadata(storage, |image| {
+pub(super) fn load_music_loops(storage: &dyn ClientStorage, native_profile: Option<crate::Profile>) -> Result<AudioMetadata> {
+    // The loop table is native data, not code.43C390 converts these decoded
+    // frame indices into byte offsets with channels*bits_per_sample/8.
+    const BUILD_SHA: &str = "178ee9a5e34356b11942213e2e32a34afe4933c90d563bf5a3d6402250f54ab7";
+    let candidates = storage
+        .list(Mount::Asset, "")?
+        .into_iter()
+        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
+        .collect::<Vec<_>>();
+    ensure!(
+        candidates.len() <= 32,
+        "Circus native metadata executable candidate limit"
+    );
+    let mut remaining = crysirror_resource::pe::MAX_PE_BYTES as u64;
+    for name in candidates {
+        let path = VfsPath::new(Mount::Asset, &name)?;
+        let metadata = storage
+            .metadata(Mount::Asset, path.relative())?
+            .context("Circus native metadata file missing")?;
+        if metadata.is_directory {
+            continue;
+        }
+        let size = metadata
+            .size
+            .context("Circus native metadata file size unavailable")?;
+        ensure!(size <= remaining, "Circus native metadata read budget");
+        remaining -= size;
+        let reader = storage.open_read(&path)?;
+        let bytes = crysirror_resource::read_all(reader.as_ref(), size)?;
+        let Ok(image) = crysirror_resource::pe::PeData::parse(&bytes) else {
+            continue;
+        };
+        let digest = image
+            .sha256()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        if digest != BUILD_SHA {
+            continue;
+        }
         let mut sfx_prefixes=Vec::new();
         for index in 0..256u64 {
             let row=image.va_slice(0x4b32b0+index*16,16)?;
@@ -53,7 +87,24 @@ pub(super) fn load_music_loops(storage: &dyn ClientStorage) -> Result<AudioMetad
             );
         }
         bail!("Circus native music loop metadata lacks terminator");
-    })
+    }
+    if matches!(
+        native_profile,
+        Some(
+            crate::Profile::Dc4
+                | crate::Profile::Adv32A9f9a
+                | crate::Profile::Adv32A6b9
+                | crate::Profile::Adv32A9e97
+        )
+    ) {
+        return Ok(AudioMetadata {
+            loops: BTreeMap::new(),
+            sfx_prefixes: Vec::new(),
+        });
+    }
+    bail!(
+        "Circus native music loop profile requires a recognized original executable as read-only data"
+    )
 }
 impl Bridge<'_> {
     pub(super) fn release_native_group(&mut self,kind:u8,forced:bool,steps:u32)->Result<bool>{
@@ -80,7 +131,6 @@ impl Bridge<'_> {
         let handle=if let Some((expected,expected_steps,handle))=self.services.sound_release_pending {
             ensure!(expected==channel&&expected_steps==steps,"Circus sound release continuation changed");handle
         }else{
-            self.poll_native_release_queues(false)?;
             let dc3=self.services.native_profile==Some(crate::Profile::Dc3WithYou);
             let handle=self.host.begin_audio_release(self.client,AudioReleaseSpec{source_channel:channel,tail_channel:channel,threshold_db100:if dc3{-10000}else{-3000},target_above_db100:if dc3{-10000}else{-3000},target_below_db100:-10000,steps,pan:None,playback_rate:None,freeze_group_gain:true,release_tail_when_source_missing:true})?;
             self.services.sound_release_pending=Some((channel,steps,handle));handle
@@ -201,7 +251,6 @@ impl Bridge<'_> {
         let handle = if let Some(handle) = self.services.music_release_pending {
             handle
         } else {
-            self.poll_native_release_queues(false)?;
             let handle = self.host.begin_audio_release(
                 self.client,
                 AudioReleaseSpec {
@@ -246,35 +295,32 @@ impl Bridge<'_> {
         self.services.audio_update_due = false;
         self.advance_native_balance()?;
         self.advance_native_duck()?;
-        self.poll_native_release_queues(true)?;
+        self.advance_native_release_queues()?;
         self.declare_native_duck(policy)?;
         Ok(())
     }
-    /// Reclaim retired handles even during batches that admit several audio
-    /// commands before an update. Only an admitted frame advances the fades.
-    pub(super) fn poll_native_release_queues(&mut self, advance: bool) -> Result<()> {
+    ///Advance engine-owned releases once per admitted native frame, without
+    ///borrowing another generation's auto-dialogue/duck policy.
+    pub(super) fn advance_native_release_queues(&mut self)->Result<()> {
         use crysirror_core::service::AudioReleasePhase as Phase;
-        let mut index = 0;
-        while let Some(&(handle, updates)) = self.services.music_releases.get(index) {
+        let mut active = Vec::new();
+        for (handle, updates) in self.services.music_releases.drain(..) {
             let info = self.host.audio_release_info(self.client, handle)?;
             if matches!(info.phase, Phase::Complete | Phase::Cancelled) {
-                self.host.release_audio_release(self.client, handle)?;
-                self.services.music_releases.remove(index);
                 if let Some(channel)=self.services.sound_release_channels.remove(&handle.generation) {
                     if info.phase==Phase::Complete {self.services.stopped_audio.push(channel);}
                 }
-                continue;
-            }
-            if advance {
+                self.host.release_audio_release(self.client, handle)?;
+            } else {
                 let updates = updates
                     .checked_add(1)
                     .context("Circus audio update overflow")?;
                 self.host
                     .advance_audio_release(self.client, handle, updates)?;
-                self.services.music_releases[index].1 = updates;
+                active.push((handle, updates));
             }
-            index += 1;
         }
+        self.services.music_releases = active;
         Ok(())
     }
 
@@ -427,10 +473,16 @@ impl Bridge<'_> {
             let prepared = self.host.audio_preparation(self.client, ticket)?;
             match prepared.phase {
                 AudioPreparePhase::Pending => return Ok(false),
-                AudioPreparePhase::Failed => bail!(
-                    "Circus audio preparation: {}",
-                    prepared.error.unwrap_or("unknown error".into())
-                ),
+                AudioPreparePhase::Failed => {
+                    let error = prepared
+                        .error
+                        .unwrap_or_else(|| "audio preparation failed".into());
+                    self.host.release_audio(self.client, ticket)?;
+                    self.services.audio = None;
+                    self.services.balance_tracks.remove(&channel);
+                    log::warn!("circus: sound '{name}' unavailable, continuing without it: {error}");
+                    return Ok(true);
+                }
                 AudioPreparePhase::Ready => {
                     //43C390 applies43B630 to the entire voice pool only after
                     //the new buffer has actually been published by its owner.
@@ -442,11 +494,18 @@ impl Bridge<'_> {
                 }
             }
         }
-        let Some(Prepared::Audio(bytes, archive)) = self
+        let prepared = match self
             .services
             .prepare(Work::Audio(name.into(), voice), self.client)?
-        else {
-            return Ok(false);
+        {
+            Some(prepared) => prepared,
+            None => return Ok(false),
+        };
+        let (bytes, archive) = match prepared {
+            Prepared::Audio(bytes, archive) => (bytes, archive),
+            //The worker already warned; the sound counts as finished.
+            Prepared::AudioUnavailable => return Ok(true),
+            _ => bail!("Circus audio worker type"),
         };
         if let Some(archive) = archive {
             self.services.voice_archive = Some(archive);
@@ -468,7 +527,13 @@ impl Bridge<'_> {
         let parameters=AudioParameters{bus:if voice{PcmBus::Voice}else if channel==0{PcmBus::Music}else{PcmBus::Sfx},mix_group:Some(GROUPS[kind].into()),looping,loop_start,loop_end,..Default::default()};
         let request=if resident {AudioRequest::PlayResident{channel,source,intro:None,parameters}}else{AudioRequest::Play{channel,source,intro:None,parameters}};
         self.services.resident_next_music=false;
-        let ticket=self.host.begin_audio(self.client,request)?;
+        let ticket=match self.host.begin_audio(self.client,request) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                log::warn!("circus: sound '{name}' unavailable, continuing without it: {error:#}");
+                return Ok(true);
+            }
+        };
         self.services.audio = Some((channel, name.into(), ticket));
         Ok(false)
     }

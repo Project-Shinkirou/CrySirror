@@ -70,6 +70,27 @@ pub struct BodyDesc {
     pub character: bool,
     pub locked_translation: [bool; 3],
     pub locked_rotation: [bool; 3],
+    /// Explicit mass distribution replacing the one the colliders imply
+    /// (Unity `Rigidbody.centerOfMass`/`inertiaTensor`). Requires `mass`.
+    pub mass_override: Option<MassOverride>,
+}
+
+/// A body's local mass center and principal inertia frame; `None` parts
+/// keep the values the colliders imply.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MassOverride {
+    pub center: Option<Vec3>,
+    /// Principal moments of inertia (kg·m²) and the frame's rotation.
+    pub inertia: Option<(Vec3, glam::Quat)>,
+}
+
+/// Effective local mass properties of a body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalMass {
+    pub mass: f32,
+    pub center: Vec3,
+    pub inertia: Vec3,
+    pub inertia_rotation: glam::Quat,
 }
 impl Default for BodyDesc {
     fn default() -> Self {
@@ -88,6 +109,7 @@ impl Default for BodyDesc {
             character: false,
             locked_translation: [false; 3],
             locked_rotation: [false; 3],
+            mass_override: None,
         }
     }
 }
@@ -150,6 +172,9 @@ pub struct ColliderDesc {
     pub groups: CollisionGroups,
     pub enabled: bool,
     pub contact_force_threshold: Option<f32>,
+    /// Caller identity of this collider for pair filtering (0: untagged).
+    #[serde(default)]
+    pub tag: u32,
 }
 impl Default for ColliderDesc {
     fn default() -> Self {
@@ -163,6 +188,7 @@ impl Default for ColliderDesc {
             groups: CollisionGroups::default(),
             enabled: true,
             contact_force_threshold: None,
+            tag: 0,
         }
     }
 }

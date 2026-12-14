@@ -16,12 +16,14 @@ path = "src/main.rs"
 # Every native VM and format provider is linked unconditionally: a plain
 # `cargo build` is the complete player, including nfs:// and smb:// game
 # sources on the host. Only host-device choices remain optional.
-default = ["audio", "gamepad", "nfs", "smb"]
+default = ["audio", "gamepad", "nfs", "smb", "embedded-host"]
+embedded-host = []
 audio = ["crysirror-audio/cpal-output"]
-gamepad = ["dep:gilrs"]
-nfs = ["crysirror-launch/nfs", "crysirror-siglus-integrated/nfs", "crysirror-bgi-integrated/nfs", "crysirror-softpal/nfs", "crysirror-rfvp-integrated/nfs"]
-smb = ["crysirror-launch/smb", "crysirror-siglus-integrated/smb", "crysirror-bgi-integrated/smb", "crysirror-softpal/smb", "crysirror-rfvp-integrated/smb"]
+gamepad = ["dep:crysirror-gamepad"]
+nfs = ["crysirror-launch/nfs", "crysirror-siglus-integrated/nfs", "crysirror-bgi-integrated/nfs", "crysirror-softpal/nfs", "crysirror-rfvp-integrated/nfs", "crysirror-cmvs-integrated/nfs"]
+smb = ["crysirror-launch/smb", "crysirror-siglus-integrated/smb", "crysirror-bgi-integrated/smb", "crysirror-softpal/smb", "crysirror-rfvp-integrated/smb", "crysirror-cmvs-integrated/smb"]
 acoustics-obvhs = ["crysirror-engine/acoustics-obvhs"]
+validation-bypass-license = ["crysirror-circus/validation-bypass-license"]
 
 [dependencies]
 crysirror-launch = { workspace = true, features = ["unity-player"] }
@@ -33,6 +35,7 @@ crysirror-avg32.workspace = true
 crysirror-krkr.workspace = true
 crysirror-rfvp.workspace = true
 crysirror-rfvp-integrated = {path="../crysirror-rfvp-integrated"}
+crysirror-cmvs-integrated = { workspace = true, features = ["wgpu-renderer"] }
 crysirror-rfvp-vm.workspace = true
 crysirror-siglus-integrated.workspace = true
 crysirror-nscripter.workspace = true
@@ -70,7 +73,7 @@ clap = { version = "4.5", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
 cap-std.workspace = true
-gilrs = { version = "=0.11.2", optional = true }
+crysirror-gamepad = { workspace = true, optional = true, features = ["native"] }
 crysirror-scene.workspace = true
 
 # Native menu bar (Apache-2.0 OR MIT): macOS app menu, Windows HWND menu.
@@ -87,3 +90,6 @@ tempfile = "3.12"
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+crysirror-input-settings = { path = "../crysirror-input-settings" }

@@ -4,6 +4,7 @@
 use super::*;
 
 mod join;
+mod utf16_ptr;
 
 pub(super) fn call(
     vm: &mut Runtime,
@@ -66,6 +67,8 @@ pub(super) fn call(
     match e.name.as_str() {
         ".ctor" if offset == 1 => {
             let chars = match p.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                _ if matches!(e.signature.params.first(),Some(TypeSig::Ptr(t)) if **t==TypeSig::Char) =>
+                    utf16_ptr::read(vm,e,args)?,
                 ["System.ReadOnlySpan`1[System.Char]"]
                     if e.signature.return_type == TypeSig::Void
                         && e.signature.generic_arity == 0 && e.method_args.is_empty()
@@ -149,7 +152,7 @@ pub(super) fn call(
                     chars
                         .try_reserve_exact(length)
                         .map_err(|error| Error::ResourceLimit(error.to_string()))?;
-                    for value in &elements[start..end] {
+                    for value in elements.range_to_vec(start, end - start)? {
                         chars.push(value.as_i32()? as u16);
                     }
                     chars
@@ -182,10 +185,22 @@ pub(super) fn call(
         "ToString" if offset == 1 && parameters.is_empty() => Ok(Some(args[0].clone())),
         "Concat" if offset == 0 => {
             let mut text = Vec::new();
+            let mut append = |vm: &mut Runtime, value: &Value| -> VmResult<()> {
+                let units = vm.intrinsic_text(value, true)?;
+                let total = text.len().checked_add(units.len()).ok_or_else(|| managed("System.OutOfMemoryException", "concatenated string length"))?;
+                vm.heap.check_string_allocation(total)?;
+                text.try_reserve(units.len()).map_err(|_| managed("System.OutOfMemoryException", "concatenated string allocation"))?;
+                text.extend(units);
+                Ok(())
+            };
             if p.len() == 1 && (p[0] == "System.String[]" || p[0] == "System.Object[]") {
-                let values = vm.array_elements(&parameters[0])?;
-                for v in values {
-                    text.extend(vm.intrinsic_text(&v, true)?);
+                if parameters[0] == Value::Null { return Err(vm.completion_parameter_error("System.ArgumentNullException", "values")); }
+                let array = parameters[0].as_object()?;
+                let ObjectData::Array { elements, .. } = vm.heap.get(array)? else { return Err(invalid("Concat requires an array").into()); };
+                for i in 0..elements.len() {
+                    let ObjectData::Array { elements, .. } = vm.heap.get(array)? else { return Err(invalid("Concat lost its array").into()); };
+                    let value = elements.get(i).ok_or_else(|| invalid("Concat lost its array"))?;
+                    append(vm, &value)?;
                 }
             } else if p
                 .iter()
@@ -193,7 +208,7 @@ pub(super) fn call(
                 && (1..=4).contains(&p.len())
             {
                 for v in parameters {
-                    text.extend(vm.intrinsic_text(v, true)?);
+                    append(vm, v)?;
                 }
             } else {
                 return Err(unsupported(e));
@@ -379,11 +394,16 @@ pub(super) fn call(
         "Replace" if offset == 1 && p == &["System.Char", "System.Char"] => {
             let old = parameters[0].as_i32()? as u16;
             let new = parameters[1].as_i32()? as u16;
-            let text = vm
-                .string_value(&args[0])?
-                .into_iter()
-                .map(|c| if c == old { new } else { c })
-                .collect();
+            let mut text = vm.string_value(&args[0])?;
+            if old == new || !text.contains(&old) {
+                return Ok(Some(args[0].clone()));
+            }
+            vm.text_work(text.len())?;
+            for unit in &mut text {
+                if *unit == old {
+                    *unit = new;
+                }
+            }
             Ok(Some(Value::Object(vm.string_utf16(text)?)))
         }
         "Replace" if offset == 1 && p == &["System.String", "System.String"] => {
@@ -400,17 +420,41 @@ pub(super) fn call(
                 vm.string_value(&parameters[1])?
             };
             let text = vm.string_value(&args[0])?;
-            let mut result = Vec::new();
-            let mut at = 0;
-            while at < text.len() {
-                if text[at..].starts_with(&old) {
-                    result.extend_from_slice(&new);
-                    at += old.len();
-                } else {
-                    result.push(text[at]);
-                    at += 1;
-                }
+            // Unity Mono delegates one-code-unit replacements to Replace(char,char).
+            if old.len() > text.len() || vm.game_host && old.len() == 1 && old == new {
+                return Ok(Some(args[0].clone()));
             }
+            vm.text_work(text.len().saturating_mul(old.len()))?;
+            let text = text.as_slice();
+            let old = old.as_slice();
+            let matches = || {
+                let mut remaining = text;
+                std::iter::from_fn(move || {
+                    let offset = remaining.windows(old.len()).position(|part| part == old)?;
+                    let start = text.len() - remaining.len() + offset;
+                    remaining = &remaining[offset + old.len()..];
+                    Some(start)
+                })
+            };
+            let count = matches().count();
+            if count == 0 {
+                return Ok(Some(args[0].clone()));
+            }
+            let output_len = count.checked_mul(new.len())
+                .and_then(|added| (text.len() - count * old.len()).checked_add(added))
+                .ok_or_else(|| Error::ResourceLimit("string replacement length overflow".into()))?;
+            vm.heap.check_string_allocation(output_len)?;
+            vm.text_work(output_len)?;
+            let mut result = Vec::new();
+            result.try_reserve_exact(output_len)
+                .map_err(|_| managed("System.OutOfMemoryException", "string replacement"))?;
+            let mut at = 0;
+            for start in matches() {
+                result.extend_from_slice(&text[at..start]);
+                result.extend_from_slice(&new);
+                at = start + old.len();
+            }
+            result.extend_from_slice(&text[at..]);
             Ok(Some(Value::Object(vm.string_utf16(result)?)))
         }
         "Intern" | "IsInterned" if offset == 0 && p == &["System.String"] => {

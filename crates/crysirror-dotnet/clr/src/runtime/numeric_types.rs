@@ -11,6 +11,8 @@ mod catalog_dev19;
 mod binary_primitives;
 mod advanced_half;
 mod conversions;
+mod primitive_parse;
+pub(super) use primitive_parse::{accepts as parse_owner, call as parse_scalar};
 mod primitive_text;
 mod simd;
 mod complex;
@@ -28,6 +30,10 @@ pub(super) fn scalar_bits(vm: &mut Runtime, name: &str, bits: u128) -> Result<Va
     if let Some(kind) = Kind::from_name(name) { Ok(value(vm, Number { kind, bits })) }
     else { operations::primitive_value(name, bits) }
 }
+pub(super) fn half_bits(vm: &Runtime, input: &Value) -> Result<u16> {
+    Ok(operand(vm, input, Kind::Half)?.bits as u16)
+}
+
 pub(super) fn half_from_double(vm: &mut Runtime, input: f64) -> Value {
     value(vm, Number { kind: Kind::Half, bits: u128::from(half::from_double(input)) })
 }
@@ -590,7 +596,7 @@ fn shape(
         &e.owner.generic_args,
         &e.method_args,
     )?;
-    Ok(Some((key.parameter_types, vm.type_name(&result)?)))
+    Ok(Some((key.parameter_types.clone(), vm.type_name(&result)?)))
 }
 
 fn catalog_match(

@@ -7,9 +7,9 @@
 //! / Page Down (right). The host's key mask has no X or G, so cross is on
 //! Space, select moves to Tab and R3 is on B.
 //!
-//! Buttons use the bits scripts see (`sub_137B28`); the keyboard gives
-//! full stick deflection.
-use crysirror_core::service::{InputFrame, buttons as b};
+//! Action bits below are adapter-internal physical buttons. Script input has
+//! a separate ABI; never use these internal numeric masks as script values.
+use crysirror_core::service::{InputFrame, InputSourcesFrame, ControllerAxis as Axis, ControllerButton as Button, buttons as b};
 
 pub const UP: u32 = 0x1;
 pub const LEFT: u32 = 0x2;
@@ -27,6 +27,28 @@ pub const R3: u32 = 0x1000;
 pub const START: u32 = 0x2000;
 pub const SELECT: u32 = 0x4000;
 pub const L3: u32 = 0x8000;
+
+// Shared by retail 137B28 (physical to script) and 14685C (script to physical).
+const SCRIPT_PRIORITY: [u32; 16] = [
+    TRIANGLE, CIRCLE, CROSS, SQUARE, L1, L2, L3, R1,
+    R2, R3, START, SELECT, LEFT, RIGHT, UP, DOWN,
+];
+pub(crate) fn physical_for_script_mask(mask: u32) -> Option<u32> {
+    SCRIPT_PRIORITY.get(mask.trailing_zeros() as usize).copied()
+}
+
+/// BCAS20097 5B6750..5B693C: the restriction opcode has its own bit
+/// order, distinct from pad-get-info. 10..13 are the D-pad; 14/15 feed
+/// independent analogue-axis clears in 93448, not a global disable.
+/// Bit 5 also excludes the retail pressure-derived bit 20, not exposed
+/// as an independent button by this adapter.
+const NO_LEFT_STICK:u32=1<<30;
+const NO_RIGHT_STICK:u32=1<<31;
+pub(crate) fn explicit_restrictions(script:u32)->u32 {
+    let fields=[TRIANGLE,CIRCLE,CROSS,SQUARE,L1,L2,L3,R1,R2,R3,UP,DOWN,LEFT,RIGHT,
+        NO_LEFT_STICK,NO_RIGHT_STICK];
+    fields.iter().enumerate().fold(0,|mask,(bit,&field)| if script & (1<<bit)!=0 {mask|field} else {mask})
+}
 
 /// Host key → pad button.
 pub const KEYS: [(u64, u32); 16] = [
@@ -73,6 +95,64 @@ impl Pad {
             right: [key(b::PAGE_DOWN) - key(b::DELETE), key(b::HOME) - key(b::END)],
         }
     }
+    /// The desktop frontend already samples the physical devices before it
+    /// maps South to Enter for UI navigation. Do not reverse those navigation
+    /// keys: Enter would become START instead of the retail CROSS button, and
+    /// navigation has no analogue-stick values at all. Single-player port is
+    /// the first connected pad; never synthesize an action from another pad.
+    pub fn read_sources(previous:&Pad, aggregate:&InputFrame, sources:Option<&InputSourcesFrame>)->Pad {
+        let Some(raw)=sources.filter(|s| s.controller_backend) else{return Self::read(previous,aggregate)};
+        let mut pad=Self::read(previous,&raw.keyboard_pointer);
+        let Some(device)=raw.controllers.iter().min_by_key(|p|p.id) else{return pad};
+        let mut physical=0;
+        for (button,bit) in [(Button::South,CROSS),(Button::East,CIRCLE),(Button::West,SQUARE),(Button::North,TRIANGLE),
+            (Button::LeftShoulder,L1),(Button::RightShoulder,R1),(Button::LeftTrigger,L2),(Button::RightTrigger,R2),
+            (Button::LeftStick,L3),(Button::RightStick,R3),(Button::Select,SELECT),(Button::Start,START),
+            (Button::DpadLeft,LEFT),(Button::DpadRight,RIGHT),(Button::DpadUp,UP),(Button::DpadDown,DOWN)] {
+            if device.buttons[button as usize]>=0.5 { physical|=bit; }
+        }
+        for (axis,neg,pos) in [(Axis::DpadX,LEFT,RIGHT),(Axis::DpadY,DOWN,UP)] {
+            let f=device.axes[axis as usize];if f>0.5{physical|=pos}else if f < -0.5{physical|=neg}
+        }
+        for (axis,bit) in [(Axis::LeftTrigger,L2),(Axis::RightTrigger,R2)]{
+            if device.axes[axis as usize]>=0.5 {physical|=bit}
+        }
+        pad.held|=physical;
+        pad.pressed|=physical & !previous.held;
+        pad.released=previous.held & !pad.held;
+        // InputSources axes and the game's pad are both right/up positive.
+        // Do not quantise the stick to navigation keys or scale to unit length.
+        let choose=|keys:[f32;2],x:Axis,y:Axis| if keys!=[0.,0.] {keys} else {[device.axes[x as usize],device.axes[y as usize]]};
+        pad.left=choose(pad.left,Axis::LeftX,Axis::LeftY);
+        pad.right=choose(pad.right,Axis::RightX,Axis::RightY);
+        pad
+    }
+    /// BCAS20097: AE318 reads CellPad DIGITAL1/2 via the 16 retail
+    /// bytes at E12F50. These produce Naughty Dog's physical bits, not the
+    /// standard CellPad packing. AFCD8 writes +94 rising, +98 falling,
+    /// +9C held. 1459E8 passes those three fields through 137B28, which
+    /// returns *one* script bit in this fixed action priority per field.
+    /// Keep simultaneous buttons available to direct gameplay controls.
+    pub(crate) fn script_button_words(&self) -> [u32; 3] {
+        [self.pressed, self.released, self.held].map(|bits| {
+            SCRIPT_PRIORITY.iter().position(|&button| bits & button != 0)
+                .map_or(0, |i| 1u32 << i)
+        })
+    }
+
+    pub(crate) fn filtered(self, enabled: bool, blocked_buttons: u32) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        Self {
+            held: self.held & !blocked_buttons,
+            pressed: self.pressed & !blocked_buttons,
+            released: self.released & !blocked_buttons,
+            left: if blocked_buttons & NO_LEFT_STICK!=0 {[0.;2]}else{self.left},
+            right: if blocked_buttons & NO_RIGHT_STICK!=0 {[0.;2]}else{self.right},
+        }
+    }
+
     pub fn down(&self, button: u32) -> bool {
         self.held & button != 0
     }
@@ -85,6 +165,41 @@ impl Pad {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scripts_read_one_priority_button_per_event_word_not_all_buttons() {
+        let p=Pad{held:RIGHT|CROSS,pressed:R1|START,released:0,..Default::default()};
+        assert_eq!(p.script_button_words(),[0x80,0,0x4]);
+        assert!(p.down(RIGHT) && p.down(CROSS));
+    }
+
+    #[test]
+    fn museum_observe_is_not_the_triangle_context_action_and_hold_is_not_a_new_press() {
+        let mut p = Pad {held: UP, pressed: UP, ..Default::default()};
+        assert_eq!(p.script_button_words(), [0x4000, 0, 0x4000]);
+        p = Pad {held: TRIANGLE, pressed: TRIANGLE, released: UP, ..Default::default()};
+        assert_eq!(p.script_button_words(), [1, 0x4000, 1]);
+        p.pressed = 0; p.released = 0;
+        assert_eq!(p.script_button_words(), [0, 0, 1]);
+    }
+
+    #[test]
+    fn physical_pad_preserves_stick_and_jump_without_menu_enter() {
+        use crysirror_core::service::ControllerInputSample;
+        let mut device=ControllerInputSample::default();
+        device.axes[Axis::LeftX as usize]=-0.73;
+        device.axes[Axis::RightY as usize]=0.28;
+        device.buttons[Button::South as usize]=1.;
+        let navigation=InputFrame{buttons_down:b::ENTER,buttons_pressed:b::ENTER,..Default::default()};
+        let mut sources=InputSourcesFrame{controller_backend:true,controllers:vec![device],..Default::default()};
+        let pad=Pad::read_sources(&Pad::default(),&navigation,Some(&sources));
+        assert_eq!((pad.left,pad.right),([-0.73,0.],[0.,0.28]));
+        assert_eq!((pad.held,pad.pressed),(CROSS,CROSS)); assert!(!pad.hit(START));
+        assert_eq!(Pad::read_sources(&pad,&navigation,Some(&sources)).pressed,0);
+        sources.controllers.clear();
+        assert_eq!(Pad::read_sources(&pad,&navigation,Some(&sources)).released,CROSS);
+        sources.keyboard_pointer=navigation;
+        let keyboard=Pad::read_sources(&Pad::default(),&navigation,Some(&sources));assert_eq!(keyboard.pressed,START);
+    }
     #[test]
     fn keys_map_to_distinct_buttons() {
         let all = KEYS.iter().fold(0u32, |acc, (_, v)| {

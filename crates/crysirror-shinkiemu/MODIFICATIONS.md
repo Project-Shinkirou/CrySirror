@@ -3,7 +3,7 @@
 This crate connects the CrySirror player to ShinkiEMU's C ABI v3. The upstream
 repository is [xmoezzz/CrySirror](https://github.com/xmoezzz/CrySirror). The
 adapter is based on upstream commit
-`f15fe4f1d84a921350b6ede15b718c940c54f922`.
+`f838310b3951eebe49a072a7fe4813c2a8dcacec`.
 
 One shared library exposes the CrySirror package descriptor and selects a
 logical engine from the game's installed resources. Sessions use the CrySirror

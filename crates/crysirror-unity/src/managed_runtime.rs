@@ -8,61 +8,9 @@ use crysirror_core::{
 };
 use crysirror_dotnet::{
     MAX_ASSEMBLY_BYTES,
-    clr::{ResourceLimits, Runtime, RuntimeConfig, metadata::AssemblyIdentity},
+    clr::{ResourceLimits, Runtime, RuntimeConfig},
 };
 use std::{collections::VecDeque, sync::Arc};
-
-/// Mono remaps desktop framework assemblies to its installed profile. Use the
-/// version supplied by the game's Managed folder for these known identities.
-/// See Mono's framework_assemblies and mono_assembly_remap_version.
-fn mono_framework_identity(requested: &AssemblyIdentity) -> Option<AssemblyIdentity> {
-    const V4: [u16; 4] = [4, 0, 0, 0];
-    const ECMA: [u8; 8] = [0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89];
-    const MSFINAL: [u8; 8] = [0xb0, 0x3f, 0x5f, 0x7f, 0x11, 0xd5, 0x0a, 0x3a];
-    const MONO: [u8; 8] = [0x07, 0x38, 0xeb, 0x9f, 0x13, 0x2e, 0xd7, 0x56];
-    let matches_framework = match requested.name.as_str() {
-        // Unity's desktop Mono profile ships v4 framework companions.
-        "mono.posix" | "mono.webbrowser" => requested.public_key_token == Some(MONO),
-        "accessibility"
-        | "system"
-        | "system.configuration"
-        | "system.core"
-        | "system.data"
-        | "system.data.datasetextensions"
-        | "system.design"
-        | "system.directoryservices"
-        | "system.drawing"
-        | "system.drawing.design"
-        | "system.enterpriseservices"
-        | "system.numerics"
-        | "system.runtime.serialization"
-        | "system.security"
-        | "system.transactions"
-        | "system.web"
-        | "system.web.services"
-        | "system.windows.forms"
-        | "system.xml"
-        | "system.xml.linq" => matches!(requested.public_key_token, Some(ECMA | MSFINAL)),
-        _ => false,
-    };
-    if !requested.culture.is_empty() || requested.content_type != 0 || !matches_framework {
-        return None;
-    }
-    let mut target = requested.clone();
-    target.version = if requested.name == "system.windows.forms"
-        && requested.version == V4
-        && requested.public_key_token == Some(ECMA)
-    {
-        // Some Unity desktop distributions retain the v2 Windows Forms
-        // companion even though other shipped framework DLLs request v4.
-        [2, 0, 0, 0]
-    } else if requested.version != [0; 4] && requested.version < V4 {
-        V4
-    } else {
-        return None;
-    };
-    Some(target)
-}
 
 /// Open the selected script DLL and its dependencies under one Managed directory.
 /// The opener comes from the installed game's asset capability (loose or remote).
@@ -79,6 +27,8 @@ pub fn load_script_domain(
 
 /// Scene scripts and build-time initialization methods can belong to DLLs
 /// outside the transitive references of Assembly-CSharp.
+pub(crate) const MANAGED_FACADES: &[&str] = &["System.dll", "System.Xml.dll"];
+
 pub(crate) fn load_player_domain(
     directory: &VfsPath,
     script: &str,
@@ -123,18 +73,14 @@ pub(crate) fn load_player_domain(
     let root = load(&mut vm, script)?;
     let mut pending = VecDeque::from([root]);
     for filename in other_scripts {
-        let name = filename
-            .strip_suffix(".dll")
-            .context("Unity script assembly extension")?;
-        if !vm
-            .assemblies()
-            .any(|(_, a)| a.name.eq_ignore_ascii_case(name))
-        {
+        let name = filename.strip_suffix(".dll").context("Unity script assembly extension")?;
+        if !vm.assemblies().any(|(_, a)| a.name.eq_ignore_ascii_case(name)) {
             let id = load(&mut vm, filename)?;
-            ensure!(
-                vm.assembly(id)?.name.eq_ignore_ascii_case(name),
-                "Unity script assembly name mismatch for {filename}"
-            );
+            ensure!(vm.assembly(id)?.name.eq_ignore_ascii_case(name), "Unity script assembly name mismatch for {filename}");
+            if MANAGED_FACADES.contains(&filename.as_str()) {
+                vm.select_managed_framework_assembly(id)
+                    .with_context(|| format!("select managed {filename}"))?;
+            }
             pending.push_back(id);
         }
     }
@@ -146,25 +92,13 @@ pub(crate) fn load_player_domain(
                 continue;
             }
             let identity = reference.identity()?;
-            let framework = mono_framework_identity(&identity);
-            if let Some(target) = &framework
-                && vm
-                    .assemblies()
-                    .any(|(_, assembly)| assembly.identity().ok().as_ref() == Some(target))
-            {
-                vm.add_assembly_redirect(identity, target.clone())?;
-                continue;
-            }
             let dep = load(&mut vm, &format!("{}.dll", reference.name))
                 .with_context(|| format!("{parent} requires {identity}"))?;
             let actual = vm.assembly(dep)?.identity()?;
-            if actual != identity {
-                ensure!(
-                    framework.as_ref() == Some(&actual),
-                    "requested [{identity}], found [{actual}]"
-                );
-                vm.add_assembly_redirect(identity, actual)?;
-            }
+            ensure!(
+                actual == identity,
+                "requested [{identity}], found [{actual}]"
+            );
             pending.push_back(dep);
         }
     }
@@ -181,38 +115,6 @@ mod tests {
         include_bytes!("../../crysirror-dotnet/tests/fixtures/UnityScript.dll.bytes");
     const SHIM: &[u8] =
         include_bytes!("../../crysirror-dotnet/tests/fixtures/UnityEngine.TestShim.dll.bytes");
-
-    #[test]
-    fn mono_unifies_framework_versions_with_an_unchanged_identity() {
-        let mut requested = AssemblyIdentity {
-            name: "system.drawing".into(),
-            version: [2, 0, 0, 0],
-            culture: String::new(),
-            public_key_token: Some([0xb0, 0x3f, 0x5f, 0x7f, 0x11, 0xd5, 0x0a, 0x3a]),
-            content_type: 0,
-        };
-        let mut target = requested.clone();
-        target.version = [4, 0, 0, 0];
-        assert_eq!(mono_framework_identity(&requested), Some(target));
-        requested.name = "mono.webbrowser".into();
-        requested.version = [0, 5, 0, 0];
-        requested.public_key_token = Some([0x07, 0x38, 0xeb, 0x9f, 0x13, 0x2e, 0xd7, 0x56]);
-        assert_eq!(
-            mono_framework_identity(&requested).unwrap().version,
-            [4, 0, 0, 0]
-        );
-        requested.name = "system.windows.forms".into();
-        requested.version = [4, 0, 0, 0];
-        requested.public_key_token = Some([0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89]);
-        assert_eq!(
-            mono_framework_identity(&requested).unwrap().version,
-            [2, 0, 0, 0]
-        );
-        requested.public_key_token = Some([0x33; 8]);
-        assert_eq!(mono_framework_identity(&requested), None);
-        requested.name = "game.script".into();
-        assert_eq!(mono_framework_identity(&requested), None);
-    }
 
     #[test]
     fn resolves_game_dependencies_through_one_asset_root() {

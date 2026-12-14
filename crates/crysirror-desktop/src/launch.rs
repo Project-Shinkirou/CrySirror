@@ -3,7 +3,7 @@
 //! clients. It neither executes a launcher script nor extracts an archive.
 use crate::{app, input_track::InputTrack};
 pub use crysirror_launch::core::{bootstrap, bootstrap_interruptible};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use crysirror_runtime::Runtime;
 use crysirror_wgpu::{Gpu, RenderingPath};
 use std::{path::Path, sync::Arc};
@@ -73,16 +73,45 @@ pub fn offscreen(
             Some(materializer.mesh_frame_history_provider());
     }
     runtime(&mut core)?.set_canvas_image_presenter(true);
+    runtime(&mut core)?.vfx.set_offline_cpu_fences(true);
     app::settle_vm_preparations(runtime(&mut core)?)?;
     // Developer diagnostic: also write `<output>-<frame>.png` every N frames.
     let capture_every = std::env::var("CRYSIRROR_HEADLESS_CAPTURE_EVERY")
         .ok()
         .and_then(|n| n.parse::<u32>().ok())
         .filter(|n| *n > 0);
+    // Sparse checkpoints on a single ordinary input run. Intermediate
+    // captures do not advance the simulation; do not replay from boot
+    // once per cut in a long scripted sequence.
+    let capture_at: std::collections::BTreeSet<u32> = std::env::var("CRYSIRROR_HEADLESS_CAPTURE_AT").ok()
+        .into_iter().flat_map(|s| s.split(',').filter_map(|v| v.trim().parse::<u32>().ok()).collect::<Vec<_>>()).collect();
     let close_frame = std::env::var("CRYSIRROR_HEADLESS_CLOSE_FRAME")
         .ok()
         .and_then(|frame| frame.parse::<u32>().ok());
+    // Diagnostic continuous presentation with exactly one draw/tick: no PNGs,
+    // mapping, warmup rerenders, UI, v-sync, or touching a user's running game.
+    // Compare otherwise-identical runs, discard a leading warm-up prefix.
+    let profile_range=std::env::var("CRYSIRROR_OFFSCREEN_TIMING_RANGE").ok().map(|v|->Result<(u32,u32)>{
+        let (a,b)=v.split_once(':').context("timing range first:last")?;let (a,b)=(a.parse()?,b.parse()?);
+        ensure!(a<=b && b<frames && b-a<2048,"timing range outside run or too large");Ok((a,b))
+    }).transpose()?;
+    // Opt-in offline game PCM for synchronized validation recordings. Use precisely the
+    // normal desktop mixing route, but its memory-only sink, never the device/loopback.
+    // Each tick's PCM corresponds to the simulation interval ending on that tick.
+    let pcm_path=std::env::var_os("CRYSIRROR_HEADLESS_PCM_WAV").map(std::path::PathBuf::from);
+    let pcm_range=if pcm_path.is_some() {
+        let spec=std::env::var("CRYSIRROR_HEADLESS_PCM_RANGE").context("PCM requires first:last inclusive tick range")?;
+        let (lo,hi)=spec.split_once(':').context("PCM range must be first:last")?;
+        let (lo,hi)=(lo.parse::<u32>()?,hi.parse::<u32>()?);
+        ensure!(lo>0 && lo<=hi && hi<frames && hi-lo<5_625, "PCM range must be in this run and at most 90 seconds");
+        Some((lo,hi))
+    } else {None};
+    let mut pcm_sink=pcm_path.as_ref().map(|_|crate::audio::Audio::capturing());
+    let mut pcm_out:Vec<[f32;2]>=Vec::new();
+    let mut profile_view=None;
+    let mut profile_frames=Vec::new();
     for frame in 0..frames {
+        let cpu_start=profile_range.filter(|(a,b)|(*a..=*b).contains(&frame)).map(|_|std::time::Instant::now());
         let dt = if frame == 0 { 0 } else { 16 };
         let frame_input = input.at(frame);
         let rt = runtime(&mut core)?;
@@ -111,7 +140,7 @@ pub fn offscreen(
                 && frame_input.pointer_x < rt.project.canvas[0] as i32
                 && frame_input.pointer_y < rt.project.canvas[1] as i32),
         };
-        rt.host.publish_input_sources(crysirror_core::service::InputSourcesFrame{keyboard_pointer:frame_input,controller_backend:false,controllers:Vec::new(),extended_keys:0})?;
+        rt.host.publish_input_sources(input.sources_at(frame,frame_input))?;
         // Developer diagnostic: the window close button, without a window.
         if close_frame == Some(frame) {
             if let app::Core::Plain(rt) = &mut core {
@@ -121,7 +150,29 @@ pub fn offscreen(
             }
         }
         let completion_deadline = std::time::Instant::now() + std::time::Duration::from_millis(16);
-        let step = crysirror_tasks::with_completion_deadline(completion_deadline, || core.tick(dt, frame_input));
+        let step = crysirror_tasks::with_completion_deadline(completion_deadline, || -> Result<()> {
+            if let Some(sink)=pcm_sink.as_mut() {
+                use crate::app::CoreHost as _;
+                core.begin_tick(sink,dt,frame_input)?;
+                let wait=std::time::Instant::now();
+                while !core.poll_tick(sink)? {
+                    ensure!(wait.elapsed()<std::time::Duration::from_secs(120),"offline game mixer did not complete");
+                    std::thread::yield_now();
+                }
+                let samples=sink.take_captured();
+                if pcm_range.is_some_and(|(a,b)|(a..=b).contains(&frame)) {
+                    ensure!(samples.len()==(dt*48) as usize,
+                        "native offline mixer produced {} samples at tick {frame}, expected {}",samples.len(),dt*48);
+                    pcm_out.extend_from_slice(&samples);
+                }
+                Ok(())
+            } else {
+                match &mut core {
+                    app::Core::Plain(rt) => rt.tick(dt, frame_input),
+                    app::Core::Scripted(engine) => engine.frame(dt, frame_input),
+                }
+            }
+        });
         if let Err(error) = step {
             // Preserve the real VM frontier once, before propagating its
             // failure. No image is presented as a completed capture here.
@@ -143,8 +194,26 @@ pub fn offscreen(
             .menus
             .set_native_bars(external_bar);
         app::materialize_canvases(&mut materializer, runtime(&mut core)?)?;
-        if let Some(every) = capture_every.filter(|n| frame > 0 && frame % n == 0) {
-            let _ = every;
+        if let Some(begin)=cpu_start {
+            let rt=runtime(&mut core)?;let size=rt.project.canvas;
+            if profile_view.is_none(){
+                let target=materializer.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label:Some("replay frame-time target"),size:wgpu::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1},
+                    mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:materializer.format,
+                    usage:wgpu::TextureUsages::RENDER_ATTACHMENT,view_formats:&[]
+                });
+                profile_view=Some(target.create_view(&Default::default()));
+            }
+            let render_begin=std::time::Instant::now();
+            let snapshot=rt.schedule_render_snapshot()?.wait(rt)?;
+            materializer.set_profiler(rt.profiler.clone(),snapshot.frame);
+            materializer.set_scene3d(snapshot.simple.as_ref())?;materializer.set_pbr_scene(snapshot.pbr)?;
+            materializer.set_engine_frame(snapshot.layers)?;materializer.set_transition(snapshot.transition)?;
+            rt.assets.with_frame_surfaces(snapshot.surfaces,|assets|materializer.render(&snapshot.scene,assets,
+                crysirror_wgpu::RenderTarget{view:profile_view.as_ref().unwrap(),size},size,rt.project.background))?;
+            profile_frames.push(serde_json::json!({"tick":frame,"profile_frame":snapshot.frame,"submit_ms":render_begin.elapsed().as_secs_f64()*1e3,"tick_and_submit_ms":begin.elapsed().as_secs_f64()*1e3}));
+        }
+        if capture_at.contains(&frame) || capture_every.is_some_and(|n| frame > 0 && frame % n == 0) {
             if let app::Core::Scripted(engine) = &mut core {
                 engine.prepare_render_offline()?;
             }
@@ -168,6 +237,17 @@ pub fn offscreen(
         std::fs::create_dir_all(parent)?;
     }
     let rt = runtime(&mut core)?;
+    if profile_range.is_some(){
+        // Drain pending GPU timestamps once, outside every measured frame.
+        let report=materializer.profile_report_offline()?;
+        let path=output.with_extension("offscreen-timing.json");
+        std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"mode":"one draw per tick, offscreen, no present/readback during sample, uncapped","samples":profile_frames,"gpu_frame_us":rt.profiler.gpu_frame_samples(profile_frames.first().and_then(|v|v["profile_frame"].as_u64()).unwrap_or(0),profile_frames.last().and_then(|v|v["profile_frame"].as_u64()).unwrap_or(0)),"profile":report}))?)?;
+    }
+    if let (Some(path),Some((first,last)))=(&pcm_path,pcm_range) {
+        ensure!(pcm_out.len()==(last-first+1) as usize*768,"game ended before all requested PCM intervals were captured");
+        crate::showcase::write_wav(path,&pcm_out)?;
+        eprintln!("offline native mix: ticks={first}:{last} samples={} stereo_rate=48000 device_opened=false",pcm_out.len());
+    }
     let stats = app::capture_existing(&mut materializer, rt, font, output)?;
     println!(
         "{}",

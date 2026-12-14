@@ -142,6 +142,20 @@ fn relative(name: &str) -> Option<PathBuf> {
     Some(path.to_owned())
 }
 
+// Archive discovery and explicitly rooted container reads use the installed archive directory.
+pub(crate) fn read_alias(name: &str) -> String {
+    let normalized = name.replace('\\', "/");
+    if normalized.starts_with("bgi-resource/")
+        && Path::new(&normalized)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("arc"))
+    {
+        return normalized;
+    }
+    user_data_alias(&normalized)
+}
+
 // Native installations write configuration, diagnostics and saves under the
 // primary game root too. Redirect those logical writes into the user overlay;
 // the resource directory itself stays read-only.
@@ -538,12 +552,20 @@ impl FilePolicy {
         }
         Ok(dir)
     }
+    #[cfg(all(test, unix))]
     pub fn open_manager(
         &self,
     ) -> crate::native_core::Result<crate::native_archive::ResourceManager> {
+        self.open_manager_with_encoding(encoding_rs::SHIFT_JIS)
+    }
+
+    pub fn open_manager_with_encoding(
+        &self,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> crate::native_core::Result<crate::native_archive::ResourceManager> {
         #[cfg(any(feature = "nfs", feature = "smb"))]
         if let Some(net) = &self.network {
-            return net.manager(&self.resource);
+            return net.manager(&self.resource, encoding);
         }
 
         use std::io::{Read, Seek, SeekFrom};
@@ -578,10 +600,11 @@ impl FilePolicy {
             },
         )?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        crate::native_archive::ResourceManager::from_authorized_files_with_limits(
+        crate::native_archive::ResourceManager::from_authorized_files_with_encoding(
             self.resource.clone(),
             files,
             crate::native_archive::ResourceBudget::android(),
+            encoding,
         )
     }
     pub fn new(resource: &Path, user: &Path) -> io::Result<Self> {
@@ -602,11 +625,32 @@ impl FilePolicy {
                     },
                 },
             };
-            // Resolve a host-authorized alias once (e.g. /sdcard or macOS
-            // /var), then bind every canonical component without following
-            // links. A replaced ancestor cannot redirect the subsequent open.
+            // Resolve a host-authorized alias once, such as /sdcard or /var.
             let absolute = path.canonicalize().map_err(|e| policy_error(stage, e))?;
             let expected = std::fs::metadata(&absolute).map_err(|e| policy_error(stage + 1, e))?;
+            let validate_root = |dir: std::fs::File| -> io::Result<std::fs::File> {
+                let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
+                if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino())
+                {
+                    return Err(policy_error(
+                        stage + 6,
+                        io::Error::from(io::ErrorKind::PermissionDenied),
+                    ));
+                }
+                Ok(dir)
+            };
+
+            // The iOS sandbox permits opening the final directory in the app's
+            // container but can deny directory descriptors for its ancestors.
+            if cfg!(target_os = "ios") {
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&absolute)
+                    .map_err(|e| policy_error(stage + 4, e))?;
+                return Ok((absolute, validate_root(dir)?));
+            }
+
             // Android's /data and /data/user/0 can be execute-only to an app.
             // O_RDONLY would require unrelated ancestor listing permission.
             // O_PATH retains only traversal capability; nofollow still rejects
@@ -660,14 +704,7 @@ impl FilePolicy {
                 return Err(policy_error(stage + 4, io::Error::last_os_error()));
             }
             let dir = unsafe { std::fs::File::from_raw_fd(fd) };
-            let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
-            if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino()) {
-                return Err(policy_error(
-                    stage + 6,
-                    io::Error::from(io::ErrorKind::PermissionDenied),
-                ));
-            }
-            Ok((normalized, dir))
+            Ok((normalized, validate_root(dir)?))
         }
         let (resource, resource_dir) = open_root(resource, 101)?;
         let (user, user_dir) = open_root(user, 111)?;
@@ -781,7 +818,7 @@ impl FilePolicy {
         max_count: usize,
         directories: bool,
     ) -> io::Result<Vec<String>> {
-        self.enumerate(&user_data_alias(pattern), recursive, max_count, directories)
+        self.enumerate(&read_alias(pattern), recursive, max_count, directories)
     }
     pub fn read_loose(&self, name: &str) -> io::Result<Vec<u8>> {
         #[cfg(any(feature = "nfs", feature = "smb"))]
@@ -969,23 +1006,48 @@ impl FilePolicy {
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd};
         let normalized = user_data_alias(name);
-        if name.replace('\\', "/").starts_with("bgi-resource/")
-            && normalized.starts_with("bgi-user/")
-        {
-            // The original resource UserData may exist while the separate user
-            // tree is empty. Materialize only this authorized user directory,
-            // not the original contents, before the script's writable probe.
-            let marker = format!("{}/.probe-parent", normalized.trim_end_matches('/'));
-            let _ = self.parent(&marker, true)?;
-        }
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        let directory = self.open_relative(
-            &self.user_dir,
-            normalized.strip_prefix("bgi-user/").unwrap_or(&normalized),
-            true,
-        )?;
+        let path = relative(normalized.strip_prefix("bgi-user/").unwrap_or(&normalized))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        let mut created = Vec::new();
+        let mut result = (|| {
+            let mut dir = self.user_dir.try_clone()?;
+            for component in path.components() {
+                let Component::Normal(part) = component else {
+                    continue;
+                };
+                let leaf = case_component(&dir, part)?;
+                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let mut fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags) };
+                if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+                    let parent = dir.try_clone()?;
+                    if unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o700) } == 0 {
+                        created.push((parent, leaf.clone()));
+                    } else if io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
+                        return Err(io::Error::last_os_error());
+                    }
+                    fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags) };
+                }
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                dir = unsafe { std::fs::File::from_raw_fd(fd) };
+            }
+            Self::probe_open_directory(&dir)
+        })();
+        for (parent, leaf) in created.into_iter().rev() {
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } < 0
+            {
+                result = Err(io::Error::last_os_error());
+            }
+        }
+        result
+    }
+
+    fn probe_open_directory(directory: &std::fs::File) -> io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd};
         let name =
             std::ffi::CString::new(format!(".ethornell-probe-{}", std::process::id())).unwrap();
         let fd = unsafe {
@@ -1159,14 +1221,15 @@ impl FilePolicy {
         }
         self.windows.read_resource(name, limit)
     }
-    pub fn open_manager(
+    pub fn open_manager_with_encoding(
         &self,
+        encoding: &'static encoding_rs::Encoding,
     ) -> crate::native_core::Result<crate::native_archive::ResourceManager> {
         #[cfg(any(feature = "nfs", feature = "smb"))]
         if let Some(net) = &self.network {
-            return net.manager(&self.resource);
+            return net.manager(&self.resource, encoding);
         }
-        self.windows.open_manager()
+        self.windows.open_manager_with_encoding(encoding)
     }
     pub fn validate_resource_tree(&self) -> io::Result<()> {
         #[cfg(any(feature = "nfs", feature = "smb"))]
@@ -1208,7 +1271,7 @@ impl FilePolicy {
         max: usize,
         dirs: bool,
     ) -> io::Result<Vec<String>> {
-        self.enumerate(&user_data_alias(name), recursive, max, dirs)
+        self.enumerate(&read_alias(name), recursive, max, dirs)
     }
     pub fn read_loose(&self, name: &str) -> io::Result<Vec<u8>> {
         if self.hidden_resource(name) {
@@ -1278,8 +1341,9 @@ impl FilePolicy {
     pub fn read_resource(&self, _: &str, _: u64) -> io::Result<Vec<u8>> {
         Self::unavailable()
     }
-    pub fn open_manager(
+    pub fn open_manager_with_encoding(
         &self,
+        _encoding: &'static encoding_rs::Encoding,
     ) -> crate::native_core::Result<crate::native_archive::ResourceManager> {
         Err(crate::native_core::EthornellError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1458,6 +1522,29 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
+    fn capability_probe_rolls_back_only_its_own_directories() {
+        let (base, p) = roots("cap-probe");
+        let cap = cap_io::Roots::new(&p.resource, &p.user).unwrap();
+        std::fs::create_dir(p.user.join("slots")).unwrap();
+        std::fs::write(p.user.join("slots/existing"), b"keep").unwrap();
+        cap.probe_writable("bgi-resource/slots/missing/nested")
+            .unwrap();
+        assert!(!p.resource.join("slots").exists());
+        assert!(!p.user.join("slots/missing").exists());
+        assert!(
+            cap.probe_writable("bgi-user/slots/existing/nested")
+                .is_err()
+        );
+        assert!(cap.probe_writable("bgi-user/../outside").is_err());
+        assert_eq!(
+            std::fs::read(p.user.join("slots/existing")).unwrap(),
+            b"keep"
+        );
+        drop(cap);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn install_userdata_alias_is_real_user_io_not_resource_write_or_original_save_import() {
         let (base, p) = roots("userdata-alias");
         std::fs::create_dir(p.resource.join("UserData")).unwrap();
@@ -1472,7 +1559,21 @@ mod tests {
             b"original"
         );
         p.probe_writable("bgi-resource\\userdata").unwrap();
-        assert!(p.user_metadata("bgi-resource\\USERDATA").unwrap().is_dir());
+        assert!(p.user_metadata("bgi-resource\\USERDATA").is_none());
+        p.probe_writable("bgi-user/UserData/nested").unwrap();
+        assert!(std::fs::read_dir(&p.user).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("UserData")
+        }));
+        // CrySirror maps every primary-root write into the overlay. Exercise
+        // an actual file obstruction there, independent of the resource name.
+        std::fs::write(p.user.join("story.arc"), b"keep").unwrap();
+        assert!(p.probe_writable("bgi-resource/story.arc/missing").is_err());
+        assert_eq!(std::fs::read(p.user.join("story.arc")).unwrap(), b"keep");
+        assert!(p.probe_writable("bgi-user/../outside").is_err());
         assert!(!p.user.join("UserData/original.sud").exists());
         p.atomic_write("bgi-resource\\UserData/new.sud", b"new")
             .unwrap();
@@ -1481,7 +1582,10 @@ mod tests {
             p.read_user("bgi-resource\\USERDATA/new.sud").unwrap(),
             b"new"
         );
-        assert!(p.read_loose("bgi-resource\\userdata/new.sud").is_err());
+        assert_eq!(
+            p.read_loose("bgi-resource\\userdata/new.sud").unwrap(),
+            b"new"
+        );
         assert_eq!(
             p.user_metadata("bgi-resource\\userdata/new.sud")
                 .unwrap()
@@ -1495,7 +1599,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             p.read_loose("bgi-resource\\UserData/original.sud").unwrap(),
-            b"original"
+            b"private replacement"
         );
         assert_eq!(
             p.read_user("bgi-resource\\UserData/original.sud").unwrap(),
@@ -1514,13 +1618,18 @@ mod tests {
             vec!["new.sud", "original.sud"]
         );
         for denied in [
-            "bgi-resource/story.arc",
             "bgi-resource/UserData/../../story.arc",
             "bgi-resource/UserData/.ethornell-session.lock",
-            "bgi-resource/UserDataX/slot",
         ] {
             assert!(p.atomic_write(denied, b"bad").is_err());
         }
+        p.atomic_write("bgi-resource/story.arc", b"private")
+            .unwrap();
+        assert_eq!(std::fs::read(p.user.join("story.arc")).unwrap(), b"private");
+        assert!(!p.resource.join("story.arc").exists());
+        p.atomic_write("bgi-resource/UserDataX/slot", b"private")
+            .unwrap();
+        assert!(!p.resource.join("UserDataX/slot").exists());
         assert!(!p.resource.join("UserData/new.sud").exists());
         assert_eq!(
             std::fs::read(p.resource.join("UserData/original.sud")).unwrap(),
@@ -1732,7 +1841,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
     fn execute_only_ancestor_does_not_require_directory_listing_permission() {
         use std::os::unix::fs::PermissionsExt;
         let (base, p) = roots("execute-only");
@@ -1799,8 +1908,11 @@ mod tests {
                     .unwrap(),
                 arc
             );
-            assert!(!api.file_exists("bgi-resource\\", "main"));
-            assert!(api.load_file_bytes("bgi-resource\\", "main").is_none());
+            assert!(api.file_exists("bgi-resource\\", "main"));
+            assert_eq!(
+                api.load_file_bytes("bgi-resource\\", "main").unwrap(),
+                b"loose collision"
+            );
             assert!(api.load_file_bytes("../Data02000.arc", "main").is_none());
         });
         std::fs::remove_dir_all(base).unwrap();

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
 //! Remaining ONScripter 848a608 script commands (`ScriptParser_command.cpp`,
 //! `ONScripter_command.cpp`) over engine layers, glyph runs, UI, Media and Audio.
 //! Screen copies use the presenter frame capture; native code and Lua never load.
@@ -828,7 +827,7 @@ impl NscripterVm {
                 t.comma()?;
                 let name = t.expr(&self.state.vars)?.string()?;
                 t.end()?;
-                let found = self.resolve_asset(&name, host).is_ok();
+                let found = self.resolve_asset(&name, host).is_ok_and(|found| found.is_some());
                 self.state.vars.set(dest, Value::Int(i32::from(found)))?;
             }
             "savedir" | "definereset" | "savename_declared" => {
@@ -1308,7 +1307,10 @@ impl NscripterVm {
                 if command == "bdef" {
                     let name = t.expr(&self.state.vars)?.string()?;
                     t.end()?;
-                    self.state.native.button_atlas = Some(self.resolve_asset(&name, host)?);
+                    self.state.native.button_atlas = self.resolve_asset(&name, host)?;
+                    if self.state.native.button_atlas.is_none() {
+                        log::warn!("nscripter: button atlas '{name}' unavailable; buttons draw no images");
+                    }
                 } else {
                     t.end()?;
                 }
@@ -1529,8 +1531,17 @@ impl NscripterVm {
                     true
                 };
                 t.at = t.values.len();
-                let asset = self.resolve_asset(&name, host)?;
-                let path = host.media_request(self.client, MediaRequest::Play { id: MEDIA_ID, asset, looping: false, audio: true, gain: 1.0 })?;
+                let Some(asset) = self.resolve_asset(&name, host)? else {
+                    log::warn!("nscripter: movie '{name}' unavailable; skipping");
+                    return Ok(true);
+                };
+                let path = match host.media_request(self.client, MediaRequest::Play { id: MEDIA_ID, asset, looping: false, audio: true, gain: 1.0 }) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        log::warn!("nscripter: movie '{name}' could not start: {error:#}");
+                        return Ok(true);
+                    }
+                };
                 self.submit(host, vec![json!({"op":"put","layer":{"id":MOVIE,"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"order":[29000,0],"paint":{"kind":"image","asset":path.relative()}}})], vec![])?;
                 self.state.wait = Wait::Movie { click };
             }

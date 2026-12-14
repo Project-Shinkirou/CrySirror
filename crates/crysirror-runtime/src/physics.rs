@@ -351,6 +351,7 @@ impl Physics {
                         character: c.body == BodyKind::Character,
                         locked_translation: c.locked_translation,
                         locked_rotation: c.locked_rotation,
+                        mass_override: None,
                     };
                     let collider = backend::ColliderDesc {
                         shape,
@@ -369,6 +370,7 @@ impl Physics {
                         },
                         enabled: c.enabled,
                         contact_force_threshold: c.contact_force_threshold,
+                        tag: 0,
                     };
                     let body = self.worlds.get_mut().get_mut(&client).unwrap().upsert(
                         bodykey(h),
@@ -1090,6 +1092,7 @@ mod collision_mesh_tests {
             bounds: ([0.; 3], [1.; 3]),
             morphs: vec![],
             aux: None,
+        baked_sun: None,
         }
     }
 

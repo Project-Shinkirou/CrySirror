@@ -43,11 +43,16 @@ impl Runtime {
         let object = args[0].as_object()?;
         self.heap
             .check_array_replacement_for_type(object, &element, count, rank, &default)?;
-        let mut elements = Vec::new();
-        elements
-            .try_reserve_exact(count)
-            .map_err(|_| managed("System.OutOfMemoryException", "array allocation failed"))?;
-        elements.resize(count, default);
+        let elements = if let Some(layout) = self.heap.packed_layout(&element) {
+            Elements::zeroed(layout, count)
+                .map_err(|_| managed("System.OutOfMemoryException", "array allocation failed"))?
+        } else {
+            let mut elements = Vec::new();
+            elements.try_reserve_exact(count)
+                .map_err(|_| managed("System.OutOfMemoryException", "array allocation failed"))?;
+            elements.resize(count, default);
+            elements.into()
+        };
         self.heap.replace_data(
             object,
             ObjectData::Array {
@@ -198,6 +203,9 @@ impl Runtime {
                     }
                 }
                 let at = self.arr_flat_index(&info, &indices)?;
+                if boxed {
+                    self.arr_check_boxable_element(&info.element)?;
+                }
                 if set {
                     let value = if boxed {
                         self.arr_set_boxed(args[1].clone(), &info.element)?
@@ -304,8 +312,8 @@ impl Runtime {
                     let method = MethodHandle {
                         assembly: info.element.assembly,
                         token,
-                        type_args: info.element.generic_args.clone(),
-                        method_args: vec![],
+                        type_args: (info.element.generic_args.clone()).into(),
+                        method_args: (vec![]).into(),
                     };
                     for index in 0..info.len {
                         self.arr_tick()?;
@@ -546,7 +554,7 @@ impl Runtime {
         let ty = self.arr_type(ENUMERATOR, std::slice::from_ref(element));
         Ok(Value::Object(self.heap.allocate(ObjectData::Instance {
             ty: ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&ty, OWNER), Value::Object(object)),
                 (field(&ty, POSITION), Value::I32(-1)),
             ]),

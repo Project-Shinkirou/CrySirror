@@ -69,6 +69,11 @@
           "rust_type": "bool"
         },
         {
+          "doc": "Use high-DPI text rasterization on renderers that support it.",
+          "name": "hidpi_text",
+          "rust_type": "bool"
+        },
+        {
           "doc": "",
           "name": "trace",
           "rust_type": "bool"
@@ -237,6 +242,51 @@
           "doc": "Portable installed-game hosts validate mounted resources instead of recreating the reviewed original Windows installation/licence dialog.",
           "name": "installation_policy",
           "rust_type": "InstallationPolicy"
+        }
+      ]
+    },
+    {
+      "adapter": "cmvs",
+      "config": [
+        {
+          "doc": "Optional client-relative asset subdirectory inside `Mount::Asset`.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Optional explicit CMVS/CVNS build profile identifier (e.g. `cmvs-20160201`). When omitted, `crysirror_cmvs_native::profile::Registry::builtin()` identifies the build.",
+          "name": "profile",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Optional text encoding override (`\"auto\"`, `\"shift-jis\"`, `\"gbk\"`, `\"utf-8\"`).",
+          "name": "encoding",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Optional asset-relative font path inside `Mount::Asset`.",
+          "name": "default_font",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Host-bound absolute font path injected by `integrated_roots::bind` / `bind_network`.",
+          "name": "font_file",
+          "rust_type": "Option<PathBuf>"
+        },
+        {
+          "doc": "Font face index within a TrueType/OpenType collection (`.ttc`).",
+          "name": "font_face_index",
+          "rust_type": "u32"
+        },
+        {
+          "doc": "Optional declared logical canvas size `[width, height]`.",
+          "name": "screen",
+          "rust_type": "Option<[u32; 2]>"
+        },
+        {
+          "doc": "Set only by a host that mounted a remote (`nfs://` or `smb://`) asset capability.",
+          "name": "remote",
+          "rust_type": "bool"
         }
       ]
     },
@@ -14044,7 +14094,7 @@
         }
       ],
       "name": "ByteLeadProfile",
-      "used_by": "Rust GPL text-legacy native lead-byte profile, separate from Unicode shaping"
+      "used_by": "Native lead-byte profile for legacy text encodings"
     },
     {
       "doc": "",
@@ -18687,6 +18737,30 @@
         },
         {
           "default": null,
+          "doc": "Open a live General MIDI synthesizer on a channel (a MIDI output device). Worker preparation loads the client's GM SoundFont; messages submitted before it is ready wait in the channel's queue.",
+          "name": "PlayMidiStream",
+          "rust_type": "channel: u32, parameters: AudioParameters"
+        },
+        {
+          "default": null,
+          "doc": "Raw MIDI messages for a live MIDI channel (channel voice messages with running status, GM/GS/XG reset and master-volume system exclusive), applied in order before the next rendered block.",
+          "name": "MidiMessages",
+          "rust_type": "channel: u32, messages: Vec<Vec<u8>>"
+        },
+        {
+          "default": null,
+          "doc": "Play a writable ring of PCM frames (a streaming sound buffer): the voice starts at `start_frame` and, when `parameters.looping`, wraps at the ring's end, else stops there. `PcmRingWrite` updates the ring while it plays. The voice position counts frames from `start_frame`.",
+          "name": "PlayPcmRing",
+          "rust_type": "channel: u32, rate: u32, frames: Vec<[f32; 2]>, start_frame: u32, parameters: AudioParameters"
+        },
+        {
+          "default": null,
+          "doc": "Overwrite ring frames from `offset` (wrapping at the ring's end) of a channel playing a `PlayPcmRing` voice; the change is heard when the mixer next reads that region.",
+          "name": "PcmRingWrite",
+          "rust_type": "channel: u32, offset: u32, frames: Vec<[f32; 2]>"
+        },
+        {
+          "default": null,
           "doc": "Publish a worker-prepared PCM resource without opening a codec.",
           "name": "PlayPcm",
           "rust_type": "channel: u32, source: PcmAudio, parameters: AudioParameters"
@@ -22173,6 +22247,36 @@
       "doc": "",
       "fields": [
         {
+          "default": false,
+          "doc": "Resolve unshadowed spherical irradiance and sun visibility into a screen attachment before opaque materials sample it. Opt in only when the client has authored screen-light receivers.",
+          "name": "screen_surface_lighting",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "depth_of_field",
+          "rust_type": "Option<DepthOfField>"
+        },
+        {
+          "default": null,
+          "doc": "Sparse projection of authored detail normals onto visible receiver positions.",
+          "name": "projected_normals",
+          "rust_type": "Option<std::sync::Arc<crate::surface_print::ProjectedNormals>>"
+        },
+        {
+          "default": null,
+          "doc": "Shared 64×64 R8 UV mask, four texels per word, x first.",
+          "name": "drawable_uv_mask",
+          "rust_type": "Option<std::sync::Arc<Vec<u32>>>"
+        },
+        {
+          "default": null,
+          "doc": "World-space mirror plane (n·x+w=0) for surfaces requesting the camera-projected reflection buffer; never a global environment reflection.",
+          "name": "planar_reflection",
+          "rust_type": "Option<[f32;4]>"
+        },
+        {
           "default": null,
           "doc": "Equirectangular Radiance `.hdr` asset for image-based lighting and the sky. `None` uses a procedural gradient sky.",
           "name": "hdr",
@@ -22243,6 +22347,54 @@
           "doc": "Scene multiplier for diffuse irradiance carried by baked vertex colours.",
           "name": "baked_vertex_scale",
           "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "Optional host directional radiance for materials that explicitly read a separate light database. It is not another lamp and does not affect ambient, fog, shadows, particles or ordinary PBR sunlight.",
+          "name": "material_directional_radiance",
+          "rust_type": "Option<[f32;3]>"
+        },
+        {
+          "default": null,
+          "doc": "Linear rim and scatter tints (RGB) plus signed in/out cosines for authored snow materials. Not irradiance or an adjustment to the whole scene.",
+          "name": "snow_sheen",
+          "rust_type": "Option<SnowSheen>"
+        },
+        {
+          "default": null,
+          "doc": "Linear multiplier for authored vertex colours, independent from irradiance.",
+          "name": "particle_tint",
+          "rust_type": "Option<[f32;3]>"
+        },
+        {
+          "default": null,
+          "doc": "Scene ambient RGB times the particle vertex tint for explicitly ambient-lit effects only.",
+          "name": "particle_ambient_tint",
+          "rust_type": "Option<[f32;3]>"
+        },
+        {
+          "default": null,
+          "doc": "Forward-lit particle inputs, independent of sky/post fog and of a visibility term already multiplied into the generic particle tint.",
+          "name": "particle_field_lighting",
+          "rust_type": "Option<ParticleFieldLighting>"
+        },
+        {
+          "default": null,
+          "doc": "Radial distances separating authored world particle layers, never guessed on missing data.",
+          "name": "particle_layer_distances",
+          "rust_type": "Option<[f32;2]>"
+        },
+        {
+          "default": null,
+          "doc": "Opt-in fog + reduced world particle layer. None keeps the forward route.",
+          "name": "reduced_particle_edge",
+          "rust_type": "Option<f32>"
+        },
+        {
+          "default": null,
+          "doc": "Authored screen resolve bank. Never apply together with per-surface fog.",
+          "name": "post_fog_layers",
+          "rust_type": "Option<PostFogLayers>"
         },
         {
           "default": 0.04,
@@ -22443,6 +22595,12 @@
           "doc": "`smoothstep`: view depth where the fog reaches `max_opacity`.",
           "name": "end_distance",
           "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "Optional authored, world-anchored modulation of the inscattered light. It never changes fog opacity or the underlying surface albedo.",
+          "name": "texture_modulation",
+          "rust_type": "Option<FogTextureModulation>"
         }
       ],
       "name": "Fog",
@@ -22782,6 +22940,12 @@
         },
         {
           "default": null,
+          "doc": "World-direction cosine-convolved RGB irradiance polynomial (Y,Z,X order). Per entity, not a new copy of the material or of the skinned mesh.",
+          "name": "diffuse_probe",
+          "rust_type": "Option<Box<[[f32; 3]; 9]>>"
+        },
+        {
+          "default": null,
           "doc": "Local light (ADR 0018).",
           "name": "light",
           "rust_type": "Option<crate::components::LightSpec>"
@@ -22797,6 +22961,12 @@
           "doc": "Dynamic diffuse GI volume (ADR 0028).",
           "name": "irradiance_volume",
           "rust_type": "Option<crate::components::IrradianceVolumeSpec>"
+        },
+        {
+          "default": null,
+          "doc": "Camera and shadow-map participation of the geometry.",
+          "name": "shadow_casting",
+          "rust_type": "crate::components::ShadowCasting"
         }
       ],
       "name": "EntitySpec",
@@ -22906,10 +23076,28 @@
           "rust_type": "f32"
         },
         {
+          "default": null,
+          "doc": "Multiplier of this drawable's indirect illumination only; never scales its key light.",
+          "name": "indirect_light_scale",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "At a value of one in the runtime UV mask, multiply linear albedo by this value.",
+          "name": "uv_mask_diffuse",
+          "rust_type": "Option<f32>"
+        },
+        {
           "default": "opaque",
           "doc": "Opaque, mask (cutout) or one of the transparent blend modes.",
           "name": "alpha_mode",
           "rust_type": "AlphaMode"
+        },
+        {
+          "default": null,
+          "doc": "This source subset is an invisible lighting proxy, even on an otherwise visible model.",
+          "name": "shadow_only",
+          "rust_type": "bool"
         },
         {
           "default": null,
@@ -23452,7 +23640,7 @@
           "default": null,
           "doc": "Baked diffuse irradiance from the primitive's `_AUX` vertex stream (linear RGB, scaled by `intensity`) replaces the environment and GI-volume irradiance; direct lights still apply. Primitives without `_AUX` receive white irradiance × `intensity`.",
           "name": "baked_vertex_irradiance",
-          "rust_type": "intensity: f32, slope_layer: Option<[f32; 3]>, mask_layer: Option<MaskLayer>"
+          "rust_type": "resolved_diffuse: bool, back_transmission: Option<[f32;4]>, intensity: f32, slope_layer: Option<[f32; 3]>, slope_response: Option<SlopeResponse>, mask_layer: Option<MaskLayer>"
         },
         {
           "default": null,
@@ -23462,9 +23650,75 @@
         },
         {
           "default": null,
+          "doc": "Foreground albedo multiplied by direct + ambient light buffers; the two authored Blinn lobes are masked by the *red albedo* channel.",
+          "name": "directional_probe_blinn",
+          "rust_type": "strength: f32, exponent: f32"
+        },
+        {
+          "default": null,
+          "doc": "Legacy foreground pass multiplies accumulated local diffuse by the base colour. This changes only the local diffuse response; the imported sky, sunlight and the independent specular lobe stay on their paths.",
+          "name": "screen_local_diffuse",
+          "rust_type": "normal_exponent: f32"
+        },
+        {
+          "default": null,
+          "doc": "Foreground diffuse texture, local directional ambience and a vertex ambient accessibility value with its authored occluded color.",
+          "name": "foreground_diffuse",
+          "rust_type": "occluded: [f32;3]"
+        },
+        {
+          "default": null,
+          "doc": "Static colored, masked material reflection and paired direct/ambient Blinn highlights (legacy metalness tints specular, not diffuse).",
+          "name": "placed_cube_blinn",
+          "rust_type": "tint: [f32;3], scale: f32, exponent: f32, metalness: f32, cube_scale: f32"
+        },
+        {
+          "default": null,
+          "doc": "Translucent late-pass glass with authored local cubemap and opacity mask.",
+          "name": "window_glass",
+          "rust_type": "env: f32, gloss: [f32;2], exponent: f32, clamp: [f32;2], incidence: [f32;2], sun: bool"
+        },
+        {
+          "default": null,
+          "doc": "Two-sided foliage with a masked, tinted Blinn highlight, not a reflection from the global scene environment.",
+          "name": "leaf_blinn",
+          "rust_type": "specular_color: [f32; 3], strength: f32, exponent: f32, translucency: [f32; 4], vertex_light: bool"
+        },
+        {
+          "default": null,
+          "doc": "Shifted strand lobes; optional material-local reflection cube (packed in the emissive atlas) is lit and tinted by the hair albedo, not emissive.",
+          "name": "hair_strands",
+          "rust_type": "lobe1: [f32;4], lobe2: [f32;4], shift: [f32;2], exponent: [f32;2], noise_repeat: f32, noise_scale: f32, env_scale: f32, spec_saturation: f32"
+        },
+        {
+          "default": null,
+          "doc": "Up to two direct-light Blinn lobes masked by the green channel of the specular map. Neither Fresnel nor a scene reflection is added.",
+          "name": "masked_local_gloss",
+          "rust_type": "tint: [f32; 3], strength: f32, exponent: f32, second_strength: f32, second_exponent: f32"
+        },
+        {
+          "default": null,
+          "doc": "A material-local second UV connects the actor contact atlas to its original slope map, bump and the two diffuse snow colors. Other lighting remains in the host forward pass (not a full RSX shader emulation).",
+          "name": "actor_contact_frost",
+          "rust_type": "slope: [f32;4], snow_in: [f32;3], snow_out: [f32;3], diffuse: [f32;3]"
+        },
+        {
+          "default": null,
+          "doc": "Original projective water reflection lobe. The primary scene behind the transparent receiver remains available as transmitted light.",
+          "name": "planar_water",
+          "rust_type": "brightness: f32, exponent: f32, clamp: [f32;2], incidence: [f32;2]"
+        },
+        {
+          "default": null,
+          "doc": "Material-local authored reflection plus a direct eye highlight.",
+          "name": "authored_eye_reflection",
+          "rust_type": "env_scale: f32, pupil_size: f32, diffuse_scale: f32, highlight_scale: f32, highlight_exponent: f32"
+        },
+        {
+          "default": null,
           "doc": "Two albedo layers by surface slope: the base texture on walls, the emissive-slot texture (white when unbound) × `tint` on upward-facing surfaces, mixed as `mix(top, base, saturate(1 − n.y))` with `n` the interpolated world normal; the emissive slot then contributes no emission.",
           "name": "slope_layer_blend",
-          "rust_type": "tint: [f32; 3]"
+          "rust_type": "tint: [f32; 3], slope_response: Option<SlopeResponse>"
         },
         {
           "default": null,
@@ -24567,6 +24821,7 @@
           "default": [
             {
               "capacity": 1024,
+              "draw_stage": "auto",
               "drifting_atlas": null,
               "enabled": true,
               "enabled_parameter": null,
@@ -24580,6 +24835,7 @@
                   1.0,
                   1.0
                 ],
+                "color_max": null,
                 "color_parameter": null,
                 "direction": [
                   0.0,
@@ -24590,6 +24846,7 @@
                   1.0,
                   2.0
                 ],
+                "radial": false,
                 "ribbon_id": 0,
                 "rotation": [
                   0.0,
@@ -24602,6 +24859,7 @@
                   0.1,
                   0.1
                 ],
+                "size_max": null,
                 "size_parameter": null,
                 "speed": [
                   1.0,
@@ -24633,6 +24891,7 @@
                 "auto_start": true,
                 "burst_looping": true,
                 "bursts": [],
+                "delay": 0.0,
                 "duration": 5.0,
                 "looping": true,
                 "rate": 20.0
@@ -24701,6 +24960,18 @@
           "rust_type": "String"
         },
         {
+          "default": "auto",
+          "doc": "",
+          "name": "draw_stage",
+          "rust_type": "ParticleDrawStage"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "root_priority",
+          "rust_type": "Option<ParticleRootPriority>"
+        },
+        {
           "default": 0,
           "doc": "Explicit monotonic pool restart epoch. A higher value can replace this emitter while preserving other pools and their shared sequence stream.",
           "name": "revision",
@@ -24759,6 +25030,7 @@
             "auto_start": true,
             "burst_looping": true,
             "bursts": [],
+            "delay": 0.0,
             "duration": 5.0,
             "looping": true,
             "rate": 20.0
@@ -24775,6 +25047,7 @@
               1.0,
               1.0
             ],
+            "color_max": null,
             "color_parameter": null,
             "direction": [
               0.0,
@@ -24785,6 +25058,7 @@
               1.0,
               2.0
             ],
+            "radial": false,
             "ribbon_id": 0,
             "rotation": [
               0.0,
@@ -24797,6 +25071,7 @@
               0.1,
               0.1
             ],
+            "size_max": null,
             "size_parameter": null,
             "speed": [
               1.0,
@@ -24861,6 +25136,18 @@
           "doc": "",
           "name": "events",
           "rust_type": "Vec<VfxEventHandler>"
+        },
+        {
+          "default": null,
+          "doc": "Particles set by the client (in `space`), drawn as given in place of this emitter's own spawning and update (CPU target only). Replacing the list keeps the emitter's pool and identity.",
+          "name": "explicit",
+          "rust_type": "Option<Vec<crate::simulation::VfxParticle>>"
+        },
+        {
+          "default": null,
+          "doc": "Cumulative particles requested by the client (scripted emission); each increase spawns the difference at the next tick, independent of the schedule and of `enabled`. A decrease only rebases the counter.",
+          "name": "emitted",
+          "rust_type": "u64"
         }
       ],
       "name": "VfxEmitterSpec",
@@ -25543,6 +25830,12 @@
           "rust_type": "bool"
         },
         {
+          "default": 0.0,
+          "doc": "Seconds before the schedule starts; bursts and cycles count from it.",
+          "name": "delay",
+          "rust_type": "f32"
+        },
+        {
           "default": true,
           "doc": "Repeat burst schedules per cycle, independently of continuous emission.",
           "name": "burst_looping",
@@ -25659,6 +25952,30 @@
         },
         {
           "default": null,
+          "doc": "Birth color is uniformly mixed between `color` and this color.",
+          "name": "color_max",
+          "rust_type": "Option<[f32; 4]>"
+        },
+        {
+          "default": null,
+          "doc": "Birth size is uniformly mixed between `size` and this size.",
+          "name": "size_max",
+          "rust_type": "Option<[f32; 2]>"
+        },
+        {
+          "default": false,
+          "doc": "Emit away from the shape origin through the spawn position (sphere and disc shells); `direction` and spread apply at the origin only.",
+          "name": "radial",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "volume_motion",
+          "rust_type": "Option<VolumeMotion>"
+        },
+        {
+          "default": null,
           "doc": "Optional typed user color binding sampled at birth.",
           "name": "color_parameter",
           "rust_type": "Option<String>"
@@ -25681,6 +25998,12 @@
           "doc": "",
           "name": "point",
           "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Emitter-local birth bounds for a finite, baked schedule. Offsets are sampled at the actual birth time, not applied to already-live particles.",
+          "name": "scheduled_boxes",
+          "rust_type": "births: Vec<BirthBox>"
         },
         {
           "default": null,
@@ -25751,9 +26074,27 @@
         },
         {
           "default": null,
+          "doc": "Angular velocity in radians per second over normalized particle age.",
+          "name": "rotate_over_life",
+          "rust_type": "speed: Arc<VfxMotionRange>"
+        },
+        {
+          "default": null,
+          "doc": "Multiply the original RGBA by an age gradient, optionally selected between two gradients or sampled at a fixed random time per particle.",
+          "name": "tint_over_life",
+          "rust_type": "first: Arc<VfxColorCurve>, second: Option<Arc<VfxColorCurve>>, random_time: bool"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "color_over_life",
           "rust_type": "curve: VfxColorCurve"
+        },
+        {
+          "default": null,
+          "doc": "Scale billboards relative to each individual particle's original size. Without a second axis the same sampled scale applies to width and height.",
+          "name": "scale_birth_size_over_life",
+          "rust_type": "x: Arc<VfxMotionRange>, y: Option<Arc<VfxMotionRange>>"
         },
         {
           "default": null,
@@ -25772,10 +26113,146 @@
           "doc": "",
           "name": "collision_sphere",
           "rust_type": "center: VfxVectorValue, radius: VfxScalarValue, restitution: f32, kill: bool"
+        },
+        {
+          "default": null,
+          "doc": "Displacement added each tick on top of the integrated velocity, which it does not change (an animated velocity field).",
+          "name": "velocity",
+          "rust_type": "value: VfxVectorValue"
+        },
+        {
+          "default": null,
+          "doc": "A lifetime velocity field displaces particles independently of their accumulated velocity.",
+          "name": "velocity_over_life",
+          "rust_type": "field: Arc<VfxMotionField>"
+        },
+        {
+          "default": null,
+          "doc": "A lifetime acceleration field changes the accumulated velocity.",
+          "name": "acceleration_over_life",
+          "rust_type": "field: Arc<VfxMotionField>"
+        },
+        {
+          "default": null,
+          "doc": "Speed above `max` is reduced; `dampen` is the excess fraction removed per tick (1 clamps exactly).",
+          "name": "limit_speed",
+          "rust_type": "max: VfxScalarValue, dampen: f32"
         }
       ],
       "name": "VfxModule",
       "used_by": "`VfxEmitterSpec.update` ordered typed module stack"
+    },
+    {
+      "doc": "A scalar key. Slopes are derivatives with respect to time. A missing slope makes that segment a step. Weights are fractions of the segment duration.",
+      "fields": [
+        {
+          "default": null,
+          "doc": "",
+          "name": "time",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "value",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "incoming",
+          "rust_type": "Option<f32>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "outgoing",
+          "rust_type": "Option<f32>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "in_weight",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "out_weight",
+          "rust_type": "f32"
+        }
+      ],
+      "name": "VfxMotionKey",
+      "used_by": "Spline value, slope and weights for a lifetime axis"
+    },
+    {
+      "doc": "A constant or a spline clamped to its first and last authored key.",
+      "fields": [
+        {
+          "default": null,
+          "doc": "Serialized as a bare number or vector, without a variant tag.",
+          "name": "Constant",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "Serialized as an array of spline keys, without a variant tag.",
+          "name": "Keys",
+          "rust_type": "Vec<VfxMotionKey>"
+        }
+      ],
+      "name": "VfxMotionTrack",
+      "used_by": "Constant or keyed axis"
+    },
+    {
+      "doc": "Optional second track. The same particle random sample selects a value between the two tracks as it ages.",
+      "fields": [
+        {
+          "default": -1.0,
+          "doc": "",
+          "name": "first",
+          "rust_type": "VfxMotionTrack"
+        },
+        {
+          "default": 1.0,
+          "doc": "",
+          "name": "second",
+          "rust_type": "Option<VfxMotionTrack>"
+        }
+      ],
+      "name": "VfxMotionRange",
+      "used_by": "Per-particle sample between two optional endpoints"
+    },
+    {
+      "doc": "Three independent source-axis tracks and their basis in simulation space.",
+      "fields": [
+        {
+          "default": null,
+          "doc": "",
+          "name": "space",
+          "rust_type": "VfxSimulationSpace"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "axes",
+          "rust_type": "[VfxMotionRange; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "basis",
+          "rust_type": "[[f32; 3]; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "randomize_each_tick",
+          "rust_type": "bool"
+        }
+      ],
+      "name": "VfxMotionField",
+      "used_by": "Velocity or acceleration axes in their simulation space"
     },
     {
       "doc": "Bounded curve segment interpolation; Smooth is cubic smoothstep.",
@@ -25974,7 +26451,7 @@
           "default": null,
           "doc": "",
           "name": "sprite",
-          "rust_type": "texture: Option<String>, columns: u32, rows: u32, frames: u32, fps: f32, soft_distance: f32, triplanar_coverage: Option<VfxTriplanarCoverage>, blend: VfxBlendMode, facing: VfxFacingMode"
+          "rust_type": "texture: Option<String>, columns: u32, rows: u32, frames: u32, fps: f32, soft_distance: f32, triplanar_coverage: Option<SpriteCoverage>, blend: VfxBlendMode, facing: VfxFacingMode"
         },
         {
           "default": null,
@@ -26604,7 +27081,7 @@
           "default": null,
           "doc": "What has been drawn beneath this layer in the current frame, read back into a quad. With a filter's distortion this is a screen effect over a depth band: layers ordered above stay untouched. Only the top-level frame has such a backdrop; inside isolated targets the layer draws nothing. With `history` it shows what the previous frame had at this depth, then captures again: drawn with an opacity below 255 that is a feedback trail.",
           "name": "backdrop",
-          "rust_type": "history: bool"
+          "rust_type": "history: bool, mip_canvas: Option<[f32; 2]>"
         },
         {
           "default": null,
@@ -26847,6 +27324,12 @@
           "default": null,
           "doc": "",
           "name": "bold",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "Synthetic oblique of the face about the baseline (fake italic, slope `ITALIC_SLOPE`), for natives that request an italic style.",
+          "name": "italic",
           "rust_type": "bool"
         },
         {
@@ -27377,6 +27860,12 @@
           "doc": "Restart decoding and present the picture at `position_ms` on the stream's own timeline; a paused resource stays paused there.",
           "name": "Seek",
           "rust_type": "id: u32, position_ms: u64"
+        },
+        {
+          "default": null,
+          "doc": "Scale the presentation clock from the current position on: `rate` stream milliseconds per clock millisecond, finite 0..=16 (0 holds the picture and silences audio). Audio follows at the same rate, keeping its pitch (time-stretched) when `preserve_pitch`, else resampled.",
+          "name": "SetRate",
+          "rust_type": "id: u32, rate: f32, preserve_pitch: bool"
         }
       ],
       "name": "MediaRequest",
@@ -27764,6 +28253,12 @@
           "doc": "Source-sampling distortion, or `null`.",
           "name": "distortion",
           "rust_type": "Option<Distortion>"
+        },
+        {
+          "default": null,
+          "doc": "A translated fragment program (`crysirror_shaders::glsl_filter`) replacing every other stage of this filter.",
+          "name": "program",
+          "rust_type": "Option<LayerProgram>"
         }
       ],
       "name": "LayerFilter",
@@ -27858,7 +28353,19 @@
         },
         {
           "default": null,
-          "doc": "Destination-reading stored-byte blend. Uses shared integer colour kernels in gamma-encoded RGB and /128 RGB tint quantization. The mode defines coverage and output alpha: legacy modes retain destination alpha; Scalar256 writes its effective source coverage. The flags may explicitly normalize an opaque source or an XRGB output target.",
+          "doc": "Remove the destination under the source alpha: D·(1 - Sa), including alpha. Source RGB is ignored (erasing shapes inside an isolated target).",
+          "name": "destination_out",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Replace the colour and keep the larger alpha: colour (ONE, ZERO) ADD, alpha (ONE, ONE) MAX on straight texels (Effekseer's Opacity blend on WebGL). Pair with `LayerFilter::alpha_test` for its discarded texels.",
+          "name": "opaque",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Destination-reading stored-byte blend. Uses shared integer colour kernels in gamma-encoded RGB and /128 RGB tint quantization. The mode defines coverage and output alpha: legacy modes retain destination alpha; Scalar256 writes its effective source coverage. AlphaOver255 uses normalized tint and accumulates source-over alpha. The flags may explicitly normalize an opaque source or an XRGB output target.",
           "name": "stored_byte",
           "rust_type": "mode: crysirror_image::rgb_lut::ConstantByteBlend, force_source_opaque: bool, force_output_opaque: bool"
         }
@@ -28588,6 +29095,18 @@
         },
         {
           "default": null,
+          "doc": "Filter textures and composite parts in stored RGB channels, as on legacy UNORM targets.",
+          "name": "stored_rgb",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "Apply the continuous alpha coverage of clipping meshes. Otherwise use the 0.5 stencil cutoff.",
+          "name": "coverage_masks",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
           "doc": "Texture images, relative to the rig file.",
           "name": "textures",
           "rust_type": "Vec<String>"
@@ -28879,6 +29398,42 @@
           "doc": "",
           "name": "screen",
           "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Darken covered RGB channels toward their minimum, preserving destination alpha.",
+          "name": "darken",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Interpolate the current canvas RGB toward a color dodge, retaining canvas alpha.",
+          "name": "color_dodge",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Multiply or screen depending on the current canvas RGB channel.",
+          "name": "overlay",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Multiply or screen depending on the modulated source RGB channel.",
+          "name": "hard_light",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Sample the preceding canvas at the center of each square grid cell. The column count sets the cell size in target pixels. Preserve destination alpha.",
+          "name": "pixelate",
+          "rust_type": "columns: std::num::NonZeroU32"
+        },
+        {
+          "default": null,
+          "doc": "A Cubism 5.3 colour blend combined with an alpha blend, composited from the straight source and destination ([`cubism_blend`]).",
+          "name": "cubism",
+          "rust_type": "color: u8, alpha: u8"
         }
       ],
       "name": "PartBlend",
@@ -29350,6 +29905,12 @@
         },
         {
           "default": null,
+          "doc": "Replace just one procedural bone pose after the authored animation. Other layers, playback clocks and overrides remain intact.",
+          "name": "set_node_pose",
+          "rust_type": "id: u32, name: String, pose: Option<crate::components::NodePose>"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "set_animation",
           "rust_type": "id: u32, animation: Option<crate::components::AnimationState>"
@@ -29404,6 +29965,18 @@
         },
         {
           "default": null,
+          "doc": "Replace the per-entity part of a program draw (constant data, textures, samplers, state); the entity's geometry becomes it.",
+          "name": "set_program",
+          "rust_type": "id: u32, program: crate::program::ProgramSpec"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "set_diffuse_probe",
+          "rust_type": "id: u32, probe: Option<Box<[[f32; 3]; 9]>>"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "set_light",
           "rust_type": "id: u32, light: Option<crate::components::LightSpec>"
@@ -29431,6 +30004,24 @@
           "doc": "Create, replace (keeping its surface slot) or remove a named video.",
           "name": "set_video",
           "rust_type": "name: String, video: Option<VideoSpec>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "set_planar_reflection",
+          "rust_type": "plane: Option<[f32;4]>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "set_drawable_uv_mask",
+          "rust_type": "field: Option<std::sync::Arc<Vec<u32>>>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "set_projected_normals",
+          "rust_type": "field: Option<std::sync::Arc<crate::surface_print::ProjectedNormals>>"
         },
         {
           "default": null,
@@ -30914,7 +31505,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "7fd94ad2ac7009e1",
+  "fingerprint": "081a2246f184bfeb",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

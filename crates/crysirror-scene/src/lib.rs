@@ -18,12 +18,14 @@ pub mod legacy_mesh;
 pub mod material;
 pub mod model;
 pub mod physics;
+pub mod program;
 pub mod projection;
 pub mod raycast;
 pub mod projected_mesh;
 pub mod reading_wait;
 pub mod sequence;
 pub mod strategy;
+pub mod surface_print;
 pub mod terrain;
 pub mod timeline_counter;
 pub mod ui;
@@ -114,7 +116,7 @@ impl EngineSystems {
                 if let Some(system) = &entity.vfx {
                     for emitter in &system.emitters {
                         if let crysirror_vfx::RenderSpec::Sprite { triplanar_coverage: Some(coverage), .. } = &emitter.render {
-                            visitor(client, &coverage.texture);
+                            for asset in coverage.resources() { visitor(client,asset); }
                         }
                         match &emitter.render {
                             crysirror_vfx::RenderSpec::Sprite { texture, .. }

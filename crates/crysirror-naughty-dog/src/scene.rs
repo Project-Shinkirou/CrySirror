@@ -8,7 +8,7 @@ use crate::{
     package::Directory,
     texture::VramDesc,
 };
-use anyhow::Result;
+use anyhow::{Context,Result};
 use crysirror_asset::interchange::glb::{Document, Material, Node, Primitive};
 use crysirror_core::service::AssetReader;
 use std::collections::HashMap;
@@ -204,10 +204,46 @@ pub fn start_camera(p: &mesh::Loaded, payload: usize) -> Result<Option<StartCame
 
 /// Every render mesh of a package (collision collections excluded).
 /// The prototype meshes of an already relocated package.
+/// Resolve a named foreground drawable section, not its collision PM item or
+/// the other outfits sharing its package. The shared pointer is the prototype
+/// table, identical to the FOREGROUND_SECTION/PM pair used for distance LOD.
+pub fn section_meshes(loaded:&mesh::Loaded,directory:&Directory,name:&str)->Result<Vec<Mesh>>{
+    let sec=directory.items.iter().find(|i|i.kind=="FOREGROUND_SECTION" && i.name==name).context("ND missing foreground variant section")?;
+    let handle=loaded.ptr(sec.payload_offset as usize)?;
+    let mut out=Vec::new();
+    for row in directory.items.iter().filter(|i|i.kind=="PM_COLLECTION_2" && !i.name.starts_with("mesh.collision.")){
+        let a=row.payload_offset as usize;
+        if loaded.ptr(a+4).ok()==Some(handle){out.extend(mesh::prototype_meshes(loaded,a)?);}
+    }Ok(out)
+}
+
 pub fn meshes_of(loaded: &mesh::Loaded, directory: &Directory) -> Result<Vec<Mesh>> {
-    let mut meshes = Vec::new();
-    for item in directory.items.iter().filter(|i| i.kind == "PM_COLLECTION_2") {
-        meshes.extend(mesh::prototype_meshes(loaded, item.payload_offset as usize)?);
+    // FOREGROUND_SECTION[0] and PM_COLLECTION_2[+4] point to the
+    // same prototype table. Original names and skeleton family distinguish
+    // parallel drawable sections from alternate distance representations.
+    let mut families:std::collections::BTreeMap<(String,u32),Vec<(usize,f32,bool)>>=Default::default();
+    for section in directory.items.iter().filter(|i|i.kind=="FOREGROUND_SECTION"){
+        let a=section.payload_offset as usize;
+        let suffix=section.name.rsplit_once("-lod").filter(|(_,n)|!n.is_empty() && n.bytes().all(|c|c.is_ascii_digit()));
+        let name=suffix.map_or(section.name.as_str(),|(root,_)|root);
+        let cut=loaded.f32(a+12)?;
+        if cut.is_finite() && cut>=0. && let Ok(handle)=loaded.ptr(a) {
+            families.entry((name.to_owned(),loaded.u32(a+8)?)).or_default().push((handle,cut,suffix.is_some()));
+        }
+    }
+    let mut ranges=std::collections::HashMap::new();
+    for mut v in families.into_values().filter(|v|v.len()>1 && v.iter().any(|t|t.2)){
+        v.sort_by(|a,b|a.1.total_cmp(&b.1));
+        if v[0].1!=0. || v.windows(2).any(|p|p[0].1>=p[1].1){continue}
+        for(i,(handle,start,_))in v.iter().copied().enumerate(){ranges.insert(handle,[start,v.get(i+1).map_or(f32::MAX,|t|t.1)]);}
+    }
+    let mut meshes=Vec::new();
+    for item in directory.items.iter().filter(|i|i.kind=="PM_COLLECTION_2") {
+        let a=item.payload_offset as usize;let mut found=mesh::prototype_meshes(loaded,a)?;
+        if loaded.u32(a)?==1 && let Some(range)=loaded.ptr(a+4).ok().and_then(|h|ranges.get(&h)){
+            for m in &mut found {if m.instances.is_empty(){m.distance_lod=Some(*range);}}
+        }
+        meshes.extend(found);
     }
     Ok(meshes)
 }
@@ -218,11 +254,7 @@ pub fn package_meshes(source: &dyn AssetReader, directory: &Directory, limit: u6
         return Ok(Vec::new());
     }
     let loaded = mesh::Loaded::read(source, limit)?;
-    let mut meshes = Vec::new();
-    for item in collections {
-        meshes.extend(mesh::prototype_meshes(&loaded, item.payload_offset as usize)?);
-    }
-    Ok(meshes)
+    meshes_of(&loaded,directory)
 }
 
 /// Art-group (actor) meshes carry no instance records: each is placed once
@@ -235,6 +267,15 @@ pub fn place_art_group(meshes: &mut [Mesh]) {
         m.instances.push(IDENTITY);
         m.spheres.clear();
     }
+}
+
+/// BCAS20097 0x47f6c recognizes this TAG_INT and copies its payload
+/// to ArtGroup +0x538. 0x399ee0 resolves that StringId on the active
+/// skeleton before choosing a matching native rigid-body binding.
+pub(crate) fn parenting_joint(loaded: &mesh::Loaded, skeleton: &crate::skeleton::Skeleton) -> Option<usize> {
+    let tag=loaded.directory.items.iter().find(|item|item.kind=="TAG_INT" && item.name=="parenting_joint_name")?;
+    let name=loaded.u32(tag.payload_offset as usize).ok()?;
+    skeleton.names.iter().position(|joint|crate::dc::sid(joint)==name)
 }
 
 /// The `vis_sphere` tag (`TAG_VEC4`) of an art-group package.
@@ -262,8 +303,21 @@ pub fn placement(mesh: &Mesh, instance: usize) -> [f32; 16] {
 pub fn placed_bounds(meshes: &[Mesh]) -> Option<([f32; 3], [f32; 3])> {
     let mut out: Option<([f32; 3], [f32; 3])> = None;
     for mesh in meshes {
-        let Some((lo, hi)) = bounds(std::slice::from_ref(mesh)) else { continue };
+        let Some(bind_bounds) = bounds(std::slice::from_ref(mesh)) else { continue };
+        let mut local = std::collections::BTreeMap::from([(0, bind_bounds)]);
         for i in 0..mesh.instances.len() {
+            let pose = mesh.placed_poses.id(i);
+            let &(lo, hi) = &*local.entry(pose).or_insert_with(|| {
+                let mut lo = [f32::INFINITY; 3];
+                let mut hi = [f32::NEG_INFINITY; 3];
+                for f in &mesh.fragments {
+                    for (v, &point) in f.positions.iter().enumerate() {
+                        let p = mesh.placed_poses.vector(pose, f, v, point, false);
+                        for k in 0..3 { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); }
+                    }
+                }
+                (lo, hi)
+            });
             let m = placement(mesh, i);
             for corner in 0..8 {
                 let p: [f32; 3] = std::array::from_fn(|k| if corner >> k & 1 == 0 { lo[k] } else { hi[k] });
@@ -299,7 +353,7 @@ pub fn document(name: &str, meshes: &[Mesh], source: &dyn AssetReader, directory
 
 /// Up to four influences of a vertex, renormalised; joints outside the
 /// skeleton are dropped.
-fn influences(v: &[(u16, f32)], joints: usize) -> ([u16; 4], [f32; 4]) {
+pub(crate) fn influences(v: &[(u16, f32)], joints: usize) -> ([u16; 4], [f32; 4]) {
     let mut list: Vec<(u16, f32)> = v.iter().copied().filter(|(j, w)| usize::from(*j) < joints && *w > 0.).collect();
     list.sort_by(|a, b| b.1.total_cmp(&a.1));
     list.truncate(4);
@@ -350,6 +404,7 @@ const COMPUTED_SNOW: f32 = 0.55;
 /// per-vertex irradiance in `_AUX` and the `baked_vertex_irradiance` effect.
 pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, directory: &Directory, max_texture: u32, probes: Option<&crate::probes::ProbeField>, rig: Option<&Rig>) -> Result<Document> {
     let mut skinned_nodes = Vec::new();
+    let mut palettes = HashMap::new();
     let mut doc = Document { generator: "CrySirror Naughty Dog background importer".into(), ..Default::default() };
     let mut textures = HashMap::new();
     for item in directory.items.iter().filter(|i| i.kind == "VRAM_DESC") {
@@ -360,8 +415,11 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
     // Placeholder textures hold one colour in every texel; textures are
     // decoded for this test only when they are base-colour candidates.
     let uniform: std::cell::RefCell<HashMap<u32, bool>> = Default::default();
+    let mut cube_atlases = HashMap::new();
     for (index, mesh) in meshes.iter().enumerate() {
         let mut primitives = Vec::new();
+        let mut drawn_fragments = Vec::new();
+        let mut drawn_light_indices = Vec::new();
         for group in &mesh.groups {
             let tiny = |id: u32| {
                 if let Some(v) = uniform.borrow().get(&id) {
@@ -383,7 +441,12 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
             // Pass 0 of some snow materials binds no colour map; their
             // single-texture pass (5) holds it.
             let role = |id: u32| textures.get(&id).map_or(0, |d: &VramDesc| texture_role(&d.name));
-            let colour = |samplers: &[u32]| samplers.iter().copied().find(|id| role(*id) == 2 && !tiny(*id));
+            let colour = |samplers: &[u32]| {
+                let mut named = samplers.iter().copied().filter(|id| role(*id) == 2);
+                named.clone().find(|id| !tiny(*id)).or_else(|| named.find(|id| {
+                    textures.get(id).is_some_and(|desc| !texture_file(&desc.name).starts_with("default-"))
+                }))
+            };
             let layers = group.material.layers;
             let sampler = |i: u8| group.material.samplers.get(usize::from(i)).copied().filter(|id| !tiny(*id));
             let chosen = match layers {
@@ -396,8 +459,17 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
             // green channel, like the particle sprites; the colour map
             // keeps the colour (white without one).
             let state = group.material.state;
-            let blended = state & crate::mesh::STATE_BLEND != 0;
-            let trans = blended
+            // The depth-equal colour pass has blending off even for hair cards.
+            // Its coverage pass can also bind a constant white mask for solid hair.
+            let hair = group.material.hair_coverage.filter(|(id, _)| !tiny(*id));
+            // Elena's lash colour pass does not blend: its separate coverage
+            // pass binds her authored eyelash-trans map. The reconstructed
+            // one-pass surface needs that coverage, not a solid tint card.
+            let lashes = group.material.passes.iter().flatten().filter_map(|id| textures.get(id))
+                .any(|d| texture_file(&d.name).contains("eyelash-trans"));
+            let blended = state & crate::mesh::STATE_BLEND != 0 || hair.is_some() || lashes;
+            let cutout = group.material.depth_cutout.filter(|(id, _)| textures.contains_key(id));
+            let trans = cutout.map(|(id, _)| id).or_else(|| hair.map(|(id, _)| id)).or_else(|| blended
                 .then(|| {
                     group.material.passes.iter().flatten().copied().find(|id| {
                         textures.get(id).is_some_and(|d: &VramDesc| {
@@ -406,18 +478,37 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                         })
                     })
                 })
-                .flatten();
+                .flatten());
             let mut composed = None;
             if let Some(desc) = trans.and_then(|id| textures.get(&id)) {
                 let mask = desc.decode(source, directory.texture_base)?;
                 let mut surface = match chosen.and_then(|id| textures.get(&id)) {
-                    Some(c) => c.decode(source, directory.texture_base)?,
+                    Some(c) => {
+                        let color = c.decode(source, directory.texture_base)?;
+                        // A uniform albedo still supplies the authored tint. Compose it at
+                        // the opacity map's resolution so fine silhouettes survive.
+                        if (color.width < mask.width || color.height < mask.height)
+                            && color.rgba.chunks_exact(4).all(|pixel| pixel == &color.rgba[..4])
+                        {
+                            crysirror_image::ImageSurface::filled(mask.width, mask.height, color.rgba[..4].try_into()?)?
+                        } else if hair.is_some() && color.width < mask.width && color.height < mask.height {
+                            // Elena authors strand coverage at 512x1024 and
+                            // albedo at 128x256. Do not quantize the fine alpha
+                            // silhouette to the low-frequency albedo grid.
+                            use crysirror_image::resize_byte::{ByteResizeSampling,ResizeByte128};
+                            ResizeByte128 {size:[Some(mask.width),Some(mask.height)],sampling:ByteResizeSampling::Linear}
+                                .apply(&color,&||Ok(()))?
+                        } else {
+                            color
+                        }
+                    }
                     None => crysirror_image::ImageSurface::filled(mask.width, mask.height, [255; 4])?,
                 };
                 let plane = crysirror_image::associated::CoveragePlane { width: mask.width, height: mask.height, bytes: mask.rgba.chunks_exact(4).map(|p| p[1]).collect() };
                 let plane = plane.resize_nearest([surface.width, surface.height])?;
-                let identity: [u8; 256] = std::array::from_fn(|v| v as u8);
-                crysirror_image::associated::map_coverage_alpha(&mut surface.rgba, &plane.bytes, &identity)?;
+                let divisor = hair.map_or(1., |(_, divisor)| divisor);
+                let coverage = std::array::from_fn(|v| (v as f32 / divisor).round().min(255.) as u8);
+                crysirror_image::associated::map_coverage_alpha(&mut surface.rgba, &plane.bytes, &coverage)?;
                 while surface.width > max_texture.max(1) || surface.height > max_texture.max(1) {
                     surface = halve(&surface);
                 }
@@ -437,7 +528,7 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                 images.insert(desc.id, doc.images.len() - 1);
                 Ok(Some(doc.images.len() - 1))
             };
-            let image = composed.or(image_of(chosen)?);
+            let image = match composed { Some(i) => Some(i), None => image_of(chosen)? };
 
             // The upper layer: a sampler, or the light grey the
             // `cliffwall-snow` programs compute (0.5 plus lighting terms;
@@ -446,7 +537,10 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
             let layer = match layers {
                 Some(l) => {
                     let (top, tint) = match l.top {
-                        crate::rsx::Top::Sampler(i) => (image_of(sampler(i))?, [1.; 3]),
+                        crate::rsx::Top::Sampler(i) => {
+                            let tint=if group.material.paint_mix { group.material.parameter("g_cDiffuse2").map_or([1.;3],|c|[c[0],c[1],c[2]]) }else{[1.;3]};
+                            (image_of(sampler(i))?,tint)
+                        },
                         // `g_cDiffuseIn`, the computed snow's colour (gamma
                         // space), when the material sets it.
                         crate::rsx::Top::Computed => (None, group.material.parameter("g_cDiffuseIn").map_or([COMPUTED_SNOW; 3], |c| [c[0], c[1], c[2]].map(|v| v.clamp(0., 1.).powf(2.2)))),
@@ -474,12 +568,44 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                 crysirror_asset::pbr::PbrMaterial {
                     base_color_texture: image,
                     emissive_texture: l.top,
-                    effect: Some(crysirror_scene::effect::ShaderEffect::SlopeLayerBlend { tint: l.tint }),
+                    effect: Some(crysirror_scene::effect::ShaderEffect::SlopeLayerBlend { tint: l.tint,slope_response:None }),
                     ..Default::default()
                 }
             } else {
                 crysirror_asset::pbr::PbrMaterial { base_color_texture: image, ..Default::default() }
             };
+            // The computed boulder material is not a second colour texture.
+            // FP 0x1f0/0x380/0x490 supplies the two slope endpoints; 0x360/0x420
+            // supplies the independent directional tint. Do not apply either
+            // remap to textured terrain paint/actor decals or ordinary slopes.
+            if matches!(group.material.layers,Some(crate::rsx::LayerBlend{top:crate::rsx::Top::Computed,weight:crate::rsx::Weight::Slope,..}))
+                && let Some(crysirror_scene::effect::ShaderEffect::BakedVertexIrradiance{slope_response,..}|crysirror_scene::effect::ShaderEffect::SlopeLayerBlend{slope_response,..})=&mut engine.effect
+                && let (Some(s),Some(q),Some(c))=(group.material.parameter("g_fSlopeParamIn_fSlopeParamOut"),group.material.parameter("g_fReparameterDiffuseIn_fReparameterDiffuseOut"),group.material.parameter("g_cDiffuseOut"))
+                && (s[0]-s[1]).abs()>1e-5 && (q[0]-q[1]).abs()>1e-5
+            {
+                *slope_response=Some(crysirror_scene::effect::SlopeResponse{angular_sheen:group.material.angular_snow,local_diffuse_only:group.material.angular_snow && group.material.screen_local_diffuse && std::env::var_os("ND_DIAG_SKIP_SNOW_LOCAL_DIFFUSE").is_none(),tint_out:[c[0],c[1],c[2]].map(|v|v.clamp(0.,1.).powf(2.2)),limits:[s[0],s[1],q[0],q[1]]});
+            }
+            let transmission=if group.material.baked_transmission && has_placed_light {
+                group.material.parameter("g_cTranslucencyColor_fTranslucencyScale")
+            } else {None};
+            if let (Some(t),Some(crysirror_scene::effect::ShaderEffect::BakedVertexIrradiance{resolved_diffuse,back_transmission,..})) =
+                (transmission,&mut engine.effect) {
+                *resolved_diffuse=true;*back_transmission=Some(t);
+            }
+            if has_placed_light && group.material.paint_mix
+                && let Some(crysirror_scene::effect::ShaderEffect::BakedVertexIrradiance {resolved_diffuse, ..}) = &mut engine.effect
+            {
+                *resolved_diffuse = true;
+            }
+            // Retail mask paints patch their Cg constants even though the
+            // shared unpatched program embeds white and 1×. UV0 and the
+            // secondary colour UV coincide in this verified unit-scale variant.
+            if group.material.paint_mix
+                && let Some(crysirror_scene::effect::ShaderEffect::BakedVertexIrradiance{mask_layer:Some(m),..})=&mut engine.effect
+                && let (Some(c),Some(k),uv2)=(group.material.parameter("g_cBlendColor"),group.material.parameter("g_fBlendUvScale"),group.material.parameter("g_fUvScale2").unwrap_or([1.;4]))
+                && uv2[0]==1. && k[0]>0. {
+                m.mix_tint=[c[0],c[1],c[2]];m.mask_uv_scale=k[0]/uv2[0];
+            }
             // The native passes shade diffuse light (pre-pass and probes)
             // and add specular only through a `…-spec-mask` map: without
             // one the surface reflects nothing. The first `…-normal` map of
@@ -504,7 +630,16 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
             // spec-mask highlight; the Blinn exponent maps to roughness
             // `√(2 / (n + 2))` (kept above 0.25: the mask modulates it).
             let specular = group.material.parameter("g_fSpecularScale_fSpecularExponentMax_fMetalness");
-            engine.metallic_factor = specular.map_or(0., |v| v[2].clamp(0., 1.));
+            // Character cloth and skin programs shade diffuse and masked
+            // highlights separately. Their legacy specular metalness/tint
+            // is not a PBR fraction of conducting surface: treating it
+            // as one removes up to 90% of the shirt's diffuse response.
+            let authored_cloth = group.material.parameter("g_fClothLightRimExp").is_some()
+                || (group.material.parameter("g_fWetMaskStrength").is_some()
+                    && group.material.name.split('/').any(|part| part.split('-').any(|word| word == "cloth")));
+            let authored_skin = group.material.parameter("g_cCheapSssDiffuseBase").is_some();
+            engine.metallic_factor = if mesh.skinned && (authored_cloth || authored_skin) { 0. }
+                else { specular.map_or(0., |v| v[2].clamp(0., 1.)) };
             engine.roughness_factor = if reflective {
                 0.12
             } else {
@@ -550,18 +685,286 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                 engine.normal_texture = image_of(Some(id))?;
             }
             // Pass state: blending and culling (`Material::state`).
-            if blended {
+            if let Some((_, reference)) = cutout {
+                // WGSL discards < cutoff; the RSX pass keeps alpha > ref.
+                let cutoff = f32::from_bits((f32::from(reference) / 255.).to_bits() + 1);
+                engine.alpha_mode = crysirror_asset::pbr::AlphaMode::Mask;
+                engine.alpha_cutoff = cutoff;
+                material.alpha_mode = "MASK";
+                material.alpha_cutoff = cutoff;
+            } else if blended {
                 material.alpha_mode = "BLEND";
                 engine.alpha_mode = crysirror_asset::pbr::AlphaMode::Blend;
+            }
+            // Native skin fills an unconditional depth pass before the hair
+            // passes. Without it the rear of Drake's head draws over his face
+            // (same pixel: skin 2.572 m, rear strand 2.758 m).
+            if mesh.skinned && authored_skin && group.material.solid_actor_depth
+                && trans.is_none() && state & 0x0800 != 0 {
+                engine.alpha_mode=crysirror_asset::pbr::AlphaMode::Opaque;
+                material.alpha_mode="OPAQUE";
             }
             if state != 0 && state & crate::mesh::STATE_CULL == 0 {
                 material.double_sided = true;
                 engine.double_sided = true;
             }
+            if lashes {
+                // Chloe authors an RGB diffuse multiplier instead of the
+                // scalar on the two other lash programs. This is not alpha.
+                let tint = group.material.parameter("g_cDiffuse").or_else(|| group.material.parameter("g_fDiffuseScale"));
+                if let Some(t) = tint {
+                    engine.base_color_factor[..3].copy_from_slice(&t[..3]);
+                    material.base_color[..3].copy_from_slice(&t[..3]);
+                }
+            }
+            // A diffuse-only actor pass can multiply the diffuse-light buffer
+            // by an explicit constant. In particular the head's backing insert
+            // has no albedo/specular texture: the native g_cDiffuse is black.
+            // Light-buffer alpha encodes HDR, not surface transparency.
+            if mesh.skinned && group.material.solid_actor_depth && group.material.uses_actor_light_buffers
+                && state & crate::mesh::STATE_BLEND == 0 && hair.is_none() && trans.is_none()
+                && normal.is_none() && specular.is_none() && layers.is_none()
+                && group.material.parameter("g_cDiffuse").is_some_and(|v|v[..3]==[0.;3])
+                && group.material.parameters.len()==1 {
+                engine.base_color_factor=[0.,0.,0.,1.];
+                engine.specular_factor=0.; engine.metallic_factor=0.;
+                material.base_color=[0.,0.,0.,1.];
+            }
+            // Cast skin/cloth uses a green mask on finite light highlights.
+            // A real material or global reflection binding excludes the draw,
+            // even when other passes use identically named shader parameters.
+            if mesh.skinned && (authored_skin || authored_cloth) && group.material.uses_actor_light_buffers
+                && !group.material.samplers.iter().any(|id| textures.get(id).is_some_and(|d| d.faces == 6))
+                && let Some(mask) = group.material.samplers.iter().copied().find(|id| textures.get(id).is_some_and(|d| {
+                    let name = texture_file(&d.name);
+                    !name.starts_with("default-") && name.contains("spec-mask")
+                }))
+                && let Some(gloss) = specular
+                && gloss[1] >= 1.
+            {
+                let tint = group.material.parameter("g_cSpecularColor").unwrap_or([1.;4]);
+                engine.effect = Some(crysirror_scene::effect::ShaderEffect::MaskedLocalGloss {
+                    tint: [tint[0], tint[1], tint[2]], strength: gloss[0], exponent: gloss[1],
+                    second_strength: group.material.parameter("g_fSpecular2Scale").map_or(0., |v| v[0]),
+                    second_exponent: group.material.parameter("g_fSpecular2ExponentMax").map_or(1., |v| v[0].max(1.)),
+                });
+                engine.specular_texture = image_of(Some(mask))?;
+                engine.specular_factor = 0.;
+                engine.metallic_factor = 0.;
+            }
+            // The original no-normal leaf samples its color, specular mask
+            // and screen light only (units 0/1/13). Its RGB highlight is
+            // multiplied by the mask's green channel, not a sky reflection.
+            if cutout.is_some() && !reflective && normal.is_none() && layers.is_none()
+                && group.material.name.split('/').any(|c| c.ends_with("plant-leaf-no-normal"))
+                && let (Some(tint), Some(gloss), Some(transmission), Some(mask)) =
+                    (group.material.parameter("g_cSpecularColor"), specular,
+                     group.material.parameter("g_cTranslucencyColor_fTranslucencyScale"), spec)
+            {
+                engine.effect = Some(crysirror_scene::effect::ShaderEffect::LeafBlinn {
+                    specular_color: [tint[0], tint[1], tint[2]], strength: gloss[0], exponent: gloss[1],
+                    translucency: transmission, vertex_light: has_placed_light || bake.is_some(),
+                });
+                engine.specular_texture = image_of(Some(mask))?;
+                engine.specular_factor = 0.;
+            }
+            let cube_blinn_images=if let Some([a,_,m])=group.material.baked_cube_blinn {
+                Some((image_of(group.material.samplers.get(a).copied())?,image_of(group.material.samplers.get(m).copied())?))
+            }else{None};
+            let pane_images=if let Some(([mi,ni,ci,_],_))=group.material.window_glass {
+                let slots=&group.material.samplers;Some((image_of(slots.get(mi).copied())?,image_of(slots.get(ni).copied())?,image_of(slots.get(ci).copied())?))
+            }else{None};
+            if let Some(slot)=group.material.foreground_diffuse
+                && let Some(ambient)=group.material.parameter("g_cAmbientOcclColor")
+                && let Some(id)=group.material.samplers.get(slot) {
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::ForegroundDiffuse{occluded:[ambient[0],ambient[1],ambient[2]]});
+                engine.base_color_texture=image_of(Some(*id))?;
+                engine.specular_factor=0.;
+                engine.metallic_factor=0.;
+            }
+            if group.material.screen_local_diffuse && engine.effect.is_none() &&
+                std::env::var_os("ND_DIAG_SKIP_SCREEN_LOCAL_DIFFUSE").is_none() {
+                let mut exponent=0.;
+                if let Some([nid,cid])=group.material.local_normal
+                    && let (Some(ni),Some(ci))=(image_of(Some(nid))?,image_of(Some(cid))?) {
+                    engine.normal_encoding=crysirror_scene::material::NormalEncoding::Rg;
+                    engine.normal_texture=Some(ni);
+                    engine.opacity_texture=Some(ci);
+                    exponent=8.;
+                }
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::ScreenLocalDiffuse{normal_exponent:exponent});
+            }
+            if group.material.directional_probe_blinn && let Some(v)=specular {
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::DirectionalProbeBlinn{strength:v[0],exponent:v[1]});
+                engine.specular_factor=0.;
+            }
+            // WetMaskSampler is drawable-specific. Only recognized player costume
+            // cloth draws consume this slot-0 weather/contact history.
+            let mut contact_uv = None;
+            if mesh.skinned && matches!(group.material.name.as_str(),
+                "objects/characters/hero/parka/hero-parka-cloth-frost/default" |
+                "objects/characters/hero/main/hero-main-outfit-cloth-frost/cloth-injured-low")
+                && let Some(crate::rsx::ActorFrost{slots:[slope_slot,normal_slot,base_slot],uv:frost_uv}) = group.material.actor_frost_slots
+                && let (Some(&slope_id),Some(&normal_id),Some(&base_id)) = (group.material.samplers.get(slope_slot),group.material.samplers.get(normal_slot),group.material.samplers.get(base_slot))
+                && let (Some(slope),Some(snow_in),Some(snow_out),Some(diffuse)) = (
+                    group.material.parameter("g_fSlopeParamIn_fSlopeParamOut_fSlopeMapStrength_fSlopeMapScale"),
+                    group.material.parameter("g_cSnowDiffuseIn"),group.material.parameter("g_cSnowDiffuseOut"),
+                    group.material.parameter("g_fDiffuseStrength_fReparameterDiffuseIn_fReparameterDiffuseOut"))
+                && let (Some(slope_map),Some(norm),Some(base)) = (image_of(Some(slope_id))?,image_of(Some(normal_id))?,image_of(Some(base_id))?)
+            {
+                let rgb=|x:[f32;4]| [x[0],x[1],x[2]];
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::ActorContactFrost{
+                    slope,snow_in:rgb(snow_in),snow_out:rgb(snow_out),diffuse:rgb(diffuse),
+                    per_model_ambient:frost_uv==crate::rsx::FrostUv::Diffuse && std::env::var_os("ND_DIAG_INLINE_ACTOR_AMBIENT").is_none(),
+                });
+                // Retail FP60 loads the injured base at +0x9f0 and multiplies it
+                // by the full light at +0xa10. Its legacy metalness is used at
+                // +0xc00/+0xc20 to tint only the separately masked highlight
+                // (S *= 1 + metalness * (base - 1)), added at +0xcf0. Feeding
+                // it into generic PBR instead suppresses half the diffuse blood
+                // and cloth. Neither material is a conducting surface.
+                engine.metallic_factor = 0.;
+                engine.base_color_texture = Some(base);
+                engine.normal_texture = Some(norm);
+                engine.normal_encoding = crysirror_scene::material::NormalEncoding::Rg;
+                engine.normal_scale = group.material.parameter("g_fBumpScale").map_or(1.,|v|v[0]);
+                engine.occlusion_texture = Some(slope_map);
+                engine.occlusion_strength = 0.;
+                contact_uv = Some(frost_uv);
+            }
+            // The strand shade programs use an authored noise texture and
+            // two shifted highlights. Elena additionally binds a small local
+            // reflection cube; Drake's shader does not bind any cube.
+            if mesh.skinned && let (Some(a),Some(b),Some(c1),Some(c2),Some(s1),Some(s2),Some(noise)) =
+                (group.material.parameter("g_fAlphaTransValue_fAmbientScale_fNoiseRepeat_fHairShift1"),
+                 group.material.parameter("g_fHairShift2_fHairShiftScalar_fHairSpecularExp1_fHairSpecularExp2"),
+                 group.material.parameter("g_cHairSpecularColor1"),group.material.parameter("g_cHairSpecularColor2"),
+                 group.material.parameter("g_fHairSpecularBrightness1"),group.material.parameter("g_fHairSpecularBrightness2"),
+                 group.material.samplers.iter().copied().find(|id| textures.get(id).is_some_and(|d| texture_file(&d.name).contains("hair-noise"))))
+            {
+                let diffuse=group.material.parameter("g_fDiffuseScale").map_or(1., |v|v[0]);
+                let tint=group.material.parameter("g_cDiffuse").unwrap_or([1.;4]);
+                // Keep HDR gains out of the normalized base color field.
+                // Current matched cast art has neutral/sub-unity diffuse tint.
+                if (0..3).all(|k| (0. ..=1.).contains(&(diffuse*tint[k]))) {
+                    for k in 0..3 {engine.base_color_factor[k]=diffuse*tint[k];}
+                }
+                engine.specular_factor=0.; engine.metallic_factor=0.;
+                // The original subset shaded translucently still submits a
+                // green-mask-tested shadow/depth pass. A regular blend is
+                // otherwise excluded from the host's raster shadow casters.
+                if hair.is_some() {
+                    engine.raster_queue=Some(crysirror_scene::material::RasterQueue {order:3000,depth_write:false,cull_front:false});
+                }
+                engine.specular_texture=image_of(Some(noise))?;
+                engine.normal_scale=group.material.parameter("g_fBumpScale").map_or(1., |v|v[0]);
+                let cube=group.material.samplers.iter().find_map(|id|textures.get(id).filter(|d|d.faces==6 && texture_file(&d.name).contains("env-reflection")));
+                let env_scale=match (cube,group.material.parameter("g_fEnvironmentSpecularScale")) {
+                    (Some(cube),Some(scale))=>{
+                        let atlas=if let Some(&idx)=cube_atlases.get(&cube.id) {idx} else {
+                            let src=cube.cube_atlas(source,directory.texture_base)?;
+                            doc.images.push((crysirror_image::encode_png(&src)?,"image/png"));
+                            let idx=doc.images.len()-1;cube_atlases.insert(cube.id,idx);idx
+                        };
+                        engine.emissive_texture=Some(atlas);scale[0]
+                    }, _=>0.
+                };
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::HairStrands {
+                    lobe1:[c1[0],c1[1],c1[2],s1[0]],lobe2:[c2[0],c2[1],c2[2],s2[0]],
+                    shift:[a[3],b[0]],exponent:[b[2].max(1.),b[3].max(1.)],noise_repeat:a[2],noise_scale:b[1],
+                    env_scale,spec_saturation:group.material.parameter("g_fHairSpecularDiffuseSaturation").map_or(1.,|v|v[0]),
+                });
+            }
+            if let Some(pupil) = group.material.parameter("g_fPupilSize")
+                && let Some(cube) = named("env-reflection").and_then(|id| textures.get(&id)).filter(|d| d.faces == 6)
+                && let (Some(diffuse), Some(env), Some(gloss)) = (group.material.parameter("g_fDiffuseScale"),
+                    group.material.parameter("g_fSpecularScaleEnvMap"), specular)
+            {
+                let atlas = if let Some(&image) = cube_atlases.get(&cube.id) { image } else {
+                    let src = cube.cube_atlas(source, directory.texture_base)?;
+                    doc.images.push((crysirror_image::encode_png(&src)?, "image/png"));
+                    let image = doc.images.len() - 1;
+                    cube_atlases.insert(cube.id, image);
+                    image
+                };
+                engine.emissive_texture = Some(atlas);
+                engine.effect = Some(crysirror_scene::effect::ShaderEffect::AuthoredEyeReflection {
+                    env_scale: env[0], pupil_size: pupil[0], diffuse_scale: diffuse[0], highlight_scale: gloss[0], highlight_exponent: gloss[1],
+                });
+                // The RSX eye program samples this authored cube. The shared
+                // sky/reflection probes, SSR and GGX lobe are not eye inputs.
+                // The effect adds the local reflection and a separate glint.
+                engine.specular_factor = 0.;
+            }
+            if let Some(([_,_,_,ei],sun))=group.material.window_glass
+                && let Some((Some(mask),Some(norm),Some(color)))=pane_images
+                && let Some(cube)=group.material.samplers.get(ei).and_then(|id|textures.get(id)).filter(|d|d.faces==6)
+                && let Some(gloss)=specular
+                && let (Some(env),Some(exp),Some(lo),Some(hi),Some(a),Some(b))=(
+                    group.material.parameter("g_fSpecularScaleEnvMap"),group.material.parameter("g_fFresnelExponent"),
+                    group.material.parameter("g_fFresnelClampStart"),group.material.parameter("g_fFresnelClampEnd"),
+                    group.material.parameter("g_fFresnelIncidenceAng0Amt"),group.material.parameter("g_fFresnelIncidenceAng90Amt")) {
+                let atlas=if let Some(&idx)=cube_atlases.get(&cube.id){idx}else{
+                    let src=cube.cube_atlas(source,directory.texture_base)?;
+                    doc.images.push((crysirror_image::encode_png(&src)?,"image/png"));let idx=doc.images.len()-1;cube_atlases.insert(cube.id,idx);idx
+                };
+                engine.base_color_texture=Some(color);material.base_color_texture=engine.base_color_texture;
+                engine.normal_texture=Some(norm);engine.normal_encoding=crysirror_scene::material::NormalEncoding::Ag;
+                engine.normal_scale=group.material.parameter("g_fBumpScale").map_or(1.,|x|x[0]);
+                engine.occlusion_texture=Some(mask);engine.emissive_texture=Some(atlas);
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::WindowGlass{env:env[0],gloss:[gloss[0],gloss[1]],exponent:exp[0],clamp:[lo[0],hi[0]],incidence:[a[0],b[0]],sun});
+                engine.alpha_mode=crysirror_asset::pbr::AlphaMode::Blend;
+                engine.raster_queue=Some(crysirror_scene::material::RasterQueue{order:3000,depth_write:false,cull_front:false});
+                material.alpha_mode="BLEND";
+            }
+            if has_placed_light && !blended
+                && let Some([_,slot,_])=group.material.baked_cube_blinn
+                && let Some((Some(color),Some(mask)))=cube_blinn_images
+                && let Some(cube)=group.material.samplers.get(slot).and_then(|id|textures.get(id)).filter(|d|d.faces==6)
+                && let (Some(t),Some(e),Some(g))=(group.material.parameter("g_cSpecularColor"),group.material.parameter("g_fSpecularScaleEnvMap"),specular) {
+                let atlas=if let Some(&idx)=cube_atlases.get(&cube.id){idx}else{
+                    let surface=cube.cube_atlas(source,directory.texture_base)?;
+                    doc.images.push((crysirror_image::encode_png(&surface)?,"image/png"));let idx=doc.images.len()-1;
+                    cube_atlases.insert(cube.id,idx);idx
+                };
+                material.base_color_texture=Some(color);engine.base_color_texture=Some(color);
+                engine.emissive_texture=Some(atlas);engine.metallic_roughness_texture=Some(mask);
+                engine.normal_texture=None;engine.specular_texture=None;
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::PlacedCubeBlinn{
+                    tint:[t[0],t[1],t[2]],scale:g[0],exponent:g[1],metalness:g[2],cube_scale:e[0]});
+            }
+            if group.material.planar_water {
+                let scalar=|n:&str|group.material.parameter(n).map(|c|c[0]);
+                let Some((brightness,exponent,low,high,normal,grazing))=(||Some((
+                    scalar("g_fReflectionBrightness")?,scalar("g_fFresnelExponent")?,scalar("g_fFresnelClampStart")?,scalar("g_fFresnelClampEnd")?,
+                    scalar("g_fFresnelIncidenceAng0Amt")?,scalar("g_fFresnelIncidenceAng90Amt")?)))() else {continue;};
+                engine.effect=Some(crysirror_scene::effect::ShaderEffect::PlanarWater{brightness,exponent,clamp:[low,high],incidence:[normal,grazing]});
+                engine.alpha_mode=crysirror_asset::pbr::AlphaMode::Blend;
+                engine.raster_queue=Some(crysirror_scene::material::RasterQueue{order:3000,depth_write:false,cull_front:false});
+                engine.double_sided=true;material.double_sided=true;material.alpha_mode="BLEND";
+            }
+            // A material template still contains a fully drawable colour program; the PM subset
+            // selects whether it is a receiver or only an occluder. Keep this classification
+            // narrow until other 0x0800 groups are independently identified.
+            // The wreck also uses a distinct material on two subsets of one
+            // prototype. The 0x5800 subset encloses the car; its 0x4000
+            // neighbour is not marked. Do not hide every use of this material.
+            engine.shadow_only = group.draw_flags & 0x0800 != 0 && matches!(group.material.name.as_str(),
+                // Car B uses 0x4800 on its five double-sided proxy fragments.
+                // The 0x7880 pass word describes the proxy's sidedness, not
+                // a licence to submit it as an opaque colour receiver.
+                "general/ik-only/shadowblocker" | "general/shadowblocker/shadowblocker" |
+                "general/shadowblocker-double/shadowblocker");
+            engine.uv_mask_diffuse=group.material.player_wet_diffuse;
+            if group.material.name.contains("trnwrk-snow-boulder-med") && std::env::var_os("ND_DIAG_BOULDER_DRAW").is_some() {
+                // Diagnostic ID colour only: fixed geometry/depth/camera and no texture lookup.
+                material.base_color=[1.,0.,1.,1.];material.base_color_texture=None;
+                engine.base_color_factor=[1.,0.,1.,1.];engine.base_color_texture=None;engine.unlit=true;engine.effect=None;
+            }
             material.engine = Some(engine);
             doc.materials.push(material);
             let material = doc.materials.len() - 1;
-            for f in &mesh.fragments[group.fragments.clone()] {
+            for (fragment_index,f) in mesh.fragments[group.fragments.clone()].iter().enumerate() {
                 if f.positions.is_empty() || f.triangles.is_empty() {
                     continue;
                 }
@@ -571,11 +974,20 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                     _ => (Vec::new(), Vec::new()),
                 };
                 let mut aux = if !f.placed_light.is_empty() && (has_placed_light || bake.is_some()) {
-                    // TEX5.rgb multiplies albedo. The shared diffuse shader
-                    // consumes irradiance and divides by pi.
-                    f.placed_light.iter().map(|v| [v[0] * std::f32::consts::PI, v[1] * std::f32::consts::PI, v[2] * std::f32::consts::PI, 1.]).collect()
+                    // Native TEX5.rgb directly multiplies albedo. Only the
+                    // legacy host irradiance path pairs ×π in the importer
+                    // with ÷π in the shader. The exact material lane must do neither.
+                    let units = if transmission.is_some() || has_placed_light && group.material.paint_mix { 1.0 } else { std::f32::consts::PI };
+                    f.placed_light.iter().map(|v| [v[0]*units, v[1]*units, v[2]*units, 1.]).collect()
                 } else if let Some(field) = bake {
-                    let mut aux = crate::probes::bake(field, &placement(mesh, 0), &f.positions, &normals, &f.triangles);
+                    let pose = if rig.is_none() { mesh.placed_poses.id(0) } else { 0 };
+                    let (placed_p, placed_n);
+                    let (positions, normals) = if pose != 0 {
+                        placed_p = f.positions.iter().enumerate().map(|(v,&p)|mesh.placed_poses.vector(pose,f,v,p,false)).collect::<Vec<_>>();
+                        placed_n = normals.iter().enumerate().map(|(v,&n)|mesh.placed_poses.vector(pose,f,v,n,true)).collect::<Vec<_>>();
+                        (&placed_p, &placed_n)
+                    } else { (&f.positions, &normals) };
+                    let mut aux = crate::probes::bake(field, &placement(mesh, 0), positions, normals, &f.triangles);
                     for vertex in &mut aux {
                         for c in &mut vertex[..3] {
                             *c *= crate::probes::INTENSITY;
@@ -595,13 +1007,40 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                         a[3] = if dual_blinn { m[0] } else { m[0].clamp(0., 1.).powf(exponent).clamp(0., 1.) };
                     }
                 }
+                if group.material.foreground_diffuse.is_some() && f.masks.len()==f.positions.len() {
+                    aux.resize(f.positions.len(),[0.,0.,0.,1.]);
+                    // VP 6/15/20/23; exponent precedes interpolation.
+                    for (a,m) in aux.iter_mut().zip(&f.masks) { a[3]=m[1].clamp(0.,1.).powf(2.2); }
+                }
+                if let Some(coordinates)=contact_uv.map(|set| match set {
+                    crate::rsx::FrostUv::Diffuse=>&f.uvs,
+                    crate::rsx::FrostUv::Secondary=>&f.secondary_uvs,
+                }).filter(|u|u.len()==f.positions.len()) {
+                    aux.resize(f.positions.len(),[0.,0.,0.,1.]);
+                    for (a,uv) in aux.iter_mut().zip(coordinates) {a[..2].copy_from_slice(uv);}
+                }
+                drawn_fragments.push(f);
+                drawn_light_indices.push(group.fragments.start+fragment_index);
                 primitives.push(Primitive {
                     positions: f.positions.clone(),
                     normals,
+                    // The verified layered normal prepass takes attribute 3,
+                    // and constructs B = (T × N) * native.w, the opposite
+                    // cross order to glTF. Do not guess for other permutations.
+                    tangents: if (dual_blinn || group.material.local_normal.is_some()) && std::env::var_os("ND_CAPTURE_GENERATED_TANGENTS").is_none() && f.tangents.len()==f.positions.len()
+                        && f.tangents.iter().all(|t|t.iter().all(|x|x.is_finite()) &&
+                            (t[3].abs()-1.).abs()<0.01 && glam::Vec3::new(t[0],t[1],t[2]).length_squared()>0.5) {
+                        f.tangents.iter().map(|t|glam::Vec3::new(t[0],t[1],t[2]).normalize().extend(-t[3].signum()).to_array()).collect()
+                    } else {Vec::new()},
                     uvs: if f.uvs.len() == f.positions.len() { f.uvs.clone() } else { Vec::new() },
                     indices: f.triangles.iter().flatten().map(|&i| u32::from(i)).collect(),
                     material: Some(material),
                     aux,
+                    // The matched native VP passes v8.w unmodified in TEX5.w.
+                    // Vertex layer coverage (v4.x -> COL0.x) is a different input.
+                    baked_sun: if (dual_blinn || group.material.baked_cube_blinn.is_some() || group.material.baked_transmission || group.material.angular_snow) && f.placed_light.len()==f.positions.len() {
+                        f.placed_light.iter().map(|v|[v[3]]).collect()
+                    } else { Vec::new() },
                     joints,
                     weights,
                     ..Default::default()
@@ -611,27 +1050,83 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
         if primitives.is_empty() || mesh.instances.is_empty() {
             continue;
         }
-        doc.meshes.push((format!("{name}/{index}"), primitives));
-        let mesh_index = doc.meshes.len() - 1;
+        // A fragment carries its own small palette even when the character
+        // hierarchy has more joints than fit in one renderer skin.
+        let wide = mesh.skinned && rig.is_some_and(|r| r.skeleton.names.len() > crysirror_asset::anim::MAX_JOINTS);
+        let first_mesh = doc.meshes.len();
+        let mut per_pose = std::collections::BTreeMap::new();
+        // Background PM instances can contain a distinct *static* pose, even for
+        // architecture. Bake each distinct original pose once; do not multiply
+        // an instance's world transform into its vertices a second time.
+        if (!mesh.placed_poses.palettes.is_empty() || !mesh.light_palettes.is_empty()) && rig.is_none() {
+            let vertices = primitives.iter().map(|p|p.positions.len()).sum::<usize>();
+            let variant=|i| (mesh.placed_poses.id(i),mesh.light_ids.get(i).copied());
+            let copies: std::collections::BTreeSet<_> = (0..mesh.instances.len()).map(variant).collect();
+            anyhow::ensure!(vertices.saturating_mul(copies.len())<=8*1024*1024,"ND placed vertex budget exceeded");
+            for (pose,bake_id) in copies {
+                let mut posed = primitives.clone();
+                if let Some(id)=bake_id{
+                    for (prim,&f) in posed.iter_mut().zip(&drawn_light_indices){
+                        let light=&mesh.light_palettes[id][f];if light.is_empty(){continue;}
+                        anyhow::ensure!(light.len()==prim.aux.len(),"ND per-placement lighting and primitive disagree");
+                        for (dst,src) in prim.aux.iter_mut().zip(light){
+                            // The shared baked shader multiplies by the area basis scalar
+                            // and divides irradiance by pi. Keep AUX.w's separate material mask.
+                            for k in 0..3 {dst[k]=src[k]*std::f32::consts::PI;}
+                        }
+                        prim.baked_sun=light.iter().map(|v|[v[3]]).collect();
+                    }
+                }
+                if pose != 0 {
+                    for (prim, frag) in posed.iter_mut().zip(&drawn_fragments) {
+                        for (v,p) in prim.positions.iter_mut().enumerate() { *p=mesh.placed_poses.vector(pose,frag,v,*p,false); }
+                        for (v,n) in prim.normals.iter_mut().enumerate() { *n=mesh.placed_poses.vector(pose,frag,v,*n,true); }
+                        for (v,t) in prim.tangents.iter_mut().enumerate() {
+                            let dir=mesh.placed_poses.vector(pose,frag,v,[t[0],t[1],t[2]],true);
+                            t[..3].copy_from_slice(&dir);
+                        }
+                    }
+                }
+                per_pose.insert((pose,bake_id),doc.meshes.len());
+                let variant_name=bake_id.map_or_else(||format!("{name}/{index}/pose-{pose}"),|b|format!("{name}/{index}/pose-{pose}-light-{b}"));
+                doc.meshes.push((variant_name,posed));
+            }
+        } else if wide {
+            for (fragment, mut primitive) in primitives.into_iter().enumerate() {
+                let palette = compact_palette(&mut primitive)?;
+                palettes.insert(doc.meshes.len(), palette);
+                doc.meshes.push((format!("{name}/{index}/{fragment}"), vec![primitive]));
+            }
+        } else {
+            doc.meshes.push((format!("{name}/{index}"), primitives));
+        }
         for i in 0..mesh.instances.len() {
             let (translation, rotation, scale) = trs(&placement(mesh, i));
-            let mut geometry = Node::named(format!("{name}/{index}/{i}/geometry"));
-            geometry.mesh = Some(mesh_index);
-            if rig.is_some() && mesh.skinned {
-                skinned_nodes.push(doc.nodes.len());
-            }
-            doc.nodes.push(geometry);
             let mut placed = Node::named(format!("{name}/{index}/{i}"));
             placed.translation = translation;
             placed.rotation = rotation;
             placed.scale = scale;
-            placed.children = vec![doc.nodes.len() - 1];
+            let draw = per_pose.get(&(mesh.placed_poses.id(i),mesh.light_ids.get(i).copied())).map_or(first_mesh..doc.meshes.len(),|&n|n..n+1);
+            for mesh_index in draw {
+                let mut geometry = Node::named(if wide {
+                    format!("{name}/{index}/{i}/geometry/{}", mesh_index - first_mesh)
+                } else {
+                    format!("{name}/{index}/{i}/geometry")
+                });
+                geometry.mesh = Some(mesh_index);
+                if let Some(range)=mesh.distance_lod{doc.mesh_distance_lods.insert(mesh_index,range);}
+                if rig.is_some() && mesh.skinned {
+                    skinned_nodes.push(doc.nodes.len());
+                }
+                placed.children.push(doc.nodes.len());
+                doc.nodes.push(geometry);
+            }
             doc.roots.push(doc.nodes.len());
             doc.nodes.push(placed);
         }
     }
     if let Some(rig) = rig.filter(|_| !skinned_nodes.is_empty()) {
-        add_rig(&mut doc, rig, &skinned_nodes);
+        add_rig(&mut doc, rig, &skinned_nodes, None, &palettes);
     }
     Ok(doc)
 }
@@ -640,20 +1135,149 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
 /// Entities bind its clips by joint name (`AnimationLayer::source`).
 pub fn animation_library(rig: &Rig) -> Document {
     let mut doc = Document::default();
-    add_rig(&mut doc, rig, &[]);
+    add_rig(&mut doc, rig, &[], None, &HashMap::new());
     doc
+}
+pub(crate) fn tracked_animation_library(rig:&Rig,keep:Option<&[bool]>)->Document {
+    let mut doc=Document::default();add_rig(&mut doc,rig,&[],keep,&HashMap::new());doc
+}
+
+#[derive(Clone)]
+pub(crate) struct AnklePose {
+    library: std::sync::Arc<(crysirror_asset::pbr::PbrModel, [usize; 2], [Option<usize>; 14])>,
+    pub(crate) layers: std::sync::Arc<[crate::player::Layer]>,
+}
+impl AnklePose {
+    pub(crate) fn sample(&self) -> Option<[glam::Vec3; 2]> {
+        let (_, ankles, _) = self.library.as_ref();
+        let pose = self.globals();
+        Some(ankles.map(|i| pose[i].w_axis.truncate()))
+    }
+    /// Player target bindings 529B88–529C0C: names, not hard-coded
+    /// skeleton indices. 1DA00 supplies identity local offsets for both.
+    pub(crate) fn death_targets(&self) -> Option<[glam::Vec3; 2]> {
+        let model = &self.library.0;
+        let index = |name: &str| model.nodes.iter().position(|node| node.name == name);
+        let indices = [index("pelvis")?, index("spineb")?];
+        let pose = self.globals();
+        Some(indices.map(|i| pose[i].w_axis.truncate()))
+    }
+    pub(crate) fn snow_joints(&self) -> [Option<glam::Vec3>; 14] {
+        let (_, _, indices) = self.library.as_ref(); let pose = self.globals();
+        std::array::from_fn(|j| indices[j].map(|i| {
+            // Authored targHead offset in headb's local coordinates (0x466314).
+            if j==13 {pose[i].transform_point3(glam::Vec3::Z*0.07)} else {pose[i].w_axis.truncate()}
+        }))
+    }
+    fn globals(&self) -> Vec<glam::Mat4> {
+        let (model, _, _) = self.library.as_ref();
+        player_globals(model, &self.layers)
+    }
+}
+
+/// Keep the player contact, snow and skin palettes on the same local
+/// composition. Sparse tracked rigs can omit a clip, so remap indices
+/// only after matching it in this rig.
+pub(crate) fn player_globals(
+    model: &crysirror_asset::pbr::PbrModel, tracks: &[crate::player::Layer],
+) -> Vec<glam::Mat4> {
+    use crysirror_asset::anim::{PoseLayer, global_pose, local_pose_with_joint_deltas};
+    let mut layers = Vec::with_capacity(tracks.len());
+    let mut offsets = Vec::new();
+    let mut last = None;
+    for (i, l) in tracks.iter().enumerate() {
+        let Some(clip) = model.animations.iter().find(|c| c.name == l.clip) else { continue };
+        if crate::player::pipe_joint_delta(tracks, i) {
+            if last != i.checked_sub(1) { continue; }
+            offsets.push(layers.len());
+        }
+        layers.push(PoseLayer { clip, time: l.time, weight: l.weight, looping: l.looping, layer: u32::from(l.partial), additive: l.additive });
+        last = Some(i);
+    }
+    let local = local_pose_with_joint_deltas(model, &layers, &offsets);
+    global_pose(model, &local)
+}
+
+/// A CPU view of the exact same retail layers used by the renderer, retaining
+/// only a named joint's ancestry. The immutable clip library is shared for NPCs.
+pub(crate) struct SensorRig { model: crysirror_asset::pbr::PbrModel, head: usize }
+impl SensorRig {
+    pub(crate) fn from_rig(rig: &Rig) -> Result<Option<Self>> {
+        let Some(head)=rig.skeleton.names.iter().position(|s|s=="headb") else {return Ok(None)};
+        let mut keep=vec![false;rig.skeleton.names.len()]; let mut p=Some(head);
+        while let Some(i)=p { if keep[i]{anyhow::bail!("cyclic NPC eye hierarchy")} keep[i]=true; p=rig.skeleton.parents[i]; }
+        let doc=tracked_animation_library(rig,Some(&keep));
+        let model=crysirror_asset::pbr::load_pbr(&doc.to_glb()?, |_| anyhow::bail!("external resource in NPC eye library"))?;
+        Ok(Some(Self{model,head}))
+    }
+    pub(crate) fn sample(&self,layers:&[crate::player::Layer])->glam::Mat4{
+        let layers:Vec<_>=layers.iter().filter_map(|l|{
+            let clip=self.model.animations.iter().find(|c|c.name==l.clip)?;
+            Some(crysirror_asset::anim::PoseLayer{clip,time:l.time,weight:l.weight,looping:l.looping,layer:u32::from(l.partial),additive:l.additive})
+        }).collect();
+        let trs=crysirror_asset::anim::local_pose_layered(&self.model,&layers);
+        crysirror_asset::anim::global_pose(&self.model,&trs)[self.head]
+    }
+}
+
+/// The pose sampler needs the joints driving both ankle targets. Avoid a
+/// second resident copy of animation tracks for the face, hands and props.
+pub(crate) fn ankle_library(rig: &Rig) -> Result<Option<AnklePose>> {
+    let skeleton = rig.skeleton;
+    let index = |name| skeleton.names.iter().position(|n| n == name);
+    let (Some(left), Some(right)) = (index("l_ankle"), index("r_ankle")) else { return Ok(None) };
+    let mut keep = vec![false; skeleton.names.len()];
+    let snow = crate::snow_contact::JOINTS.map(index);
+    for foot in [left, right].into_iter().chain(snow.iter().flatten().copied()) {
+        let mut joint = Some(foot);
+        while let Some(i) = joint {
+            if keep[i] { break; }
+            keep[i] = true;
+            joint = skeleton.parents[i];
+        }
+    }
+    let mut doc = Document::default();
+    add_rig(&mut doc, rig, &[], Some(&keep), &HashMap::new());
+    let model = crysirror_asset::pbr::load_pbr(&doc.to_glb()?, |_| anyhow::bail!("external resource in ankle library"))?;
+    Ok(Some(AnklePose { library: std::sync::Arc::new((model, [left, right], snow)), layers: Default::default() }))
+}
+
+fn compact_palette(primitive: &mut Primitive) -> Result<Vec<usize>> {
+    let mut palette = Vec::new();
+    let mut indices = HashMap::new();
+    for (joints, weights) in primitive.joints.iter_mut().zip(&primitive.weights) {
+        for (joint, &weight) in joints.iter_mut().zip(weights) {
+            if weight == 0. { *joint = 0; continue; }
+            let local = indices.entry(*joint).or_insert_with(|| {
+                let local = palette.len() as u16;
+                palette.push(usize::from(*joint));
+                local
+            });
+            *joint = *local;
+        }
+    }
+    anyhow::ensure!(palette.len() <= crysirror_asset::anim::MAX_JOINTS, "ND fragment references {} distinct joints", palette.len());
+    Ok(palette)
 }
 
 /// Joint nodes in their rest pose, a skin for the skinned mesh nodes and
 /// one glTF animation per clip (keys at the clip's frame times; channels a
 /// clip leaves undefined keep the rest pose).
-fn add_rig(doc: &mut Document, rig: &Rig, skinned: &[usize]) {
+fn add_rig(doc: &mut Document, rig: &Rig, skinned: &[usize], tracked: Option<&[bool]>, palettes: &HashMap<usize, Vec<usize>>) {
     use crysirror_asset::interchange::glb::{Animation, Channel, Skin, Track};
     let skel = rig.skeleton;
     let base = doc.nodes.len();
+    let mut named = std::collections::HashSet::new();
     for (j, name) in skel.names.iter().enumerate() {
+        // Library clips are rebound by name. The original rig uses joint
+        // indices and can give two distinct joints the same display name.
+        let binding = if named.insert(name) {
+            name.clone()
+        } else {
+            format!("{name}#joint{j}")
+        };
         let (t, r, s) = skel.rest[j];
-        let mut node = Node::named(name.clone());
+        let mut node = Node::named(binding);
         node.translation = t.to_array();
         node.rotation = r.to_array();
         node.scale = s.to_array();
@@ -665,15 +1289,37 @@ fn add_rig(doc: &mut Document, rig: &Rig, skinned: &[usize]) {
             None => doc.roots.push(base + j),
         }
     }
-    doc.skins.push(Skin { joints: (base..base + skel.names.len()).collect(), inverse_bind: skel.inverse_bind.clone(), skeleton: None });
-    let skin = doc.skins.len() - 1;
-    for &n in skinned {
-        doc.nodes[n].skin = Some(skin);
+    let mut skin_for = |indices: &[usize]| {
+        let i = doc.skins.len();
+        doc.skins.push(Skin {
+            joints: indices.iter().map(|j| base + j).collect(),
+            inverse_bind: indices.iter().map(|&j| skel.inverse_bind[j]).collect(),
+            skeleton: None,
+        });
+        i
+    };
+    if palettes.is_empty() {
+        // Clip-only libraries preserve inverse binds in original joint order;
+        // collision uses the concatenated palettes and the hierarchy stays whole.
+        let all: Vec<usize> = (0..skel.names.len()).collect();
+        for chunk in all.chunks(crysirror_asset::anim::MAX_JOINTS) {
+            let skin = skin_for(chunk);
+            for &n in skinned { doc.nodes[n].skin = Some(skin); }
+        }
+    } else {
+        let mut assigned = HashMap::new();
+        for &n in skinned {
+            let mesh = doc.nodes[n].mesh.expect("geometry node");
+            if let Some(joints) = palettes.get(&mesh).filter(|j| !j.is_empty()) {
+                let skin = *assigned.entry(mesh).or_insert_with(|| skin_for(joints));
+                doc.nodes[n].skin = Some(skin);
+            }
+        }
     }
     for clip in rig.clips {
         let times: Vec<f32> = (0..clip.frames).map(|f| f as f32 / clip.fps.max(1.)).collect();
         let mut tracks = Vec::new();
-        for (j, track) in clip.joints.iter().enumerate().filter(|(j, _)| *j < skel.names.len()) {
+        for (j, track) in clip.joints.iter().enumerate().filter(|(j, _)| *j < skel.names.len() && tracked.is_none_or(|keep| keep[*j])) {
             if let Some(v) = &track.translation {
                 tracks.push(Track { node: base + j, times: times.clone(), values: Channel::Translation(v.iter().map(|x| x.to_array()).collect()), tangents: None });
             }
@@ -725,4 +1371,45 @@ fn halve(s: &crysirror_image::ImageSurface) -> crysirror_image::ImageSurface {
         }
     }
     crysirror_image::ImageSurface { width: w, height: h, rgba }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use glam::{Mat4, Quat, Vec3};
+
+    #[test]
+    fn wide_rig_preserves_native_joint_order_and_fragment_binding() {
+        let skeleton = crate::skeleton::Skeleton {
+            animation_bank: 0,
+            hash: 7,
+            names: (0..300).map(|i| format!("joint{i}")).collect(),
+            parents: (0..300).map(|i| (i != 0).then_some(0)).collect(),
+            animated: 300,
+            inverse_bind: (0..300).map(|i| Mat4::from_translation(Vec3::X * i as f32).to_cols_array()).collect(),
+            rest: vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE); 300],
+        };
+        let rig = Rig { skeleton: &skeleton, clips: &[] };
+        let library = animation_library(&rig);
+        assert_eq!(library.skins.iter().map(|s| s.joints.len()).collect::<Vec<_>>(), [256, 44]);
+        assert_eq!(library.skins[1].joints[43], 299);
+        assert_eq!(library.skins[1].inverse_bind[43], skeleton.inverse_bind[299]);
+
+        let mut primitive = Primitive {
+            joints: vec![[299, 1, 0, 0], [1, 299, 77, 99]],
+            weights: vec![[0.75, 0.25, 0., 0.], [0.8, 0.2, 0., 0.]],
+            ..Default::default()
+        };
+        let palette = compact_palette(&mut primitive).unwrap();
+        assert_eq!(palette, [299, 1]);
+        assert_eq!(primitive.joints, [[0, 1, 0, 0], [1, 0, 0, 0]]);
+        let mut doc = Document::default();
+        let mut geometry = Node::named("mesh".to_string());
+        geometry.mesh = Some(0);
+        doc.nodes.push(geometry);
+        add_rig(&mut doc, &rig, &[0], None, &HashMap::from([(0, palette)]));
+        let skin = &doc.skins[doc.nodes[0].skin.unwrap()];
+        assert_eq!(doc.nodes[skin.joints[0]].name, "joint299");
+        assert_eq!(skin.inverse_bind[0], skeleton.inverse_bind[299]);
+    }
 }

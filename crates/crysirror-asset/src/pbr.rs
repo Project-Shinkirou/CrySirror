@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU-side PBR model and environment decoding for the renderer (ADR 0010).
 //! Everything here is plain data rebuilt from asset bytes; nothing is saved.
+use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 pub use crysirror_scene::effect::ShaderEffect;
 
@@ -30,6 +31,8 @@ pub struct PbrPrimitive {
     /// for material effects that read vertex data, such as layer masks.
     /// `None` leaves the primitive's draws unchanged.
     pub aux: Option<Vec<[f32; 4]>>,
+    /// Optional independent per-vertex sun visibility (unitless).
+    pub baked_sun: Option<Vec<f32>>,
 }
 
 /// One morph target of a primitive: displaced vertex indices and their
@@ -152,19 +155,26 @@ pub struct Clip {
 pub struct PbrModel {
     /// glTF meshes, each a list of primitives.
     pub meshes: Vec<Vec<PbrPrimitive>>,
+    pub mesh_distance_lods:std::collections::BTreeMap<usize,[f32;2]>,
     pub nodes: Vec<SceneNode>,
     /// Root nodes of the default scene.
     pub roots: Vec<usize>,
     pub skins: Vec<Skin>,
     pub animations: Vec<Clip>,
     pub materials: Vec<PbrMaterial>,
-    pub images: Vec<MipImage>,
+    /// Decoded images, shared between models that embed identical bytes.
+    pub images: Vec<Arc<MipImage>>,
     pub dropped: Vec<String>,
     /// Spring-bone chains (`crysirror_springs` document extras).
     pub springs: Vec<crate::spring::SpringChain>,
 }
 
 impl PbrModel {
+    /// Original distance tiers select one mesh, not one per material. Object
+    /// origin (not each fragment center) is common to all pieces of a prop.
+    pub fn mesh_visible_at(&self,mesh:usize,distance:f32)->bool{
+        self.mesh_distance_lods.get(&mesh).is_none_or(|r|distance>=r[0] && distance<r[1])
+    }
     /// World matrices of every node in the rest pose (default scene).
     pub fn rest_world(&self) -> Vec<glam::Mat4> {
         let mut world = vec![glam::Mat4::IDENTITY; self.nodes.len()];
@@ -243,15 +253,13 @@ pub fn mip_chain(width: u32, height: u32, rgba: Vec<u8>, srgb: bool) -> Vec<Vec<
             ((c + 0.055) / 1.055).powf(2.4)
         }
     }
-    fn to_srgb(c: f32) -> u8 {
-        let c = c.clamp(0., 1.);
-        let s = if c <= 0.003_130_8 {
-            c * 12.92
-        } else {
-            1.055 * c.powf(1. / 2.4) - 0.055
-        };
-        (s * 255. + 0.5) as u8
+    fn decode(s: f32) -> f32 {
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
     }
+    // Linear values at which the rounded sRGB code steps from k to k + 1:
+    // the code of `c` is the number of thresholds at or below it.
+    let steps: Vec<f32> = (0..255).map(|k| decode((k as f32 + 0.5) / 255.)).collect();
+    let to_srgb = |c: f32| steps.partition_point(|&t| t <= c) as u8;
     let lut: Vec<f32> = (0..=255u8).map(to_lin).collect();
     let mut levels = vec![rgba];
     let (mut w, mut h) = (width, height);
@@ -288,6 +296,45 @@ pub fn mip_chain(width: u32, height: u32, rgba: Vec<u8>, srgb: bool) -> Vec<Vec<
     levels
 }
 
+/// 128-bit content key of encoded image bytes (two independent 64-bit
+/// multiply-rotate lanes; not cryptographic).
+fn content_hash(bytes: &[u8]) -> (u64, u64) {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    let (mut a, mut b) = (K1 ^ bytes.len() as u64, K0);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes(c.try_into().unwrap());
+        a = (a ^ v).wrapping_mul(K0).rotate_left(29);
+        b = (b ^ v.rotate_left(17)).wrapping_mul(K1).rotate_left(31);
+    }
+    for &x in chunks.remainder() {
+        a = (a ^ u64::from(x)).wrapping_mul(K0);
+        b = (b ^ u64::from(x)).wrapping_mul(K1);
+    }
+    (a ^ a >> 32, b ^ b >> 29)
+}
+
+type ImageKey = ((u64, u64), usize, bool, bool);
+
+/// Decode an image once per process while some model still holds it:
+/// models embedding byte-identical images share one decoded mip chain.
+fn shared_image(key: ImageKey, decode: impl FnOnce() -> Result<MipImage>) -> Result<Arc<MipImage>> {
+    use std::sync::{Mutex, OnceLock, Weak};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<ImageKey, Weak<MipImage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(image) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(Weak::upgrade) {
+        return Ok(image);
+    }
+    let image = Arc::new(decode()?);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 64 && map.len().is_power_of_two() {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    map.insert(key, Arc::downgrade(&image));
+    Ok(image)
+}
+
 fn decode_image(bytes: &[u8], srgb: bool) -> Result<MipImage> {
     let img = image::load_from_memory(bytes)
         .context("decode glTF image")?
@@ -305,13 +352,39 @@ fn decode_image(bytes: &[u8], srgb: bool) -> Result<MipImage> {
     })
 }
 
+/// Rebuild smooth normals by accumulating triangle area vectors per shared
+/// vertex index. Vertices duplicated at a seam remain independent. Incomplete
+/// or out-of-range triangles contribute no normal.
+pub fn generate_normals(vertices: &mut [PbrVertex], indices: &[u32]) {
+    for v in vertices.iter_mut() {
+        v.normal = [0.0; 3];
+    }
+    for triangle in indices.chunks_exact(3) {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| i as usize);
+        if a.max(b).max(c) >= vertices.len() {
+            continue;
+        }
+        let [p, q, r] = [a, b, c].map(|i| glam::Vec3::from_array(vertices[i].position));
+        let normal = (q - p).cross(r - p);
+        for i in [a, b, c] {
+            vertices[i].normal = (glam::Vec3::from_array(vertices[i].normal) + normal).to_array();
+        }
+    }
+    for v in vertices {
+        v.normal = glam::Vec3::from_array(v.normal).normalize_or_zero().to_array();
+    }
+}
+
 /// Per-vertex tangents from UV derivatives (Lengyel), used when the asset
 /// has normal maps but no TANGENT attribute.
-fn generate_tangents(v: &mut [PbrVertex], indices: &[u32]) {
+pub fn generate_tangents(v: &mut [PbrVertex], indices: &[u32]) {
     let mut tan = vec![[0f32; 3]; v.len()];
     let mut bit = vec![[0f32; 3]; v.len()];
     for f in indices.chunks_exact(3) {
         let (a, b, c) = (f[0] as usize, f[1] as usize, f[2] as usize);
+        if a.max(b).max(c) >= v.len() {
+            continue;
+        }
         let (p0, p1, p2) = (v[a].position, v[b].position, v[c].position);
         let (t0, t1, t2) = (v[a].uv, v[b].uv, v[c].uv);
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
@@ -343,8 +416,10 @@ fn generate_tangents(v: &mut [PbrVertex], indices: &[u32]) {
         let n = glam::Vec3::from_array(vx.normal);
         let t = glam::Vec3::from_array(tan[i]);
         let t = (t - n * n.dot(t)).normalize_or_zero();
-        let t = if t == glam::Vec3::ZERO {
-            n.any_orthonormal_vector()
+        let t = if n == glam::Vec3::ZERO {
+            glam::Vec3::X
+        } else if t == glam::Vec3::ZERO {
+            n.normalize().any_orthonormal_vector()
         } else {
             t
         };
@@ -386,6 +461,7 @@ pub fn flat_primitive(positions: &[[f32; 3]], indices: &[u32]) -> PbrPrimitive {
         bounds,
         morphs: Vec::new(),
         aux: None,
+        baked_sun: None,
     }
 }
 
@@ -542,10 +618,16 @@ fn load_pbr_with(
             }
             gltf::image::Source::Uri { uri, .. } => external(uri)?,
         };
-        let image=if let Some(ref mut decoder)=decoder {
-            let surface=decoder(name,&data)?;surface.validate()?;
-            MipImage{width:surface.width,height:surface.height,levels:mip_chain(surface.width,surface.height,surface.rgba,srgb[i]),srgb:srgb[i]}
-        }else{decode_image(&data,srgb[i])?};
+        let key = (content_hash(&data), data.len(), srgb[i], decoder.is_some());
+        let image = shared_image(key, || {
+            Ok(if let Some(ref mut decoder) = decoder {
+                let surface = decoder(name, &data)?;
+                surface.validate()?;
+                MipImage { width: surface.width, height: surface.height, levels: mip_chain(surface.width, surface.height, surface.rgba, srgb[i]), srgb: srgb[i] }
+            } else {
+                decode_image(&data, srgb[i])?
+            })
+        })?;
         model.images.push(image);
     }
     let tex = |t: Option<gltf::texture::Texture>| t.map(|t| t.source().index());
@@ -588,6 +670,14 @@ fn load_pbr_with(
     let default_material = model.materials.len();
     model.materials.push(PbrMaterial::default());
     for mesh in doc.meshes() {
+        if let Some(raw)=mesh.extras().as_ref(){
+            let extra:serde_json::Value=serde_json::from_str(raw.get())?;
+            if let Some(v)=extra.get("crysirror_distance_lod"){
+                let range:[f32;2]=serde_json::from_value(v.clone())?;
+                ensure!(range.iter().all(|x|x.is_finite())&&range[0]>=0.&&range[0]<range[1],"invalid authored mesh distance range");
+                model.mesh_distance_lods.insert(mesh.index(),range);
+            }
+        }
         let mut prims = Vec::new();
         // Morph target names: the `targetNames` extras convention, on the
         // mesh or (UniVRM) on its primitives.
@@ -700,7 +790,17 @@ fn load_pbr_with(
                     Some(values)
                 }
             };
+            let baked_sun = match prim.attributes().find(|(s, _)| matches!(s, gltf::Semantic::Extras(n) if n == "BAKED_SUN")) {
+                Some((_, a)) => {
+                    let v: Vec<f32> = gltf::accessor::Iter::<f32>::new(a, |b| buffers.get(b.index()).map(Vec::as_slice))
+                        .context("_BAKED_SUN accessor")?.collect();
+                    ensure!(aux.is_some() && v.len() == pos.len() && v.iter().all(|x| x.is_finite()), "_BAKED_SUN attribute count");
+                    Some(v)
+                }
+                None => None,
+            };
             prims.push(PbrPrimitive {
+                baked_sun,
                 skin_attrs,
                 vertices,
                 indices,

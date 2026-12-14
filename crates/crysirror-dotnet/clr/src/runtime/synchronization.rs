@@ -119,7 +119,7 @@ impl Runtime {
         Ok((milliseconds >= 0).then(|| Duration::from_millis(milliseconds as u64)))
     }
 
-    pub(super) fn monitor_acquire(&mut self, object: ObjectRef, timeout: Option<Duration>) -> Result<bool> {
+    fn monitor_acquire(&mut self, object: ObjectRef, timeout: Option<Duration>) -> Result<bool> {
         self.monitor_acquire_mode(object, timeout, true)
     }
 
@@ -167,7 +167,7 @@ impl Runtime {
         outcome
     }
 
-    pub(super) fn monitor_exit(&mut self, object: ObjectRef) -> Result<()> {
+    fn monitor_exit(&mut self, object: ObjectRef) -> Result<()> {
         let thread = self.thread_id;
         let monitor = self
             .synchronization

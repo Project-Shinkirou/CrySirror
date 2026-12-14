@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod csv;
 pub mod frame;
+pub mod layer_presenter;
 pub mod font_resources;
 pub mod media;
 pub mod model;
@@ -27,6 +28,7 @@ mod audio_replacement;
 
 pub mod text_storage;
 pub mod text_input;
+pub mod translation;
 
 pub mod published_images;
 

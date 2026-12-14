@@ -388,7 +388,7 @@ pub trait NativeHost {
     /// Version-specific original preference payload. Older ABIs must never
     /// pass their shorter source buffer through the DC4PH save projection.
     fn write_profile_system(&mut self, profile:Profile, bytes:&[u8]) -> Result<bool> {
-        if profile==Profile::Dc4PlusHarmony { self.write_system(bytes) }
+        if matches!(profile,Profile::Dc4PlusHarmony|Profile::Adv32A6b9) { self.write_system(bytes) }
         else {bail!("Circus preference persistence for {profile:?} unavailable")}
     }
     fn scene_index(&mut self, _name: &str) -> Result<Option<i32>> {
@@ -661,7 +661,7 @@ impl State {
             transition_color: None,
             native_flags: BTreeMap::from([(15632,1)]), //427E20 enables Ctrl skip by default.
             protagonist_names: [String::new(), String::new()], // sub_40EC50 zeroes these native name buffers.
-            configured_names: crate::settings::DEFAULT_PROTAGONIST_NAMES.map(String::from),
+            configured_names: ["常坂".into(), "一登".into()],
             animation_prefix: String::new(),
             callbacks: BTreeMap::new(),
             builder_offset: [0; 2],
@@ -1107,8 +1107,11 @@ impl Machine {
         }
         let program = self.program.as_ref().unwrap().clone();
         ensure!(
-            program.profile == Profile::Dc4PlusHarmony,
-            "Circus executor currently requires native ABI 0xabb6"
+            matches!(
+                program.profile,
+                Profile::Dc4 | Profile::Dc4PlusHarmony | Profile::Adv32A6b9 | Profile::Adv32A9f9a | Profile::Adv32A9e97
+            ),
+            "Circus executor requires a modern or ADV32 profile"
         );
         let i = program.instruction(self.state.pc)?.clone();
         self.execute(&program, &i, host, now).with_context(|| {
@@ -1393,15 +1396,11 @@ impl Machine {
                 if a[0] == 0 {
                     self.state.bytes.retain(|key, _| *key >= 1100);
                 }
-                for (name, default) in self
-                    .state
-                    .configured_names
-                    .iter_mut()
-                    .zip(crate::settings::DEFAULT_PROTAGONIST_NAMES)
-                {
-                    if name.is_empty() {
-                        *name = default.into();
-                    }
+                if self.state.configured_names[0].is_empty() {
+                    self.state.configured_names[0] = "常坂".into();
+                }
+                if self.state.configured_names[1].is_empty() {
+                    self.state.configured_names[1] = "一登".into();
                 }
                 self.state.protagonist_names = self.state.configured_names.clone();
                 self.state
@@ -2576,6 +2575,17 @@ mod tests {
             assert_eq!(machine.state.instructions,before+1);
             assert!(host.events.is_empty(),"native noop{opcode:02x}");
         }
+    }
+    #[test]
+    fn adv32_a6b9_profile_runs_on_the_dc4_executor() {
+        let (mut machine, mut host) = fixture(vec![(0x01, b(0, 0))]);
+        let mut program = Arc::try_unwrap(host.program.take().unwrap()).unwrap();
+        program.profile = Profile::Adv32A6b9;
+        host.program = Some(Arc::new(program));
+        assert!(matches!(
+            machine.step(&mut host, 0, false).unwrap(),
+            Outcome::Advanced
+        ));
     }
     #[test]
     fn conditional_consumes_marker_and_skips_native_else() {

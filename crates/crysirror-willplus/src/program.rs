@@ -22,7 +22,8 @@ pub enum Operand {
     Integer(i32),
     Address(u32),
     FloatBits(u32),
-    /// Raw CP932 bytes excluding NUL; no host-locale or lossy conversion.
+    /// Raw script bytes excluding NUL: CP932, or SJIS tunnel pairs when the
+    /// program carries a tunnel table; no host-locale or lossy conversion.
     String(Range<usize>),
     Array(Vec<Operand>),
 }
@@ -46,6 +47,7 @@ pub struct Program {
     bytes: Arc<[u8]>,
     instructions: Arc<[Instruction]>,
     pub trailer: Range<usize>,
+    tunnel: Option<Arc<crate::tunnel::Tunnel>>,
 }
 struct Decoder<'a, F> {
     bytes: &'a [u8],
@@ -191,7 +193,15 @@ impl Program {
             bytes,
             instructions: instructions.into(),
             trailer,
+            tunnel: None,
         })
+    }
+    pub fn with_tunnel(mut self, tunnel: Option<Arc<crate::tunnel::Tunnel>>) -> Self {
+        self.tunnel = tunnel;
+        self
+    }
+    pub fn tunnel(&self) -> Option<&Arc<crate::tunnel::Tunnel>> {
+        self.tunnel.as_ref()
     }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -207,5 +217,24 @@ impl Program {
             .with_context(|| {
                 format!("WS2 pc={pc:#x} is not a top-level decoded instruction boundary")
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::string;
+
+    #[test]
+    fn ws2_string_uses_the_programs_translation_table() {
+        // V3 opcode 04 has one NUL-terminated string, followed here by the WS2 trailer.
+        let mut bytes = vec![0x04, 0x81, 0x01, 0x82, 0xa0, 0];
+        bytes.extend_from_slice(&[0; 8]);
+        let original = Program::parse(Profile::V3, bytes.into(), || Ok(())).unwrap();
+        let operand = &original.instructions()[0].operands[0];
+        assert!(string(&original, operand).is_err());
+        let table = crate::tunnel::Tunnel::parse(&[0x60, 0x4f]).unwrap();
+        let translated = original.clone().with_tunnel(Some(Arc::new(table)));
+        assert_eq!(string(&translated, operand).unwrap(), "你あ");
     }
 }

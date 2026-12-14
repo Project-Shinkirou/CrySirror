@@ -208,7 +208,7 @@ fn initialize(vm: &mut Runtime, receiver: &Value, name: Value, collectible: bool
     // The identity vector is weak. Images have a separate loader owner; a
     // live assembly or instance does not suppress the context's finalizer.
     vm.managed_loading.contexts.push(receiver.as_object()?);
-    vm.managed_loading.caches.push(HashMap::new());
+    vm.managed_loading.caches.push(HashMap::default());
     vm.managed_loading.collectible.push(collectible);
     Ok(id)
 }
@@ -476,6 +476,8 @@ fn install_with_symbols(
         vm.app_context_host.locations.insert(id, origin);
     }
     vm.assemblies.push(Arc::new(image));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(cache) = &mut vm.leaf_jit { cache.assembly(id, data); }
     vm.commit_metadata_admission(data.len());
     vm.statics.insert(assembly_cache, assembly_value);
     if let Some(owner) = prepared_owner { vm.managed_loading.loader_owners.insert(context, owner); }
@@ -847,10 +849,10 @@ fn initiate_unload(vm: &mut Runtime, receiver: &Value, id: usize) -> VmResult<()
             None => reclamation::prepare_owner(vm, id)?.expect("collectible owner"),
         };
         let owner_type = vm.builtin_type("UnityClr.LoadContextReleaseOwner");
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         fields.try_reserve(1).map_err(|error| Error::ResourceLimit(error.to_string()))?;
         fields.insert(FieldHandle::new(usize::MAX, CONTEXT_ROOT, owner_type.clone()), receiver.clone());
-        vm.heap.replace_data(owner, ObjectData::Instance { ty: owner_type, fields })?;
+        vm.heap.replace_data(owner, ObjectData::Instance { ty: owner_type, fields: fields.into() })?;
         vm.register_load_context_release(owner)?;
         vm.managed_loading.loader_owners.insert(id, owner);
         vm.managed_loading.unloading.insert(id);

@@ -52,7 +52,11 @@ use std::collections::HashSet;
 
 pub const ATTR_POSITION: u8 = 1;
 pub const ATTR_UV: u8 = 0x11;
+/// The second texture-coordinate attribute; not interchangeable with the diffuse UV.
+pub const ATTR_UV2: u8 = 0x12;
 pub const ATTR_NORMAL: u8 = 0x02;
+/// Native tangent XYZ and sign consumed by the world-normal prepass.
+pub const ATTR_TANGENT: u8 = 0x03;
 /// Three unsigned bytes per vertex with 7–24 distinct values per fragment on
 /// `menu-temple`: layer blend masks of two-layer materials.
 pub const ATTR_LAYER_MASK: u8 = 0x15;
@@ -105,8 +109,9 @@ impl Loaded {
         self.pointers.iter().copied()
     }
 
+    #[track_caller]
     pub fn ptr(&self, at: usize) -> Result<usize> {
-        ensure!(self.pointers.contains(&at), "ND word at {at:#x} is not a pointer");
+        ensure!(self.pointers.contains(&at), "ND word at {at:#x} is not a pointer (reader {})", std::panic::Location::caller());
         Ok(be32(&self.data, at)? as usize)
     }
     pub fn u32(&self, at: usize) -> Result<u32> {
@@ -127,12 +132,15 @@ pub struct Fragment {
     pub positions: Vec<[f32; 3]>,
     /// Unit normals, or empty when the fragment's normal kind is unknown.
     pub normals: Vec<[f32; 3]>,
+    /// Authored tangent frame in native convention, before the host sign conversion.
+    pub tangents: Vec<[f32; 4]>,
     /// Layer masks (attribute 0x15) in 0..1, or empty when not stored per
     /// vertex.
     pub masks: Vec<[f32; 3]>,
     /// Instance attribute 0x4c, diffuse light RGB and baked visibility.
     pub placed_light: Vec<[f32; 4]>,
     pub uvs: Vec<[f32; 2]>,
+    pub secondary_uvs: Vec<[f32; 2]>,
     pub triangles: Vec<[u16; 3]>,
     /// Per vertex up to four  influences;
     /// empty for rigid fragments.
@@ -144,12 +152,28 @@ pub struct Material {
     pub name: String,
     /// Texture IDs of pass 0's samplers (`VRAM_DESC` word 3).
     pub samplers: Vec<u32>,
+    /// The color pass uses the original screen irradiance and ambient color
+    /// samplers, without an unknown global texture (not a reflection pass).
+    pub uses_actor_light_buffers: bool,
+    /// Two sampler-free, unconditional constant-output passes supplying full surface depth.
+    pub solid_actor_depth: bool,
     /// Every pass's samplers, pass 0 first.
     pub passes: Vec<Vec<u32>>,
     /// The two-layer blend pass 0's fragment program computes, if any.
     pub layers: Option<crate::rsx::LayerBlend>,
     /// Base and upper specular masks for a recognised dual-Blinn program.
     pub blinn_masks: Option<[u8; 2]>,
+    /// Native cheaper two-colour wall variant; see rsx::paint_mix_program.
+    pub paint_mix: bool,
+    pub directional_probe_blinn:bool,
+    pub screen_local_diffuse:bool,
+    pub local_normal:Option<[u32;2]>,
+    pub foreground_diffuse: Option<usize>,
+    pub baked_transmission:bool,
+    pub angular_snow:bool,
+    /// Original opaque cube, albedo, green specular mask static program.
+    pub baked_cube_blinn:Option<[usize;3]>,
+    pub window_glass:Option<([usize;4],bool)>,
     /// Pass 0's named fragment-program constants.
     pub parameters: Vec<(String, [f32; 4])>,
     /// Pass 0's render-state word (pass data +0x20). By its values on the
@@ -160,6 +184,14 @@ pub struct Material {
     /// meanings are inferred from these values, not decoded from the RSX
     /// setup.
     pub state: u16,
+    /// Opacity sampler and divisor from the three-pass hair coverage program.
+    pub hair_coverage: Option<(u32, f32)>,
+    /// Separate GREATER alpha prepass: green mask texture and byte threshold.
+    pub depth_cutout: Option<(u32, u8)>,
+    pub player_wet_diffuse: Option<f32>,
+    /// Authenticated costume frost pass, including its original mutable-map UV set.
+    pub actor_frost_slots: Option<crate::rsx::ActorFrost>,
+    pub planar_water: bool,
 }
 
 pub const STATE_BLEND: u16 = 0x8000;
@@ -188,6 +220,8 @@ impl Material {
 
 #[derive(Debug)]
 pub struct Group {
+    /// Native PM draw-subset flags at group record +0x0c, not material pass state.
+    pub draw_flags: u32,
     pub material: Material,
     pub fragments: std::ops::Range<usize>,
 }
@@ -203,6 +237,78 @@ pub struct Mesh {
     pub spheres: Vec<[f32; 4]>,
     /// Some fragment carries joint streams beyond its described attributes.
     pub skinned: bool,
+    /// Static skin palettes of placed scenery (absent for a rigid prototype or an actor).
+    /// ID zero preserves the unposed prototype. Identical palettes share geometry.
+    pub(crate) placed_poses: PlacedPoses,
+    /// Per-placement 0x4c streams, keyed by original stream and quantization table.
+    /// Stored once per distinct palette; no position, normal, or index duplication here.
+    pub(crate) light_ids:Vec<usize>,
+    pub(crate) light_palettes:Vec<Vec<Vec<[f32;4]>>>,
+    /// Original mutually exclusive foreground distance tier, in scene metres.
+    pub distance_lod:Option<[f32;2]>,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct PlacedPoses {
+    pub ids: Vec<usize>,
+    pub palettes: Vec<Vec<[[f32; 4]; 3]>>,
+}
+
+impl PlacedPoses {
+    fn read(p: &Loaded, record: usize, joints: usize, placed: usize, fragments: &[Fragment]) -> Result<Self> {
+        if placed == 0 || !fragments.iter().any(|f| !f.skin.is_empty()) {
+            return Ok(Self::default());
+        }
+        let list = p.ptr(record + 4)?;
+        let mut out = Self::default();
+        let mut seen = std::collections::HashMap::new();
+        let mut words = 0usize;
+        for i in 0..placed {
+            let inst = p.ptr(list + i * 4)?;
+            let Some(start) = p.ptr(inst + 0x10).ok() else { out.ids.push(0); continue };
+            ensure!(joints > 0 && joints <= 4096, "ND placed joint count");
+            let end = start.checked_add(joints * 48).context("ND instance palette overflow")?;
+            ensure!(end <= p.data.len(), "ND instance palette outside package");
+            let bytes = &p.data[start..end];
+            if let Some(&id) = seen.get(bytes) { out.ids.push(id); continue; }
+            let mut palette = Vec::with_capacity(joints);
+            let mut identity = true;
+            for j in 0..joints {
+                let mut m = [[0.;4];3];
+                for (r,row) in m.iter_mut().enumerate() { for (c, value) in row.iter_mut().enumerate() {
+                    *value = p.f32(start + j*48 + r*16 + c*4)?;
+                    ensure!(value.is_finite(), "nonfinite ND placed joint");
+                    identity &= *value == if r == c {1.} else {0.};
+                }}
+                palette.push(m);
+            }
+            let id = if identity {0} else {
+                words = words.checked_add(joints * 12).context("ND instance palette budget overflow")?;
+                ensure!(words <= 16*1024*1024,"ND instance palette budget");
+                out.palettes.push(palette); out.palettes.len()
+            };
+            seen.insert(bytes,id); out.ids.push(id);
+        }
+        if out.palettes.is_empty(){return Ok(Self::default())}
+        ensure!(fragments.iter().flat_map(|f|f.skin.iter().flatten()).all(|(j,_)|usize::from(*j)<joints),"ND placed joint out of range");
+        Ok(out)
+    }
+
+    pub fn id(&self, instance: usize) -> usize { self.ids.get(instance).copied().unwrap_or(0) }
+
+    pub fn vector(&self, id: usize, f: &Fragment, v: usize, xyz: [f32;3], normal: bool) -> [f32;3] {
+        let Some(mats) = id.checked_sub(1).and_then(|i|self.palettes.get(i)) else {return xyz};
+        let Some(influences) = f.skin.get(v) else {return xyz};
+        let mut result = glam::Vec3::ZERO;
+        let mut weight=0.;
+        for &(joint,w) in influences {
+            let m=&mats[usize::from(joint)];
+            let p=glam::Vec3::from_array(m.map(|r|r[0]*xyz[0]+r[1]*xyz[1]+r[2]*xyz[2]+if normal {0.} else {r[3]}));
+            result+=p*w; weight+=w;
+        }
+        if weight<=0. {return xyz}
+        if normal { result.normalize_or_zero().to_array() } else { (result/weight).to_array() }
+    }
 }
 
 /// One quantized attribute before its mesh grid is known.
@@ -278,17 +384,23 @@ fn decode_stream<const N: usize>(p: &Loaded, desc: usize, row: &[u8; 8], stream:
 }
 
 /// Placed fragments override the prototype's empty lighting attributes.
-/// The first pointer in the instance fragment's stream list supplies 0x4c.
+/// The placed stream list is compact, in descriptor order: the placed UV
+/// (0x13), irradiance (0x4c), and direction (0x4e) each take one word,
+/// including zero-bit lanes with a null pointer.
 fn placed_light(p: &Loaded, table: Option<usize>, index: usize, f: usize, vertices: usize) -> Result<Vec<[f32; 4]>> {
     let Some(entry) = table.map(|t| t + 8 * index) else { return Ok(Vec::new()) };
     let (Ok(streams), Ok(desc)) = (p.ptr(entry), p.ptr(entry + 4)) else { return Ok(Vec::new()) };
+    let mut placed_slot = 0;
     for k in 0..described(p, f)? {
         let at = desc + 8 + 8 * k;
         let row: [u8; 8] = p.data.get(at..at + 8).context("ND placed descriptor outside package")?.try_into()?;
+        if !matches!(row[0], 0x13 | 0x4c | 0x4e) { continue; }
+        let slot = streams + 4 * placed_slot;
+        placed_slot += 1;
         if row[0] != 0x4c || !matches!(row[1], 0x44 | 0x64) || row[4..7] == [0; 3] {
             continue;
         }
-        let raw = decode_stream(p, desc, &row, p.ptr(streams)?, vertices)?;
+        let raw = decode_stream(p, desc, &row, p.ptr(slot)?, vertices)?;
         let result = dequantize(&raw);
         ensure!(result.iter().flatten().all(|v| v.is_finite()), "ND non-finite placed vertex lighting");
         return Ok(result);
@@ -425,6 +537,14 @@ fn attribute<const N: usize>(p: &Loaded, f: usize, id: u8, vertices: usize) -> R
     Ok(raw_attribute::<N>(p, f, id, vertices)?.map(|r| dequantize(&r)))
 }
 
+/// Raw decoded 0x15 values before generic material layer-mask mapping. A
+/// custom program must apply the conversions in its own output vertex format.
+pub(crate) fn source_colour(p: &Loaded, fragment: usize, vertices: usize) -> Result<Vec<[f32; 3]>> {
+    let raw=raw_attribute::<3>(p,fragment,ATTR_LAYER_MASK,vertices)?.context("missing primary vertex color")?;
+    ensure!(matches!(raw.kind,4|6),"unsupported waterfall source color encoding");
+    Ok(dequantize(&raw))
+}
+
 fn cstring(p: &Loaded, at: usize) -> Result<String> {
     let bytes = p.data.get(at..).context("ND string outside package")?;
     let end = bytes.iter().take(1024).position(|b| *b == 0).context("unterminated ND string")?;
@@ -449,11 +569,13 @@ pub fn material(p: &Loaded, m: usize) -> Result<Material> {
     };
     let list = p.ptr(m + 0x10)?;
     let samplers = pass_samplers(p.ptr(list)?)?;
-    let layers = p
-        .ptr(p.ptr(list)? + 0x10)
+    let first=p.ptr(list)?;
+    let paint_column=crate::rsx::paint_column_layers(p,p.ptr(first+16)?)?;
+    let layers = paint_column.or_else(|| p
+        .ptr(first + 0x10)
         .and_then(|data| Ok((crate::rsx::pass_program(p, data)?, crate::rsx::sampler_units(p, data)?)))
         .ok()
-        .and_then(|(code, units)| crate::rsx::layer_blend(&code, &units));
+        .and_then(|(code, units)| crate::rsx::layer_blend(&code, &units)));
     let passes = (0..passes as usize).map(|i| p.ptr(list + 4 * i).and_then(pass_samplers)).collect::<Result<Vec<_>>>().unwrap_or_else(|_| vec![samplers.clone()]);
     let parameters = p.ptr(p.ptr(list)? + 0x10).and_then(|data| crate::rsx::pass_parameters(p, data)).unwrap_or_default();
     let state = p.ptr(p.ptr(list)? + 0x10).and_then(|data| p.u16(data + 0x20)).unwrap_or(0);
@@ -464,7 +586,118 @@ pub fn material(p: &Loaded, m: usize) -> Result<Material> {
     } else {
         None
     };
-    Ok(Material { name, samplers, passes, layers, blinn_masks, parameters, state })
+    // The cast face/color program uses the packed alpha channel for light,
+    // not layer opacity. Its two original auxiliary passes rasterize the
+    // entire surface (constant black, then black/one; neither discards).
+    let solid_actor_depth = (|| -> Result<bool> {
+        if passes.len() < 3 || !passes[1].is_empty() || !passes[2].is_empty() { return Ok(false); }
+        for (i, expected) in [(1usize, [0.;4]), (2usize, [0.,0.,0.,1.])] {
+            let desc=p.ptr(p.ptr(list+4*i)?+0x10)?;
+            if p.u16(desc+0x20)? != 0x8180 {return Ok(false);}
+            let code=crate::rsx::pass_program(p,desc)?;
+            let [ins]=code.as_slice() else {return Ok(false)};
+            if ins.op!=crate::rsx::MOV || !ins.half || ins.dst!=0 || ins.mask!=[true;4]
+                || ins.sources[0].operand!=crate::rsx::Operand::Const
+                || !ins.constant.is_some_and(|v|ins.sources[0].swizzle.map(|c|v[c as usize])==expected) { return Ok(false); }
+        }
+        Ok(true)
+    })().unwrap_or(false);
+    let hair_coverage = if passes.len() >= 3 && passes[2].len() == 1 {
+        let pass = p.ptr(list + 8)?;
+        let data = p.ptr(pass + 0x10)?;
+        // Pass ordinals are package-local, e.g. the exact same mask program
+        // occurs under 0x0c (Drake) and 0x0f (Elena). Require the mask to
+        // be bound by the translucent color variant and its depth pass,
+        // and recognize the shader itself, not those numeric ordinals.
+        if passes[1].contains(&passes[2][0]) && !passes[0].contains(&passes[2][0]) {
+            let code = crate::rsx::pass_program(p, data)?;
+            // TEX H0.g, unit 0; DIV_SAT R0.x, H0.g, constant.x, then
+            // compare coverage and kill in the translucent pass.
+            match code.as_slice() {
+                [tex, div, compare, _, kill, _, alpha] if alpha.op == crate::rsx::MOV && alpha.half
+                    && alpha.dst == 0 && alpha.mask == [false,false,false,true] && alpha.sources[0].operand == crate::rsx::Operand::Const
+                    && alpha.sources[0].swizzle == [1;4] && alpha.constant.is_some_and(|c|c[1]==1.) && tex.op == crate::rsx::TEX && tex.texture == 0
+                    && tex.half && tex.mask == [false, true, false, false]
+                    && div.op == crate::rsx::DIV && div.saturate && div.sources[0].swizzle == [1; 4]
+                    && div.sources[0].operand == (crate::rsx::Operand::Temp { half: true, index: tex.dst })
+                    && div.sources[1].operand == crate::rsx::Operand::Const && div.sources[1].swizzle == [0; 4]
+                    && compare.op == 0x0a && kill.op == 0x12 => {
+                        div.constant.map(|v| v[0]).filter(|v| v.is_finite() && *v > 0.).map(|v| (passes[2][0], v))
+                    }
+                _ => None,
+            }
+        } else { None }
+    } else { None };
+    // The colour pass tests depth EQUAL and can legitimately have neither
+    // blending nor a transparency sampler. A preceding alpha-tested depth
+    // pass produced the cutout. Match its state, texture and full program,
+    // not a foliage filename or a package-local shader index.
+    let depth_cutout = if passes.len() >= 3 && passes[1].len() == 1 && passes[1] == passes[2] &&
+        p.u32(p.ptr(list)? + 8)? == 0 && p.u32(p.ptr(list + 4)? + 8)? == 1 && p.u32(p.ptr(list + 8)? + 8)? == 2 {
+        let colour = p.ptr(p.ptr(list)? + 0x10)?;
+        let mask = p.ptr(p.ptr(list + 8)? + 0x10)?;
+        if p.u16(colour + 0x26)? == 0x0202 && p.u16(mask + 0x24)? == 0x0204 {
+            let code = crate::rsx::pass_program(p, mask)?;
+            match code.as_slice() {
+                [tex, mov, rgb] if rgb.op == crate::rsx::MOV && rgb.mask == [true,true,true,false] && rgb.dst == 0 && rgb.half
+                    && rgb.constant.is_some_and(|v| v[0] == 0.) && rgb.sources[0].swizzle == [0;4]
+                    && tex.op == crate::rsx::TEX && tex.texture == 0 && tex.half
+                    && tex.mask == [false, true, false, false] && tex.sources[0].operand == crate::rsx::Operand::Input(4)
+                    && mov.op == crate::rsx::MOV && mov.half && mov.dst == 0 && mov.mask == [false, false, false, true]
+                    && mov.sources[0].operand == (crate::rsx::Operand::Temp { half: true, index: tex.dst })
+                    && mov.sources[0].swizzle == [1; 4] && !mov.sources[0].negate =>
+                    Some((passes[2][0], p.data[mask + 0x22])),
+                _ => None,
+            }
+        } else { None }
+    } else { None };
+    let uses_actor_light_buffers = (|| -> Result<bool> {
+        let data = p.ptr(p.ptr(list)? + 0x10)?;
+        let count = usize::from(p.u16(data + 10)?);
+        ensure!(count <= 256, "ND parameter binding count");
+        let table = p.ptr(data + 0x14)?;
+        let (mut ambient, mut screen) = (false, false);
+        for i in 0..count {
+            let at = table + i*16;
+            if p.u16(at + 6)? != 0x201 { continue; }
+            match cstring(p, p.ptr(at + 8)?)?.as_str() {
+                "AmbientColorSampler" => ambient = true,
+                "FullScreenDiffuseLightSampler" => screen = true,
+                "WorldNormalMapSampler" | "AmbientOcclusionSampler" => {},
+                s if s.starts_with("WetMaskSampler") => {},
+                _ => return Ok(false),
+            }
+        }
+        Ok(ambient && screen)
+    })().unwrap_or(false);
+    let player_wet_diffuse=p.ptr(p.ptr(list)?+0x10).ok().and_then(|data|crate::rsx::player_wet_diffuse(p,data).ok().flatten());
+    let actor_frost_slots = p.ptr(p.ptr(list)?+0x10).ok().and_then(|data| crate::rsx::actor_frost_slots(p,data).ok().flatten());
+    let paint_mix=paint_column.is_some() || layers.is_some() && crate::rsx::paint_mix_program(p,p.ptr(p.ptr(list)?+16)?)?;
+    let baked_transmission=crate::rsx::baked_transmission_program(p,p.ptr(first+16)?)?;
+    let angular_snow=if matches!(layers,Some(crate::rsx::LayerBlend{top:crate::rsx::Top::Computed,weight:crate::rsx::Weight::Slope,..})){
+        let names=crate::rsx::binding_names(p,p.ptr(first+16)?)?;
+        ["g_cRim","g_cSubSurf","g_fRimSubSurfaceInOut"].into_iter().all(|n|names.iter().any(|v|v==n))
+    }else{false};
+    let directional_probe_blinn=crate::rsx::directional_probe_blinn(p,p.ptr(first+16)?)?;
+    let window_glass=crate::rsx::window_glass_slots(p,p.ptr(first+16)?)?;
+    let foreground_diffuse=crate::rsx::foreground_diffuse(p,p.ptr(first+16)?)?;
+    let mut screen_local_diffuse=false;
+    if uses_actor_light_buffers || angular_snow {
+        for j in 0..passes.len(){
+            let pass=p.ptr(list+4*j)?;
+            let data=p.ptr(pass+16)?;
+            if (uses_actor_light_buffers && crate::rsx::screen_local_diffuse(p,data)?) ||
+                (angular_snow && crate::rsx::angular_local_diffuse(p,data)?) {
+                screen_local_diffuse=true;break;
+            }
+        }
+    }
+    let mut local_normal=None;
+    if screen_local_diffuse && !angular_snow {
+        for j in 0..passes.len() {if let Some(bindings)=crate::rsx::local_normal_producer(p,p.ptr(list+4*j)?)? {local_normal=Some(bindings);break}}
+    }
+    let baked_cube_blinn=crate::rsx::baked_cube_blinn_slots(p,p.ptr(first+16)?)?;
+    Ok(Material { name, samplers, screen_local_diffuse, local_normal, angular_snow, baked_cube_blinn, foreground_diffuse, baked_transmission, directional_probe_blinn, window_glass, paint_mix, planar_water:false, actor_frost_slots, player_wet_diffuse,uses_actor_light_buffers, solid_actor_depth, passes, layers, blinn_masks, parameters, state, hair_coverage, depth_cutout })
 }
 
 /// First word of the collision-mesh collections in actor packages (the
@@ -518,7 +751,9 @@ pub fn prototype_meshes(p: &Loaded, payload: usize) -> Result<Vec<Mesh>> {
             // One installed prop (`ice-t-prayer-wheel-gears`) stores
             // coordinates in format 0xb8, not yet decoded: it keeps no UVs.
             let uvs = attribute::<2>(p, f, ATTR_UV, vertices).ok().flatten().unwrap_or_default();
+            let secondary_uvs = attribute::<2>(p, f, ATTR_UV2, vertices).ok().flatten().unwrap_or_default();
             let normals = attribute::<3>(p, f, ATTR_NORMAL, vertices).ok().flatten().unwrap_or_default();
+            let tangents = attribute::<4>(p, f, ATTR_TANGENT, vertices).ok().flatten().unwrap_or_default();
             let masks = attribute::<3>(p, f, ATTR_LAYER_MASK, vertices).ok().flatten().map(|m| m.into_iter().map(|v| v.map(|x| (x + 1.) * 0.5)).collect()).unwrap_or_default();
             let skin = match p.ptr(f + 0x0c) {
                 Ok(info) => skin(p, info, vertices)?,
@@ -526,9 +761,9 @@ pub fn prototype_meshes(p: &Loaded, payload: usize) -> Result<Vec<Mesh>> {
             };
             let triangles = decode_indices(&p.data[p.ptr(f + 0x48)?..], usize::from(p.u16(f + 0x40)?), vertices)?;
             let placed_light = placed_light(p, lighting_table, i, f, vertices)?;
-            decoded.push(Fragment { positions, normals, masks, placed_light, uvs, triangles, skin });
+            decoded.push(Fragment { positions, normals, tangents, masks, placed_light, uvs, secondary_uvs, triangles, skin });
         }
-        let fragments = decoded;
+        let mut fragments = decoded;
         let skinned = (0..usize::from(p.u16(header + 6)?)).any(|i| p.ptr(array + 4 * i).is_ok_and(|f| p.data[f + 0x2f] > p.data[f + 0x20]));
         let groups_at = p.ptr(header + 0x10)?;
         let mut groups = Vec::with_capacity(group_count);
@@ -536,9 +771,45 @@ pub fn prototype_meshes(p: &Loaded, payload: usize) -> Result<Vec<Mesh>> {
             let row = groups_at + 16 * g;
             let (first, n) = (usize::from(p.u16(row + 4)?), usize::from(p.u16(row + 6)?));
             ensure!(first + n <= fragments.len(), "ND mesh group range");
-            groups.push(Group { material: material(p, p.ptr(p.ptr(row)?)?)?, fragments: first..first + n });
+            groups.push(Group { draw_flags: p.u32(row + 12)?, material: material(p, p.ptr(p.ptr(row)?)?)?, fragments: first..first + n });
         }
-        meshes.push(Mesh { fragments, groups, instances, spheres, skinned });
+        // The VP for authored snow slopes reads all of V8 from the placed
+        // stream, even on a prototype placed multiple times. The streams and
+        // their quantizers are owned by each instance, not the shared mesh.
+        // Only replace the generic probe approximation on validated passes.
+        let mut light_ids=Vec::new();
+        let mut light_palettes:Vec<Vec<Vec<[f32;4]>>> = Vec::new();
+        let wanted:std::collections::BTreeSet<_>=groups.iter().filter(|g|g.material.angular_snow).flat_map(|g|g.fragments.clone()).collect();
+        if placed>1 && !wanted.is_empty() && std::env::var_os("ND_DIAG_SKIP_PLACED_SLOPE_BAKE").is_none(){
+            let list=p.ptr(record+4)?;let tables:Vec<_>=(0..placed).map(|i|p.ptr(list+4*i).ok().and_then(|a|p.ptr(a+0x18).ok())).collect();
+            let mut seen=std::collections::HashMap::new();
+            let mut total=0usize;
+            for tb in &tables {
+                let key:Vec<_>=wanted.iter().map(|&f|tb.and_then(|t|Some((p.ptr(t+f*8).ok()?,p.ptr(t+f*8+4).ok()?)))).collect();
+                if let Some(&id)=seen.get(&key){light_ids.push(id);continue;}
+                let mut palette=vec![Vec::new();fragments.len()];
+                for &f in &wanted {
+                    if fragments[f].positions.is_empty(){continue;}
+                    let n=fragments[f].positions.len();
+                    anyhow::ensure!(total.saturating_add(n)<=8*1024*1024,"ND placed light budget exceeded");
+                    palette[f]=placed_light(p,*tb,f,p.ptr(array+4*f)?,n)?;
+                    total+=palette[f].len();
+                }
+                let id=light_palettes.len();seen.insert(key,id);light_ids.push(id);light_palettes.push(palette);
+            }
+            // Keep a fragment on its earlier fallback unless each placement has
+            // a complete authored stream. Never copy one instance's bake to another.
+            for &f in &wanted {
+                if light_palettes.iter().all(|light|!light[f].is_empty()){
+                    fragments[f].placed_light=light_palettes[light_ids[0]][f].clone();
+                }else{for l in &mut light_palettes{l[f].clear();}}
+            }
+            if !light_palettes.iter().any(|l|l.iter().any(|f|!f.is_empty())){
+                light_palettes.clear();light_ids.clear();
+            }
+        }
+        let placed_poses = PlacedPoses::read(p, record, usize::from(p.u16(header+2)?), placed, &fragments)?;
+        meshes.push(Mesh { fragments, groups, instances, spheres, skinned, placed_poses,light_ids,light_palettes, distance_lod:None });
     }
     Ok(meshes)
 }

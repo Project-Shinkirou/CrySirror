@@ -154,7 +154,7 @@ impl VmAdapter for Dc3Vm {
             }
             if bridge.services.audio_update_due {
                 bridge.services.audio_update_due = false;
-                bridge.poll_native_release_queues(true)?;
+                bridge.advance_native_release_queues()?;
                 bridge.advance_native_duck()?;
                 bridge.advance_dc3_music()?;
             }

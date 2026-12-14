@@ -3,7 +3,9 @@
 //! UIKit/Android/SwiftUI submit bounded state, never touch a Runtime or GPU.
 use super::{materialize_canvases, Audio, Core, CoreHost as _};
 use anyhow::{Context, Result};
-use crysirror_core::service::{DisplayInfo, InputFrame};
+use crysirror_core::service::{DisplayInfo, InputFrame, buttons};
+const MOUSE_BUTTONS: u64 = buttons::MOUSE_LEFT | buttons::MOUSE_RIGHT | buttons::MOUSE_MIDDLE;
+const POINTER_EDGES: u64 = MOUSE_BUTTONS | buttons::WHEEL_UP | buttons::WHEEL_DOWN;
 use crysirror_runtime::{Project, Runtime};
 use crysirror_wgpu::{geometry::Viewport, Gpu, RenderTarget, Renderer};
 use serde::{Deserialize, Serialize};
@@ -26,28 +28,68 @@ pub struct Options {
     pub nls: Option<String>,
     #[serde(default)]
     pub muted: bool,
+    /// Explicit `pc2android-l10n.tsv` override artifact. Absent means no
+    /// translation; no directory scan is performed.
+    #[serde(default)]
+    pub translation: Option<PathBuf>,
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
     pub phase: &'static str,
     pub message: String,
     pub frames: u64,
+    pub text_focused: bool,
+    pub text_dropped: u64,
     pub attached: bool,
     pub surface_generation: u64,
+    /// Translation override counters; absent while no table is mounted.
+    pub translation: Option<crysirror_runtime::translation::Status>,
 }
+impl Status {
+    fn finish(&mut self, result: thread::Result<Result<()>>) {
+        match result {
+            Ok(Ok(())) => self.phase = "stopped",
+            Ok(Err(error)) => {
+                self.phase = "failed";
+                self.message = format!("{error:#}");
+            }
+            Err(payload) => {
+                self.phase = "failed";
+                let reason = payload.downcast_ref::<String>().map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic payload");
+                self.message = format!("Native session panicked: {reason}");
+            }
+        }
+    }
+}
+
 pub type SurfaceFactory =
     Box<dyn Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>> + Send + Sync + 'static>;
 struct SurfaceRequest {
     generation: u64,
     factory: Option<SurfaceFactory>,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum TextEdit {
+    Insert(String),
+    Backspace(usize),
+}
+mod menus;
 struct Mailbox {
+    menus: menus::Menus,
+    text_edits: Vec<TextEdit>,
+    input_requested: u64,
     size: [u32; 2],
     pointer: [f64; 2],
     down: u64,
+    host_sources: Option<crysirror_core::service::InputSourcesFrame>,
+    host_events: Vec<crysirror_engine::input_api::GamepadEvent>,
     pressed: u64,
     pointer_activity: u64,
     paused: bool,
+    /// The platform's multi-window observation; absent until reported.
+    fullscreen: Option<bool>,
     stop: bool,
     close: bool,
     status: Status,
@@ -86,6 +128,7 @@ impl Session {
     pub fn start(
         options: Options,
         size: [u32; 2],
+        fullscreen: Option<bool>,
         surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>> + Send + Sync + 'static,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -94,20 +137,29 @@ impl Session {
         );
         let shared = Arc::new(Shared {
             state: Mutex::new(Mailbox {
+                menus: Default::default(),
                 size,
                 pointer: [0.; 2],
                 down: 0,
+                host_sources: None,
+                host_events: Vec::new(),
                 pressed: 0,
+                text_edits: Vec::new(),
+                input_requested: 0,
                 pointer_activity: 0,
                 paused: false,
+                fullscreen,
                 stop: false,
                 close: false,
                 status: Status {
                     phase: "loading",
                     message: String::new(),
+                    text_focused: false,
+                    text_dropped: 0,
                     frames: 0,
                     attached: false,
                     surface_generation: 0,
+                    translation: None,
                 },
                 surface_request: Some(SurfaceRequest {
                     generation: 1,
@@ -132,17 +184,7 @@ impl Session {
                 m.surface_in_use = None;
                 m.worker_done = true;
                 m.status.attached = false;
-                match result {
-                    Ok(Ok(())) => m.status.phase = "stopped",
-                    Ok(Err(e)) => {
-                        m.status.phase = "failed";
-                        m.status.message = format!("{e:#}");
-                    }
-                    Err(_) => {
-                        m.status.phase = "failed";
-                        m.status.message = "Native session panicked".into();
-                    }
-                }
+                m.status.finish(result);
                 state.changed.notify_all();
             })?;
         Ok(Self {
@@ -199,6 +241,75 @@ impl Session {
         }
         Ok(())
     }
+    pub fn text(&self, text: &str) {
+        if text.len() > 4096 {
+            let mut m = self.shared.state.lock().unwrap();
+            m.status.text_dropped = m.status.text_dropped.saturating_add(1);
+            return;
+        }
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        let mut m = self.shared.state.lock().unwrap();
+        if m.paused || !m.status.attached {
+            m.status.text_dropped = m.status.text_dropped.saturating_add(1);
+            return;
+        }
+        if let Some(TextEdit::Insert(existing)) = m.text_edits.last_mut() {
+            if existing.len().saturating_add(text.len()) <= 4096 {
+                existing.push_str(&text);
+                self.shared.changed.notify_one();
+                return;
+            }
+        }
+        if m.text_edits.len() >= 128 {
+            m.text_edits.remove(0);
+            m.status.text_dropped = m.status.text_dropped.saturating_add(1);
+        }
+        m.text_edits.push(TextEdit::Insert(text));
+        self.shared.changed.notify_one();
+    }
+    /// Platform input-method backspace (one or more Unicode scalars). Queued
+    /// alongside [`Self::text`] so rapid/multi-char deletes and subsequent
+    /// commits preserve exact arrival order without bitmask coalescing.
+    pub fn backspace(&self, count: usize) {
+        let count = count.min(256);
+        if count == 0 {
+            return;
+        }
+        let mut m = self.shared.state.lock().unwrap();
+        if m.paused || !m.status.attached {
+            m.status.text_dropped = m.status.text_dropped.saturating_add(1);
+            return;
+        }
+        if let Some(TextEdit::Backspace(existing)) = m.text_edits.last_mut() {
+            *existing = existing.saturating_add(count).min(256);
+        } else {
+            if m.text_edits.len() >= 128 {
+                m.text_edits.remove(0);
+                m.status.text_dropped = m.status.text_dropped.saturating_add(1);
+            }
+            m.text_edits.push(TextEdit::Backspace(count));
+        }
+        self.shared.changed.notify_one();
+    }
+    /// Tell the platform shell whether a text field is waiting for keys, so it
+    /// can show or hide its soft keyboard.
+    pub fn text_input_state(&self) -> serde_json::Value {
+        let mut m = self.shared.state.lock().unwrap();
+        let wanted = m.input_requested > 0;
+        m.input_requested = 0;
+        serde_json::json!({"wanted": wanted, "focused": m.status.text_focused})
+    }
+    /// Opt in to host-rendered bars. Context menus stay with the engine.
+    pub fn menu_state(&self, known: u64) -> Value {
+        self.shared.state.lock().unwrap().menus.snapshot(known)
+    }
+    pub fn select_menu(&self, revision: u64, owner: u32, bar: u32, item: u32) -> bool {
+        let mut m = self.shared.state.lock().unwrap();
+        !m.paused && !m.stop && m.menus.enqueue(revision, owner, bar, item)
+    }
     pub fn status(&self) -> Status {
         self.shared.state.lock().unwrap().status.clone()
     }
@@ -223,10 +334,40 @@ impl Session {
         m.down = down;
         self.shared.changed.notify_one();
     }
+    /// Native desktop shell publishes checked per-device samples separately
+    /// from legacy navigation. No OS handle crosses the session mailbox.
+    pub fn host_input(&self,frame:InputFrame,sources:crysirror_core::service::InputSourcesFrame,events:Vec<crysirror_engine::input_api::GamepadEvent>)->Result<()> {
+        sources.validate().map_err(|e|anyhow::anyhow!("{e}"))?;
+        let mut m=self.shared.state.lock().unwrap();
+        if m.paused || !m.status.attached { return Ok(()); }
+        anyhow::ensure!(m.host_events.len()+events.len()<=4096,"native input event queue full");
+        let point = [frame.pointer_x as f64, frame.pointer_y as f64];
+        if point != m.pointer || (frame.buttons_down ^ m.down) & MOUSE_BUTTONS != 0
+            || frame.buttons_pressed & POINTER_EDGES != 0 {
+            m.pointer_activity = m.pointer_activity.wrapping_add(1);
+        }
+        m.pointer = point;
+        m.pressed|=frame.buttons_pressed|(frame.buttons_down&!m.down);m.down=frame.buttons_down;
+        m.host_sources=Some(sources);m.host_events.extend(events);
+        self.shared.changed.notify_one();Ok(())
+    }
+    /// Drop queued guest edges when a native modal takes or releases input ownership.
+    /// The next host packet republishes controller identities and neutral samples.
+    pub fn clear_host_input(&self) {
+        let mut m = self.shared.state.lock().unwrap();
+        m.menus.cancel();
+        m.host_events.clear();
+        m.host_sources = None;
+        m.down = 0;
+        m.pressed = 0;
+    }
     pub fn pause(&self, paused: bool) {
         let mut m = self.shared.state.lock().unwrap();
         m.paused = paused;
         if paused {
+            m.menus.cancel();
+            m.host_sources=None;
+            m.host_events.clear();
             m.down = 0;
             m.pressed = 0;
         }
@@ -234,6 +375,13 @@ impl Session {
     }
     pub fn request_close(&self) {
         self.shared.state.lock().unwrap().close = true;
+        self.shared.changed.notify_one();
+    }
+    /// The platform's multi-window observation; the worker publishes it to
+    /// `SharedHost.window_fullscreen` on its next tick.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        let mut m = self.shared.state.lock().unwrap();
+        m.fullscreen = Some(fullscreen);
         self.shared.changed.notify_one();
     }
 }
@@ -276,6 +424,12 @@ fn prepare(options: &Options, shared: &Shared) -> Result<Core> {
     project = serde_json::from_value(value)?;
     crate::integrated_roots::bind(&mut project, &root, &state, options.font.as_deref())?;
     let mut rt = Runtime::with_asset_root(project, &root, &state, crate::adapter_registry()?)?;
+    // A configured override installs before any VM starts; a malformed table
+    // terminates the session by name instead of silently rendering the source.
+    if let Some(path) = &options.translation {
+        rt.install_translation_override(path)
+            .context("translation override")?;
+    }
     // Interactive OS services need a presenter-specific implementation. Do not
     // invoke desktop subprocess dialogs from a mobile application.
     #[cfg(target_os = "macos")]
@@ -374,17 +528,48 @@ fn attach_surface(
         .as_ref()
         .is_none_or(|(_, format)| *format != config.format)
     {
-        let next = Renderer::new(gpu, config.format);
+        let mut next = Renderer::new(gpu, config.format);
+        // Embedded sessions target mobile GPUs (Android/iOS) where the shared
+        // system memory comfortably holds a larger texture set than the
+        // desktop-class 256 MiB default; the Artemis 七人 boot legitimately
+        // referenced 325 textures / 268 MB in one scene and the first game
+        // frame referenced 540 textures / 534 MB and the Motion opening's
+        // frame sequence peaked at 588 textures / 803 MB and the tachie
+        // animation reached 1410 textures / 2 GB — the animation's frames are
+        // live layers until the scene ends (2026-12-09). The budget is
+        // host-side GPU memory; the guest CPU lease catalog keeps its 2 GiB
+        // bound inside the 4 GB emulator. Console
+        // hosts keep the default through the console player path.
+        next.set_texture_budget(6144 * 1024 * 1024);
         core.rt().host.mesh_frame_history = Some(next.mesh_frame_history_provider());
         *renderer = Some((next, config.format));
     }
     core.rt().set_canvas_image_presenter(true);
+    // Same platform-budget reasoning as the GPU texture budget above: the
+    // resident CPU lease catalog carries the same Motion working set, so the
+    // embedded mobile host raises its 512 MiB desktop default.
+    core.rt().set_published_image_budget(2048 * 1024 * 1024);
     Ok(AttachedSurface {
         surface,
         _factory: factory,
         config,
     })
 }
+fn should_request_text_input(
+    previous_focus: Option<(u32, u32)>,
+    focused_widget: Option<(u32, u32)>,
+    pointer_on_focused: bool,
+    ticked_press: u64,
+) -> bool {
+    let Some(focused) = focused_widget else {
+        return false;
+    };
+    let newly_focused = Some(focused) != previous_focus;
+    let tapped_focused = (ticked_press & crysirror_core::service::buttons::MOUSE_LEFT != 0)
+        && pointer_on_focused;
+    newly_focused || tapped_focused
+}
+
 fn run(options: Options, shared: &Shared) -> Result<()> {
     let mut core = prepare(&options, shared)?;
     let mut audio = Audio::new(options.muted);
@@ -398,6 +583,8 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
         let mut previous = Instant::now();
         let mut paused = true;
         let mut frames = 0u64;
+        let mut audio_remainder_us = 0u64;
+        let mut text_focus_widget = None;
         let mut pointer_activity = None;
         let mut epoch = (core.rt().assets.store_id(), core.rt().restored);
         audio.pause()?;
@@ -468,8 +655,11 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
                 if m.stop {
                     break;
                 }
-                core.rt().host.window_focused = Some(!m.paused && attached.is_some());
-                core.rt().host.window_minimized = Some(m.paused);
+                let observation = window_observation(&m, attached.is_some());
+                core.rt().host.window_focused = observation.focused;
+                core.rt().host.window_minimized = observation.minimized;
+                core.rt().host.window_fullscreen = observation.fullscreen;
+                m.status.translation = core.rt().translation_status();
                 let suspend = m.paused || m.size.contains(&0) || attached.is_none();
                 if suspend {
                     if !paused {
@@ -507,10 +697,15 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
                 } else {
                     0
                 };
+                // A tap can begin and end between ticks. Polling guests also
+                // need one down sample, followed by the actual released state.
+                let down = if m.host_sources.is_some() {
+                    m.down | (pressed & MOUSE_BUTTONS)
+                } else { m.down };
                 (
                     m.size,
                     m.pointer,
-                    m.down,
+                    down,
                     pressed,
                     m.pointer_activity,
                     suspend,
@@ -559,9 +754,58 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
             };
             materialize_canvases(renderer, core.rt())?;
             if !core.frame_pending(&audio) && !audio.device_opening() {
+                let ui = &core.rt().host.engine.ui;
+                if let Some(focus) = ui.focus.filter(|_| ui.focused_text_field()) {
+                    let edits = std::mem::take(&mut shared.state.lock().unwrap().text_edits);
+                    let mut ops = Vec::new();
+                    for edit in edits {
+                        match edit {
+                            TextEdit::Insert(text) => ops.push(json!({"op":"insert_text","text":text})),
+                            TextEdit::Backspace(count) => ops.extend((0..count).map(|_| json!({"op":"backspace","id":focus.id}))),
+                        }
+                    }
+                    if !ops.is_empty() {
+                        crysirror_core::service::HostServices::submit_engine(
+                            &mut core.rt().host, crysirror_core::state::ClientId(focus.owner), 1,
+                            &serde_json::to_vec(&json!({"ui":ops}))?,
+                        )?;
+                    }
+                }
                 let now = Instant::now();
-                let ms = now.duration_since(previous).as_millis().min(100) as u64;
+                let elapsed_us = (now.duration_since(previous).as_micros().min(2_000_000) as u64)
+                    .saturating_add(audio_remainder_us);
                 previous = now;
+                let ms = elapsed_us / 1000;
+                audio_remainder_us = elapsed_us % 1000;
+                {
+                    let mut mailbox=shared.state.lock().unwrap();
+                    mailbox.menus.sync(&mut core.rt().host.engine.ui);
+                    let sources=mailbox.host_sources.clone();
+                    let events=std::mem::take(&mut mailbox.host_events);
+                    drop(mailbox);
+                    if let Some(mut sources)=sources {
+                        sources.keyboard_pointer.pointer_x=x;sources.keyboard_pointer.pointer_y=y;
+                        // Pointer edges belong to the consumed tick, not the latest cached snapshot.
+                        let pointer = &mut sources.keyboard_pointer;
+                        pointer.buttons_pressed = (pointer.buttons_pressed & !POINTER_EDGES) | (pressed & POINTER_EDGES);
+                        pointer.buttons_down = (pointer.buttons_down & !MOUSE_BUTTONS) | (down & MOUSE_BUTTONS);
+                        if let Core::Scripted(app)=&mut core {
+                            use crysirror_engine::input_api::{GamepadEvent,GamepadFamily};
+                            let state=app.context().state()?;
+                            let actions=&mut state.actions;
+                            let before=actions.controller_samples();
+                            for old in &before {if !sources.controllers.iter().any(|p|p.id==old.id){actions.inject_gamepad(GamepadEvent::Disconnected{id:old.id})?;}}
+                            for pad in &sources.controllers {if !before.iter().any(|p|p.id==pad.id){
+                                let family=events.iter().find_map(|e|match e {GamepadEvent::Connected{id,family} if *id==pad.id=>Some(*family),_=>None}).unwrap_or(GamepadFamily::Generic);
+                                actions.inject_gamepad(GamepadEvent::Connected{id:pad.id,family})?;
+                            }}
+                            for event in events {match event {
+                                GamepadEvent::Button{id,..}|GamepadEvent::Axis{id,..} if sources.controllers.iter().any(|p|p.id==id)=>actions.inject_gamepad(event)?,_=>{}
+                            }}
+                        }
+                        core.rt().host.publish_input_sources(sources)?;
+                    }
+                }
                 core.begin_tick(
                     &mut audio,
                     if frames == 0 { 0 } else { ms },
@@ -577,6 +821,29 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
             if !core.poll_tick(&mut audio)? {
                 thread::sleep(Duration::from_millis(1));
                 continue;
+            }
+            {
+                let ui = &core.rt().host.engine.ui;
+                let focused_widget = ui
+                    .focused_text_field()
+                    .then_some(ui.focus)
+                    .flatten()
+                    .map(|id| (id.owner, id.id));
+                let pointer_on_focused = focused_widget
+                    .and_then(|(owner, id)| ui.interaction(owner, id))
+                    .is_some_and(|i| i.hovered || i.pressed);
+                let request = should_request_text_input(
+                    text_focus_widget,
+                    focused_widget,
+                    pointer_on_focused,
+                    pressed,
+                );
+                text_focus_widget = focused_widget;
+                let mut m = shared.state.lock().unwrap();
+                if request {
+                    m.input_requested = m.input_requested.saturating_add(1);
+                }
+                m.status.text_focused = focused_widget.is_some();
             }
             if core.should_exit() {
                 break;
@@ -667,26 +934,49 @@ mod lifecycle_tests {
             anyhow::bail!("test factory must never acquire a GPU")
         })
     }
+    #[test]
+    fn native_modal_discards_queued_edges_without_pausing_session() {
+        use crysirror_core::service::{InputFrame, InputSourcesFrame, buttons};
+        use crysirror_engine::input_api::{GamepadEvent, GamepadFamily};
+        let session = loading(&Arc::new(AtomicUsize::new(0)));
+        session.shared.state.lock().unwrap().status.attached = true;
+        let frame = InputFrame { buttons_down: buttons::ENTER, buttons_pressed: buttons::ENTER, ..Default::default() };
+        session.host_input(frame, InputSourcesFrame::default(), vec![GamepadEvent::Connected {id:1, family:GamepadFamily::Generic}]).unwrap();
+        session.clear_host_input();
+        let state = session.shared.state.lock().unwrap();
+        assert_eq!(state.down | state.pressed, 0);
+        assert!(state.host_events.is_empty() && state.host_sources.is_none());
+        assert!(!state.paused);
+    }
     fn loading(drops: &Arc<AtomicUsize>) -> Session {
         Session {
             worker: None,
             shared: Arc::new(Shared {
                 changed: Condvar::new(),
                 state: Mutex::new(Mailbox {
+                    menus: Default::default(),
                     size: [640, 360],
                     pointer: [0.; 2],
                     down: 0,
+                    host_sources: None,
+                    host_events: Vec::new(),
                     pressed: 0,
+                    text_edits: Vec::new(),
+                    input_requested: 0,
                     pointer_activity: 0,
                     paused: false,
+                    fullscreen: None,
                     stop: false,
                     close: false,
                     status: Status {
                         phase: "loading",
                         message: String::new(),
+                        text_focused: false,
+                        text_dropped: 0,
                         frames: 73,
                         attached: false,
                         surface_generation: 0,
+                        translation: None,
                     },
                     surface_request: Some(SurfaceRequest {
                         generation: 1,
@@ -699,6 +989,21 @@ mod lifecycle_tests {
             }),
         }
     }
+    #[test]
+    fn session_status_exposes_worker_panic_reason() {
+        let session = loading(&Arc::new(AtomicUsize::new(0)));
+        let mut status = session.status();
+        for (payload, expected) in [
+            (Box::new("borrowed") as Box<dyn std::any::Any + Send>, "borrowed"),
+            (Box::new(String::from("owned")), "owned"),
+            (Box::new(42u32), "non-string panic payload"),
+        ] {
+            status.finish(Err(payload));
+            assert_eq!(status.phase, "failed");
+            assert_eq!(status.message, format!("Native session panicked: {expected}"));
+        }
+    }
+
     #[test]
     fn detach_during_boot_releases_view_without_waiting_for_vm_or_resetting_frames() {
         let drops = Arc::new(AtomicUsize::new(0));
@@ -771,5 +1076,92 @@ mod lifecycle_tests {
         assert_eq!(m.surface_in_use, Some(5));
         assert!(m.surface_request.is_none());
         assert_eq!(m.down, 3);
+    }
+}
+
+/// The window state one worker tick publishes to [`crysirror_runtime`]'s host.
+///
+/// `fullscreen` stays absent until the platform reports one: an unreported
+/// state is never read as windowed and never as fullscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowObservation {
+    pub focused: Option<bool>,
+    pub minimized: Option<bool>,
+    pub fullscreen: Option<bool>,
+}
+
+fn window_observation(m: &Mailbox, attached: bool) -> WindowObservation {
+    WindowObservation {
+        focused: Some(!m.paused && attached),
+        minimized: Some(m.paused),
+        fullscreen: m.fullscreen,
+    }
+}
+
+#[cfg(test)]
+mod window_observation_tests {
+    use super::*;
+
+    fn mailbox(paused: bool, fullscreen: Option<bool>) -> Mailbox {
+        Mailbox {
+            menus: Default::default(),
+            size: [1280, 720],
+            pointer: [0.; 2],
+            down: 0,
+            host_sources: None,
+            host_events: Vec::new(),
+            pressed: 0,
+            text_edits: Vec::new(),
+            input_requested: 0,
+            pointer_activity: 0,
+            paused,
+            fullscreen,
+            stop: false,
+            close: false,
+            status: Status {
+                phase: "running",
+                message: String::new(),
+                text_focused: false,
+                text_dropped: 0,
+                frames: 0,
+                attached: true,
+                surface_generation: 1,
+                translation: None,
+            },
+            surface_request: None,
+            surface_revision: 1,
+            surface_in_use: None,
+            worker_done: false,
+        }
+    }
+
+    /// The projection the worker writes into `SharedHost.window_fullscreen`.
+    #[test]
+    fn fullscreen_observation_reaches_host_services() {
+        let observed = window_observation(&mailbox(false, Some(true)), true);
+        assert_eq!(observed.fullscreen, Some(true));
+        let windowed = window_observation(&mailbox(false, Some(false)), true);
+        assert_eq!(windowed.fullscreen, Some(false));
+        assert_eq!(observed.focused, Some(true));
+        assert_eq!(observed.minimized, Some(false));
+    }
+
+    /// A platform that never reports a mode must not read as windowed.
+    #[test]
+    fn fullscreen_observation_absent_never_reads_as_windowed() {
+        let observed = window_observation(&mailbox(false, None), true);
+        assert_eq!(observed.fullscreen, None);
+    }
+
+    /// The same mailbox projects the same observation on every tick.
+    #[test]
+    fn window_observation_repeat_is_stable() {
+        let m = mailbox(true, Some(false));
+        let first = window_observation(&m, false);
+        let second = window_observation(&m, false);
+        assert_eq!(first, second);
+        assert_eq!(first.fullscreen, Some(false));
+        assert_eq!(first.focused, Some(false));
+        assert_eq!(first.minimized, Some(true));
     }
 }

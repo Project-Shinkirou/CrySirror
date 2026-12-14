@@ -94,6 +94,37 @@ pub struct PhysicsWorld {
     events: VecDeque<PhysicsEvent>,
     pairs: HashMap<(ColliderHandle, ColliderHandle), bool>,
     stats: PhysicsStats,
+    /// Collider tags and the tag pairs whose contacts and triggers are ignored.
+    tags: HashMap<ColliderHandle, u32>,
+    ignored: HashSet<(u32, u32)>,
+}
+
+fn tag_pair(a: u32, b: u32) -> (u32, u32) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Contact and intersection filter for explicitly ignored collider pairs.
+struct PairFilter<'a> {
+    tags: &'a HashMap<ColliderHandle, u32>,
+    ignored: &'a HashSet<(u32, u32)>,
+}
+
+impl PairFilter<'_> {
+    fn allowed(&self, a: ColliderHandle, b: ColliderHandle) -> bool {
+        match (self.tags.get(&a), self.tags.get(&b)) {
+            (Some(&x), Some(&y)) if x != 0 && y != 0 => !self.ignored.contains(&tag_pair(x, y)),
+            _ => true,
+        }
+    }
+}
+
+impl PhysicsHooks for PairFilter<'_> {
+    fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
+        self.allowed(context.collider1, context.collider2).then_some(SolverFlags::COMPUTE_IMPULSES)
+    }
+    fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
+        self.allowed(context.collider1, context.collider2)
+    }
 }
 pub(crate) fn groups(g: CollisionGroups) -> InteractionGroups {
     InteractionGroups::new(
@@ -146,9 +177,17 @@ fn validate_body(desc: &BodyDesc, colliders: &[ColliderDesc]) -> Result<()> {
     if let Some(m) = desc.mass {
         ensure!(m.is_finite() && m > 0., "mass must be positive");
     }
+    if let Some(o) = &desc.mass_override {
+        ensure!(desc.mass.is_some(), "a mass override needs an explicit mass");
+        ensure!(
+            o.center.is_none_or(|c| c.is_finite())
+                && o.inertia.is_none_or(|(i, r)| i.is_finite() && i.min_element() >= 0. && r.is_finite() && r.length() > 0.),
+            "invalid mass override"
+        );
+    }
     ensure!(
-        !colliders.is_empty() && colliders.len() <= 256,
-        "body collider count outside 1..256"
+        (desc.mass.is_some() || !colliders.is_empty()) && colliders.len() <= 256,
+        "body needs an explicit mass or a collider and supports at most 256 colliders"
     );
     for c in colliders {
         validate_pose(c.local_pose)?;
@@ -233,6 +272,8 @@ impl PhysicsWorld {
             },
             events: VecDeque::new(),
             pairs: HashMap::new(),
+            tags: HashMap::new(),
+            ignored: HashSet::new(),
             stats: PhysicsStats::default(),
             config,
         })
@@ -318,13 +359,13 @@ impl PhysicsWorld {
             .map(|(shape, c)| shape.mass_properties(c.density).mass())
             .collect::<Vec<_>>();
         let sum: f32 = weights.iter().sum();
-        if desc.kind == BodyKind::Dynamic {
+        if desc.kind == BodyKind::Dynamic && !colliders.is_empty() {
             ensure!(
                 sum.is_finite() && sum > 0.,
                 "dynamic body needs nonzero finite collider mass"
             );
         }
-        let masses = desc.mass.map(|mass| {
+        let masses = desc.mass.filter(|_| !colliders.is_empty()).map(|mass| {
             if sum > 0. {
                 weights.iter().map(|w| w / sum * mass).collect::<Vec<_>>()
             } else {
@@ -455,6 +496,7 @@ impl PhysicsWorld {
             }
         }
         let old_colliders = self.entries[&handle].colliders.clone();
+        let old_colliders_were_empty = old_colliders.is_empty();
         if old_colliders.len() != colliders.len() {
             for h in old_colliders {
                 self.remove_collider(h);
@@ -474,6 +516,7 @@ impl PhysicsWorld {
                     .density(c.density)
                     .enabled(c.enabled)
                     .collision_groups(groups(c.groups))
+                    .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR)
                     .active_events(
                         ActiveEvents::COLLISION_EVENTS
                             | if c.contact_force_threshold.is_some() {
@@ -492,6 +535,9 @@ impl PhysicsWorld {
                     .colliders
                     .insert_with_parent(builder, handle, &mut self.bodies);
                 self.collider_owner.insert(h, (handle, i as u32));
+                if c.tag != 0 {
+                    self.tags.insert(h, c.tag);
+                }
                 self.dirty.insert(h);
                 created.push(h);
                 self.stats.colliders_created += 1;
@@ -542,10 +588,40 @@ impl PhysicsWorld {
                 self.stats.collider_updates += 1;
             }
         }
+        let overridden = desc.mass_override.is_some() || existing.is_some_and(|h| self.entries.get(&h).is_some_and(|e| e.desc.mass_override.is_some()));
+        if colliders.is_empty() || existing.is_some() && old_colliders_were_empty || overridden {
+            let mass = if colliders.is_empty() { desc.mass.unwrap() } else { 0. };
+            // A freely moving, explicitly massed body has a unit local inertia
+            // tensor before any collider supplies mass properties.
+            let inertia = if colliders.is_empty() { 1. } else { 0. };
+            self.bodies[handle].set_additional_mass_properties(
+                MassProperties::new(Point::origin(), mass, Vector::repeat(inertia)),
+                true,
+            );
+        }
         self.bodies
             .get_mut(handle)
             .unwrap()
             .recompute_mass_properties_from_colliders(&self.colliders);
+        if let Some(o) = desc.mass_override {
+            // The colliders keep their shapes but carry no mass; the whole
+            // mass sits in the override's frame.
+            let implied = self.bodies[handle].mass_properties().local_mprops;
+            let center = o.center.map_or(implied.local_com, |c| point(c));
+            let (inertia, rotation) = match o.inertia {
+                Some((i, r)) => (Vector::new(i.x, i.y, i.z), rapier3d::na::UnitQuaternion::from_quaternion(rapier3d::na::Quaternion::new(r.w, r.x, r.y, r.z))),
+                None => (implied.principal_inertia(), implied.principal_inertia_local_frame),
+            };
+            let entry_colliders = self.entries.get(&handle).map(|e| e.colliders.clone()).unwrap_or_default();
+            for c in entry_colliders {
+                if let Some(col) = self.colliders.get_mut(c) {
+                    col.set_mass(0.);
+                }
+            }
+            let body = self.bodies.get_mut(handle).unwrap();
+            body.set_additional_mass_properties(MassProperties::with_principal_inertia_frame(center, desc.mass.unwrap(), inertia, rotation), true);
+            body.recompute_mass_properties_from_colliders(&self.colliders);
+        }
         if desc.kind == BodyKind::Dynamic {
             self.dynamic.insert(handle);
         } else {
@@ -572,6 +648,7 @@ impl PhysicsWorld {
     }
     fn remove_collider(&mut self, h: ColliderHandle) {
         self.pending_changes = true;
+        self.tags.remove(&h);
         let affected = self
             .pairs
             .keys()
@@ -668,6 +745,57 @@ impl PhysicsWorld {
         self.bodies[h].set_angvel(vector(angular), wake);
         Ok(())
     }
+    /// World-space linear velocity of a point, including rotation about the mass center.
+    pub fn point_velocity(&self, h: BodyHandle, world_point: Vec3) -> Result<Vec3> {
+        ensure!(world_point.is_finite(), "invalid velocity sample point");
+        Ok(vec3(self.bodies[self.native_handle(h)?].velocity_at_point(&point(world_point))))
+    }
+
+    pub fn center_of_mass(&self, h: BodyHandle) -> Result<Vec3> {
+        Ok(vec3(self.bodies[self.native_handle(h)?].center_of_mass().coords))
+    }
+
+    /// Total volume of the body's colliders (their mass at density 1).
+    pub fn collider_volume(&self, h: BodyHandle) -> Result<f32> {
+        let handle = self.native_handle(h)?;
+        Ok(self.entries.get(&handle).map_or(0., |e| e.colliders.iter().filter_map(|c| self.colliders.get(*c)).map(|c| c.shape().mass_properties(1.).mass()).sum()))
+    }
+
+    /// The body's effective local mass properties (overridden or implied
+    /// by its colliders).
+    pub fn local_mass(&self, h: BodyHandle) -> Result<LocalMass> {
+        let m = self.bodies[self.native_handle(h)?].mass_properties().local_mprops;
+        let r = m.principal_inertia_local_frame;
+        let i = m.principal_inertia();
+        Ok(LocalMass {
+            mass: m.mass(),
+            center: vec3(m.local_com.coords),
+            inertia: Vec3::new(i.x, i.y, i.z),
+            inertia_rotation: glam::Quat::from_xyzw(r.i, r.j, r.k, r.w),
+        })
+    }
+
+    /// Projects to the closest individual collider AABB. A body without
+    /// shapes projects to its mass center. Distances are squared world units.
+    pub fn closest_collider_bounds(&self, h: BodyHandle, p: Vec3) -> Result<(Vec3, f32)> {
+        ensure!(p.is_finite(), "invalid bounds projection point");
+        let body = &self.bodies[self.native_handle(h)?];
+        let mut best = None;
+        for handle in body.colliders() {
+            let c = &self.colliders[*handle];
+            if !c.is_enabled() { continue; }
+            let pose = body.position() * c.position_wrt_parent().unwrap();
+            let aabb = c.shape().compute_aabb(&pose);
+            let q = p.clamp(vec3(aabb.mins.coords), vec3(aabb.maxs.coords));
+            let d = q.distance_squared(p);
+            if best.is_none_or(|(_, old)| d < old) { best = Some((q, d)); }
+        }
+        Ok(best.unwrap_or_else(|| {
+            let center = vec3(body.center_of_mass().coords);
+            (center, p.distance_squared(center))
+        }))
+    }
+
     pub fn impulse(&mut self, h: BodyHandle, value: Vec3, point_at: Option<Vec3>) -> Result<()> {
         ensure!(
             value.is_finite() && point_at.is_none_or(Vec3::is_finite),
@@ -738,6 +866,19 @@ impl PhysicsWorld {
             .update_incremental(&self.colliders, &modified, &self.removed, true);
         self.removed.clear();
         self.stats.query_updates += 1;
+    }
+    /// Ignore (or restore) contacts and triggers between two tagged colliders.
+    pub fn set_pair_ignored(&mut self, a: u32, b: u32, ignore: bool) {
+        let pair = tag_pair(a, b);
+        let changed = if ignore { self.ignored.insert(pair) } else { self.ignored.remove(&pair) };
+        if changed {
+            self.pending_changes = true;
+            let affected: Vec<ColliderHandle> = self.tags.iter().filter(|(_, t)| **t == a || **t == b).map(|(h, _)| *h).collect();
+            self.dirty.extend(affected);
+        }
+    }
+    pub fn pair_ignored(&self, a: u32, b: u32) -> bool {
+        self.ignored.contains(&tag_pair(a, b))
     }
     pub fn step_fixed(&mut self, dt: f32) -> Result<StepReport> {
         ensure!(
@@ -812,7 +953,7 @@ impl PhysicsWorld {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.queries),
-            &(),
+            &PairFilter { tags: &self.tags, ignored: &self.ignored },
             &self.collector,
         );
         self.pending_changes = false;

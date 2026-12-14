@@ -1,5 +1,230 @@
 # API change log
 
+## `081a2246f184bfeb` (2026-12-13) — Authored scene lighting and particle stages
+
+Regenerated from the current workspace (previous fingerprint:
+`81d6303f60b434a7`). `Environment` adds opt-in screen lighting, depth of
+field, local material lighting and authored particle/fog options.
+`Fog.texture_modulation` and `Material.shadow_only` are optional/defaulted.
+`ShaderEffect` adds `screen_local_diffuse`, `foreground_diffuse` and
+`placed_cube_blinn`. Rust constructors for the two slope effects now accept
+`slope_response: None` to retain the default path.
+
+`VfxEmitterSpec` adds `draw_stage` and optional `root_priority`;
+`VfxInitSpec` adds optional `volume_motion`. Exhaustive Rust
+`VfxSpawnShape` matches now include `ScheduledBoxes`. Sprite
+`triplanar_coverage` uses `SpriteCoverage`. Rust struct literals should
+initialize new optional fields or use the corresponding defaults; review
+the generated reference for field and variant definitions.
+`AnimationLayer.joint_delta` is a nested opt-in field, defaults to false,
+and requires an adjacent absolute layer with matching source and fade.
+
+## `81d6303f60b434a7` (2026-12-10) — Cubism blends, puppet layers and screen colours
+
+`PartBlend::Cubism { color, alpha }` adds the Cubism 5.3 shader blends
+(reference: `crysirror_puppet::cubism_blend`). Not in this reference but in
+the same change: `PuppetFrame::layers` (offscreen layers addressed by
+texture slots past `textures`) and `FramePart::screen` (per-vertex screen
+colour); both default to empty and are omitted from JSON when empty, so
+existing serialized frames keep their meaning. Rust callers writing these
+structs as full literals add `layers: Vec::new()` / `screen: Vec::new()`;
+exhaustive `PartBlend` matches add the new arm (CPU snapshots composite it,
+bakes reject layers and screen colours). This generation also picks up
+World's `set_diffuse_probe`/`diffuse_probe` and material fields already in
+the tree (`baked_vertex_irradiance` options, `directional_probe_blinn`,
+`window_glass`). The previous generated fingerprint was `1616078e5038292c`.
+
+## `1616078e5038292c` (2026-12-10) — Working-tree World and material fields
+
+Regenerated after the Live2D work, which adds no engine API (the
+`crysirror-puppet-live2d` crate is not part of this reference). The change
+comes from World commands and drawable/material fields already in the tree
+(`set_planar_reflection`, `set_drawable_uv_mask`, `set_projected_normals`,
+`planar_reflection`, `drawable_uv_mask`, `projected_normals`,
+`indirect_light_scale`, `uv_mask_diffuse`, `actor_contact_frost`,
+`planar_water`). The previous generated fingerprint was `e4d3e2495f45bddd`.
+
+## `e4d3e2495f45bddd` (2026-12-10) — Media playback rate, mipmapped backdrops
+
+`MediaRequest::SetRate { id, rate, preserve_pitch }` scales a media clock
+(sound time-stretched or resampled), and `Paint::Backdrop` gains the optional
+`mip_canvas` (a mip chain over a canvas, for WebGL `generateMipmap` reads).
+This generation also picks up the World `set_node_pose` command already in
+the tree. The previous generated fingerprint was `34529f5ac7df55b3`.
+
+## `34529f5ac7df55b3` (2026-12-10) — BGI high-DPI text setting
+
+BGI accepts the optional boolean `hidpi_text` (default false). This generation
+also picks up the existing material flags `leaf_blinn`, `hair_strands`,
+`masked_local_gloss` and `authored_eye_reflection`. The previous generated
+fingerprint was `62086bc51af8e389`.
+
+## `62086bc51af8e389` — ByteLeadProfile usage description
+
+The reference generator includes `used_by` in its fingerprint. Updating the
+description of `ByteLeadProfile` changes the fingerprint from `17793302d57a54b4`.
+
+## `17793302d57a54b4` (2026-12-10) — Italic positioned glyphs
+
+`PositionedGlyphStyle.italic` (default false) draws a synthetic oblique of
+the glyph face about its baseline with slope `layer::ITALIC_SLOPE` (tan 12°);
+`crysirror_text::glyph_coverage::oblique_rgba` is the shared transform.
+Serialized runs are unchanged. Rust callers constructing the style with a
+struct literal must supply the field (or use `..Default::default()`). The
+previous fingerprint was `4648f72fbdbe3752`.
+
+## `4648f72fbdbe3752` (2026-12-09) — Puppet clipping and destination color
+
+Existing serialized rigs and frames default to linear-light composition and
+binary stencil clipping. Set `stored_rgb` for encoded-color filtering and
+composition or `coverage_masks` for fractional mask coverage. Rust callers
+constructing rigs or frames with struct literals must supply both fields.
+
+`PartBlend` adds `darken`, `color_dodge`, `overlay`, `hard_light` and
+`{"pixelate":{"columns":52}}`. Pixelation uses a positive target-wide column
+count. Destination reads preserve canvas alpha. The Scene stored-byte mode
+`alpha_over255` uses normalized tint and accumulates source-over alpha.
+Exhaustive Rust matches must cover the new blend variants. The previous
+upstream fingerprint was `92a7e24ac30ec7f4`.
+
+## `92a7e24ac30ec7f4` (2026-12-08) — Projected mesh programs and the opaque blend
+
+`projected_mesh::Part.program` (`MeshProgram { glsl, varyings, params,
+images }`) draws a part through a GLSL ES fragment program translated by
+`crysirror_shaders::glsl_filter::translate_mesh`: texture reads and output
+are straight gamma-encoded colour, the layer tint multiplies the result,
+and the program's own `discard` applies. `Vertex.varyings` carries one vec4
+per name in `MeshProgram::varyings` (at most ten), interpolated
+perspective-correctly and through clipping; `MeshImage { asset, linear,
+repeat }` gives each declared sampler (at most eight) its image (None:
+opaque white) and sampler state. Validation rejects a varying count that
+differs from the program's, a stored-byte blend on a program part, and
+mutable image dependencies. The wgpu renderer fails the frame for a
+program that does not translate; clients translate before submitting.
+Parts without a program keep their meaning. `Blend::Opaque` replaces the
+colour and keeps the larger alpha (Effekseer's Opacity mode on WebGL).
+Exhaustive Rust matches on `Blend` and struct literals of `Vertex` and
+`Part` need the new variant and fields. Layer programs (`LayerProgram`)
+now bind up to seven further images in group 3 (bindings 1..14); their
+contract is unchanged. Rust-only: `layer_presenter::Draw.extra` publishes
+further images that program images name as `$image:<bitmap>`. The console
+GXM and deko3d backends have no runtime program compilation. The prior
+fingerprint was `3b6e0a665128002f`.
+
+Addition under the same fingerprint: `Part.depth_test`/`depth_write`
+(default false) test a program part against the frame's layer depth
+buffer (`LessEqual` on the projected depth, cleared at the start of each
+frame, written only by tested parts); parts drawn into owned render targets
+are not tested. Validation rejects the flags on a part without a program.
+Struct literals of `Part` need the fields.
+
+## `3b6e0a665128002f` (2026-12-08) — Layer fragment programs and destination-out
+
+`LayerFilter.program` (`LayerProgram { glsl, params, images, nearest }`)
+draws a layer through a WebGL filter fragment shader translated by
+`crysirror_shaders::glsl_filter`: the layer image is the program's first
+sampler, `params` is its std140 parameter block as 32-bit words and
+`images` supplies up to three further samplers. A program replaces every
+other filter stage; validation rejects a program combined with them. The
+renderer fails the frame for a program that does not translate. The console
+GXM and deko3d backends have no runtime program compilation.
+`Blend::DestinationOut` keeps the destination outside the source alpha,
+D·(1 - Sa), for erasing shapes inside an isolated target. Existing filters
+and blends keep their meaning; exhaustive Rust matches on `Blend` and
+struct literals of `LayerFilter` need the new variant and field. The prior
+fingerprint was `ca0ab19f25b7d9e8`.
+
+Behaviour addition under the same fingerprint: `set_output` accepts
+`projected_mesh` layers, which the wgpu renderer rasterizes into the owned
+target with that target's canvas, mask viewport and blend origin (used by
+RPG Maker MZ's Effekseer animations inside filtered containers). Layers
+accepted before keep their routing.
+
+## `ca0ab19f25b7d9e8` (2026-12-08) — Writable PCM ring channels
+
+`AudioRequest::PlayPcmRing { channel, rate, frames, start_frame, parameters }`
+plays a ring of stereo frames from `start_frame` (wrapping when
+`parameters.looping`, else ending at the ring's end) through synchronous
+submission. `AudioRequest::PcmRingWrite { channel, offset, frames }`
+overwrites ring frames from `offset`, wrapping, while the voice plays; it
+fails for a channel without a ring, an offset outside the ring, more frames
+than the ring holds or non-finite samples. Stop removes the ring. Existing
+requests keep their meaning; exhaustive Rust matches on `AudioRequest` need
+the two new arms. The prior fingerprint was `43e0debf1064e004`.
+
+## `43e0debf1064e004` (2026-12-08) — Live MIDI audio channels
+
+`AudioRequest::PlayMidiStream { channel, parameters }` opens a live General
+MIDI synthesizer on a channel through worker preparation (`begin_audio`); it
+loads the client's GM SoundFont (`__midi/GeneralMidi.sf2`, desktop
+`CRYSIRROR_MIDI_SOUNDFONT`). `AudioRequest::MidiMessages { channel, messages }`
+queues raw MIDI messages (channel voice messages with running status,
+GM/GS/XG reset and universal master-volume system exclusive) that the voice
+applies before its next rendered block; messages sent while preparation is
+pending are kept. Synchronous `submit_audio` rejects `PlayMidiStream`, and
+`MidiMessages` without a live channel fails. Existing requests keep their
+meaning; exhaustive Rust matches on `AudioRequest` need the two new arms.
+The prior fingerprint was `9f3f1a7b875494e5`.
+
+## `9f3f1a7b875494e5` (2026-12-06) — CPU particle lifetime curves
+
+Compared with `dce9d770e7b5d7d9`, the CPU emitter accepts age-dependent velocity, acceleration and billboard angular velocity, tint relative to birth color, and scale relative to birth size. The wire format accepts constant or keyed scalar tracks and a second track for per-particle random ranges. Existing module and field names retain their meaning. The GPU profile rejects the new modules at validation.
+
+## `dce9d770e7b5d7d9` (2026-12-05) — Integrated CMVS/CVNS configuration and emitter fields
+
+The `cmvs` adapter configuration exposes `root`, `profile`, `encoding`,
+`default_font`, `font_file`, `font_face_index`, `screen` and `remote`.
+For an existing project with the previous CMVS configuration, use game
+directory detection to generate the integrated adapter configuration.
+
+The regenerated reference also includes the existing `VfxEmitterSpec.explicit`
+and `VfxEmitterSpec.emitted` fields from main.
+
+The previous mainline fingerprint was `253592fcb03fdc4c`. The CMVS branch recorded
+its adapter schema under `61ea933cac9a7648` before merging main.
+
+## `253592fcb03fdc4c` (2026-12-04) — Shadow casting modes, program skinning and shadow mask
+
+* `EntitySpec.shadow_casting` (`ShadowCasting::on` default, `off`, `only`;
+  scripts: `shadowCasting`): whether an entity's geometry is drawn for
+  cameras and probe captures, into shadow maps, or both. `PbrInstance`
+  carries it.
+* `ProgramPackage.skin` (`ProgramSkin`: deformed position/normal/tangent
+  streams, joint and weight ranges, blend-shape delta ranges of
+  `MORPH_DELTA_BYTES` records) and `ProgramSpec.skin` (`SkinPose`: joint
+  palette and active blend-shape weights): blend shapes then linear blend
+  skinning before the vertex stage.
+* `SceneTexture::shadow_mask`: the sun shadow visibility of the opaque
+  depth, bound for every program draw. `SceneTexture::reversed_depth` is now
+  stored bottom row first, as `shadow_mask` is.
+
+New fields default to the previous behaviour. Rust struct literals need
+`shadow_casting` (`EntitySpec`, `PbrInstance`), `skin: None`
+(`ProgramPackage`, `ProgramSpec`); exhaustive matches on `SceneTexture` need
+the new arm. The prior fingerprint was `9b88c25315803508`.
+
+## `9b88c25315803508` (2026-12-04) — Program draws, particle ranges and delays
+
+* `Geometry::Program` (`crysirror_scene::program::ProgramSpec`) and the
+  world command `set_program`: an entity drawn by client shader programs
+  (WGSL vertex/fragment pair, vertex streams and bind layouts in a GLB
+  program package; per-entity constants, textures, samplers, raster state
+  and a render queue). Queue ≤ 2500 draws in the opaque stage and writes the
+  prepass depth; later queues draw after it in queue order.
+* `TextureData.scene` (`SceneTexture::color`, `reversed_depth`): draws after
+  the opaque stage may sample the opaque colour or the opaque depth stored
+  reversed (near 1). `TextureData.bottom_up` stores an image bottom row
+  first. `encode_texture`/`decode_texture`: an encoded image as a program
+  texture asset (generated GLB).
+* `VfxInitSpec.color_max`, `size_max`, `radial`; `VfxSpawnSpec.delay`;
+  update modules `velocity` and `limit_speed` (CPU target only).
+
+New fields default to the previous behaviour. Rust struct literals need
+`scene: None, bottom_up: false` (`TextureData`), `delay` (`VfxSpawnSpec`)
+and the `VfxInitSpec` fields; exhaustive matches on `Geometry`,
+`PbrDrawable` and `VfxModule` need the new arms. The prior fingerprint was
+`7fd94ad2ac7009e1`.
+
 ## `7fd94ad2ac7009e1` (2026-12-02) — World lines, orthographic cameras, material effects, distance laws
 
 * `Geometry::lines` (`positions`, `colors`, `overlay`): unlit one-pixel line

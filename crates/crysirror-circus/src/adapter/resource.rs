@@ -2,37 +2,40 @@
 use super::*;
 use crate::machine::resource_ops::{ResourceReply, ResourceRequest};
 use crate::machine::text_ops::TextRequest;
-// These offsets describe one reviewed native PE layout. Other installations
-// may package the same game data without exposing the native metadata tables.
-pub(super) fn read_native_metadata<T: Default>(
-    storage: &dyn ClientStorage,
-    read: impl FnOnce(&crysirror_resource::pe::PeData<'_>) -> Result<T>,
-) -> Result<T> {
-    const BUILD_SHA: &str = "178ee9a5e34356b11942213e2e32a34afe4933c90d563bf5a3d6402250f54ab7";
-    let candidates: Vec<_> = storage.list(Mount::Asset, "")?.into_iter()
-        .filter(|name| name.to_ascii_lowercase().ends_with(".exe")).collect();
-    ensure!(candidates.len() <= 32, "Circus native metadata executable candidate limit");
-    let mut remaining = crysirror_resource::pe::MAX_PE_BYTES as u64;
-    for name in candidates {
+pub(super) fn load_resource_metadata(storage: &dyn ClientStorage, native_profile: Option<crate::Profile>) -> Result<Vec<(String, String)>> {
+    let mut budget = crysirror_resource::pe::MAX_PE_BYTES as u64;
+    let names = storage
+        .list(Mount::Asset, "")?
+        .into_iter()
+        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
+        .collect::<Vec<_>>();
+    ensure!(
+        names.len() <= 32,
+        "Circus resource metadata candidate budget"
+    );
+    for name in names {
         let path = VfsPath::new(Mount::Asset, &name)?;
-        let Some(metadata) = storage.metadata(Mount::Asset, path.relative())? else { continue };
-        let Some(size) = metadata.size.filter(|size| *size <= remaining) else { continue };
+        let metadata = storage
+            .metadata(Mount::Asset, path.relative())?
+            .context("Circus resource metadata source")?;
         if metadata.is_directory {
             continue;
         }
-        remaining -= size;
-        let data = crysirror_resource::read_all(storage.open_read(&path)?.as_ref(), size)?;
-        let Ok(pe) = crysirror_resource::pe::PeData::parse(&data) else { continue };
-        let digest: String = pe.sha256().iter().map(|byte| format!("{byte:02x}")).collect();
-        if digest == BUILD_SHA {
-            return read(&pe);
+        let size = metadata.size.context("Circus resource metadata extent")?;
+        ensure!(size <= budget, "Circus resource metadata budget");
+        budget -= size;
+        let bytes = crysirror_resource::read_all(storage.open_read(&path)?.as_ref(), size)?;
+        let Ok(pe) = crysirror_resource::pe::PeData::parse(&bytes) else {
+            continue;
+        };
+        let digest = pe
+            .sha256()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>();
+        if digest != "178ee9a5e34356b11942213e2e32a34afe4933c90d563bf5a3d6402250f54ab7" {
+            continue;
         }
-    }
-    Ok(T::default())
-}
-
-pub(super) fn load_resource_metadata(storage: &dyn ClientStorage) -> Result<Vec<(String, String)>> {
-    read_native_metadata(storage, |pe| {
         let string = |address: u64| -> Result<String> {
             let mut bytes = Vec::new();
             for i in 0..260 {
@@ -58,7 +61,19 @@ pub(super) fn load_resource_metadata(storage: &dyn ClientStorage) -> Result<Vec<
             mappings.push((string(u64::from(prefix))?, string(u64::from(overlay))?));
         }
         bail!("Circus BG overlay mapping terminator")
-    })
+    }
+    if matches!(
+        native_profile,
+        Some(
+            crate::Profile::Dc4
+                | crate::Profile::Adv32A9f9a
+                | crate::Profile::Adv32A6b9
+                | crate::Profile::Adv32A9e97
+        )
+    ) {
+        return Ok(Vec::new());
+    }
+    bail!("Circus resource publication requires pinned native BG metadata")
 }
 impl Bridge<'_> {
     pub(super) fn native_resource(

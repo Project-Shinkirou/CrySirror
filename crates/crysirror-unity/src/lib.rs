@@ -19,6 +19,7 @@ pub mod bundle;
 pub mod events;
 pub mod classes;
 pub mod gltf;
+pub mod humanoid;
 pub mod managed;
 #[cfg(feature = "managed-runtime")]
 pub mod managed_runtime;
@@ -33,6 +34,10 @@ pub use crysirror_il2cpp::domain as il2cpp_domain;
 #[cfg(feature = "player")]
 pub mod player_scene;
 #[cfg(feature = "player")]
+mod player_objects;
+#[cfg(feature = "player")]
+mod player_asset_bundle;
+#[cfg(feature = "player")]
 mod player_resources;
 #[cfg(feature = "player")]
 pub mod scene_utility;
@@ -41,6 +46,8 @@ pub mod player_settings;
 #[cfg(feature = "player")]
 pub mod graphics_settings;
 #[cfg(feature = "player")]
+mod player_prefs;
+#[cfg(feature = "player")]
 mod player_paths;
 #[cfg(feature = "player")]
 pub mod burst;
@@ -48,15 +55,19 @@ pub mod burst;
 mod player_init;
 #[cfg(feature = "player")]
 pub mod player;
+#[cfg(feature = "player")]
+pub(crate) mod native;
 pub mod memorypack;
 pub mod msgpack;
 pub mod managed_gen;
 pub mod particles;
+pub mod shader;
 pub mod reader;
 pub mod scene6;
 pub mod texture;
 pub mod timeline;
 pub mod typetree;
+pub mod layouts;
 pub mod ugui;
 pub mod unity6;
 pub mod navmesh;
@@ -118,6 +129,8 @@ pub struct SerializedFile {
     pub objects: Vec<ObjectInfo>,
     /// External file path names, in reference order (`file_id − 1`).
     pub externals: Vec<String>,
+    #[allow(dead_code)]
+    pub(crate) external_guids: Vec<[u8; 16]>,
     by_path: HashMap<i64, usize>,
     source: Arc<dyn AssetReader>,
 }
@@ -205,9 +218,10 @@ impl SerializedFile {
         }
         let externals_count = r.count(22)?;
         let mut externals = Vec::with_capacity(externals_count);
+        let mut external_guids = Vec::with_capacity(externals_count);
         for _ in 0..externals_count {
             let _asset_path = r.cstring()?;
-            r.take(16)?;
+            external_guids.push(r.take(16)?.try_into().unwrap());
             let _kind = r.i32()?;
             externals.push(r.cstring()?);
         }
@@ -219,7 +233,7 @@ impl SerializedFile {
                 ref_types.push(typetree::RefType { class, namespace, assembly, tree });
             }
         }
-        Ok(Self { unity_version, platform, format, types, ref_types, objects, externals, by_path, source })
+        Ok(Self { unity_version, platform, format, types, ref_types, objects, externals, external_guids, by_path, source })
     }
 
     fn open_9(source: Arc<dyn AssetReader>, length: u64, header: &[u8]) -> Result<Self> {
@@ -261,13 +275,14 @@ impl SerializedFile {
         }
         let externals_count = r.count(22)?;
         let mut externals = Vec::with_capacity(externals_count);
+        let mut external_guids = Vec::with_capacity(externals_count);
         for _ in 0..externals_count {
             let _asset_path = r.cstring()?;
-            r.take(16)?;
+            external_guids.push(r.take(16)?.try_into().unwrap());
             let _kind = r.i32()?;
             externals.push(r.cstring()?);
         }
-        Ok(Self { unity_version, platform, format: 9, types: Vec::new(), ref_types: Vec::new(), objects, externals, by_path, source })
+        Ok(Self { unity_version, platform, format: 9, types: Vec::new(), ref_types: Vec::new(), objects, externals, external_guids, by_path, source })
     }
 
     /// The type tree of an object (format ≥ 13 files with type trees).
@@ -329,17 +344,33 @@ impl SerializedFile {
 pub struct TreeRegistry {
     by_class: HashMap<i32, Arc<typetree::TypeTree>>,
     by_script: HashMap<[u8; 16], Arc<typetree::TypeTree>>,
+    /// Other distinct trees recorded for a script id (bundles built from
+    /// different revisions of the same script).
+    alternates: HashMap<[u8; 16], Vec<Arc<typetree::TypeTree>>>,
 }
 
 impl TreeRegistry {
+    #[cfg(feature="player")]
+    pub(crate) fn snapshot(&self)->Self{
+        Self{by_class:self.by_class.clone(),by_script:self.by_script.clone(),alternates:self.alternates.clone()}
+    }
     /// Record the trees of a file (the first tree of a key wins).
     pub fn add(&mut self, file: &SerializedFile) {
         for t in &file.types {
             let Some(tree) = &t.tree else { continue };
             match (t.class_id, t.script_id) {
-                (class_id::MONO_BEHAVIOUR, Some(id)) => {
-                    self.by_script.entry(id).or_insert_with(|| tree.clone());
-                }
+                (class_id::MONO_BEHAVIOUR, Some(id)) => match self.by_script.get(&id) {
+                    None => {
+                        self.by_script.insert(id, tree.clone());
+                    }
+                    Some(first) if first.nodes != tree.nodes => {
+                        let alt = self.alternates.entry(id).or_default();
+                        if alt.len() < 8 && !alt.iter().any(|t| t.nodes == tree.nodes) {
+                            alt.push(tree.clone());
+                        }
+                    }
+                    Some(_) => {}
+                },
                 (class_id::MONO_BEHAVIOUR, None) => {}
                 (c, _) => {
                     self.by_class.entry(c).or_insert_with(|| tree.clone());
@@ -355,9 +386,19 @@ impl TreeRegistry {
         self.by_class.get(&class).map(|t| t.as_ref())
     }
 
+    /// Alternative trees recorded for a script id.
+    pub fn alternates(&self, script: [u8; 16]) -> &[Arc<typetree::TypeTree>] {
+        self.alternates.get(&script).map_or(&[], Vec::as_slice)
+    }
+
     /// Every recorded tree.
     pub fn trees(&self) -> impl Iterator<Item = &typetree::TypeTree> {
         self.by_class.values().chain(self.by_script.values()).map(|t| t.as_ref())
+    }
+
+    /// Record a tree for a built-in class (first tree wins).
+    pub fn insert_class(&mut self, class: i32, tree: typetree::TypeTree) {
+        self.by_class.entry(class).or_insert_with(|| Arc::new(tree));
     }
 
     /// Record a tree for a MonoBehaviour script id.

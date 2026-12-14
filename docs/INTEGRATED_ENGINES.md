@@ -1,6 +1,6 @@
 # Integrated engines: versions, changes and rendering
 
-Use this page when updating Siglus, BGI, SoftPAL or RFVP. These engines keep
+Use this page when updating Siglus, BGI, SoftPAL, RFVP or CMVS. These engines keep
 their original runtimes inside workspace crates. CrySirror supplies the host.
 Import revisions below describe recorded source baselines, not the latest
 upstream release. Selected later imports are listed separately.
@@ -13,18 +13,19 @@ upstream release. Selected later imports are listed separately.
 | BGI | [UPSTREAM.md](../crates/crysirror-bgi-integrated/UPSTREAM.md) |
 | SoftPAL | [UPSTREAM.md](../crates/crysirror-softpal/UPSTREAM.md) |
 | RFVP | [UPSTREAM.md](../crates/crysirror-rfvp-integrated/UPSTREAM.md) |
+| CMVS / CVNS | [UPSTREAM.md](../crates/crysirror-cmvs-integrated/UPSTREAM.md) |
 
 
 | Engine | Upstream | Recorded base | Later selected imports | Source record |
 | --- | --- | --- | --- | --- |
-| Siglus | [siglus_rs](https://github.com/xmoezzz/siglus_rs) | [`bef39ea9`](https://github.com/xmoezzz/siglus_rs/commit/bef39ea90c745a4888a92a09d18be1eecfdd10ca) | Included in the recorded baseline | [SOURCE.json](../crates/crysirror-siglus-integrated/SOURCE.json) |
-| BGI | [ethornell-rs](https://github.com/xmoezzz/ethornell-rs) | [`0bc6d1c0`](https://github.com/xmoezzz/ethornell-rs/commit/0bc6d1c0d5b662acc9006be94896324600ad05f1) | Included in the recorded baseline | [SOURCE.json](../crates/crysirror-bgi-integrated/SOURCE.json) |
-| SoftPAL | [sena-rs](https://github.com/xmoezzz/sena-rs) | **Complete-runtime revision not recorded** | Vita driver: `7f633dbb89408297827d6c1857eb8e97dc363dff`. This is not a verified baseline for the complete runtime. | [Vita driver provenance](../crates/crysirror-softpal/native/vita/README.md) |
+| Siglus | [siglus_rs](https://github.com/xmoezzz/siglus_rs) | [`04deac34`](https://github.com/xmoezzz/siglus_rs/commit/04deac3433ded8b9847eb930cbdcf8249e2e39b5) | Included in the recorded baseline | [SOURCE.json](../crates/crysirror-siglus-integrated/SOURCE.json) |
+| BGI | [ethornell-rs](https://github.com/xmoezzz/ethornell-rs) | [`011a4495`](https://github.com/xmoezzz/ethornell-rs/commit/011a4495ec29a5bc140636baa724cf6ba7de5205) | Included in the recorded baseline | [SOURCE.json](../crates/crysirror-bgi-integrated/SOURCE.json) |
+| SoftPAL | [sena-rs](https://github.com/xmoezzz/sena-rs) | [`5ea58b0a`](https://github.com/xmoezzz/sena-rs/commit/5ea58b0a02bd591b0267c8b48b6969147c76ccd3) | [Vita driver provenance](../crates/crysirror-softpal/native/vita/README.md) | [SOURCE.json](../crates/crysirror-softpal/SOURCE.json) |
 | RFVP | [rfvp](https://github.com/xmoezzz/rfvp) | [`9f07adef`](https://github.com/xmoezzz/rfvp/commit/9f07adef2eb5d559777f9bf59a67b756875cb24f) | Network readers: `91ef488` | [SOURCE.json](../crates/crysirror-rfvp-native/SOURCE.json) |
+| CMVS / CVNS | [cmvs-rs](https://github.com/Shizuku-in/cmvs-rs) | [`4f893928`](https://github.com/Shizuku-in/cmvs-rs/commit/4f893928b0147a3424cccb299d87a56bfbf47a32) | Included in the recorded baseline | [SOURCE.json](../crates/crysirror-cmvs-native/SOURCE.json) |
 
-BGI's previous normalized source matched `0cfff1d2`; that revision is a merge
-base, not the recorded original import. SoftPAL needs a verified complete-runtime
-source revision before a reproducible upstream comparison can be made.
+The [December 12 update](validation/bgi-siglus-sync-2026-12-12.md) covers BGI and Siglus.
+Siglus, BGI and SoftPAL were synchronized together in the [December 10 update](validation/integrated-upstream-sync-2026-12-10.md).
 
 | Siglus console component | Recorded upstream revision | Record |
 | --- | --- | --- |
@@ -47,6 +48,7 @@ code paths, not performance results.
 | BGI | CPU composition through `snapshot::compose_runtime_frame` | Completed RGBA frame uploaded by the host | Connect the retained GPU renderer to the integrated host. |
 | SoftPAL | CPU composition through `rasterize_scene_rgba` | Completed RGBA frame uploaded by the host | Connect the retained GPU renderer to the integrated host. |
 | RFVP | CPU composition through `SoftRaster` | Completed RGBA frame uploaded by the host | Connect GPU composition to the integrated host. |
+| CMVS / CVNS | Original `cmvs-wgpu` WGSL shaders on the GPU (CPU fallback when headless without GPU adapter) | Full-frame GPU readback to RGBA, then host texture upload | Remove the full-frame CPU round trip. |
 
 Siglus on Switch/Vita has a separate console session. It calls the native
 deko3d/GXM renderer directly, rather than the desktop readback adapter. The
@@ -87,7 +89,7 @@ Behavior evidence: [BGI update validation](validation/bgi-upstream-sync-2026-11-
 
 | Area | CrySirror change | Inspect when updating |
 | --- | --- | --- |
-| Source layout | Original asset, script and VM modules are internal workspace modules. The complete-runtime source pin is missing. | [Module exports](../crates/crysirror-softpal/src/lib.rs) |
+| Source layout | Original asset, script and VM modules are internal workspace modules. | [Module exports](../crates/crysirror-softpal/src/lib.rs) |
 | Lifecycle/input | A session worker owns PAL state and translates host input, window requests and aspect modes. | [Adapter](../crates/crysirror-softpal/src/adapter.rs) |
 | Graphics | The worker rasterizes `FrameScene` on the CPU before publishing RGBA. The wgpu backend remains in the source tree. | [Adapter](../crates/crysirror-softpal/src/adapter.rs), [retained GPU backend](../crates/crysirror-softpal/src/native_vm/renderer/wgpu_backend.rs) |
 | Audio | Native mixing publishes PCM through the host backend instead of opening its own output device. | [Audio backend](../crates/crysirror-softpal/src/native_vm/audio/host_backend.rs) |
@@ -106,6 +108,19 @@ Network evidence for all four engines: [integrated network validation](validatio
 | Audio/movies | Native mixing produces 48 kHz stereo PCM. Shared streaming codecs decode audio, and native BIN/loose readers feed host movie decoding. | [Audio bridge](../crates/crysirror-rfvp-integrated/src/audio.rs), [adapter](../crates/crysirror-rfvp-integrated/src/lib.rs) |
 | Files/saves | Scoped read-at resources and optional network access. Native slots use the local `rfvp/` save namespace. Framework snapshots are rejected. | [Configuration and storage](../crates/crysirror-rfvp-integrated/src/lib.rs) |
 | Console output | Optional Vita GXM and Switch software-framebuffer modules remain separate from the default desktop worker. The latter is CPU rendering. | [Platform contracts](../crates/crysirror-rfvp-integrated/README.md) |
+
+## CMVS / CVNS: changes made during integration
+
+| Area | CrySirror change | Inspect when updating |
+| --- | --- | --- |
+| Source layout | Upstream `cmvs-core`, `cmvs-font`, `cmvs-audio` (mixer-only), `cmvs-video`, `cmvs-wgpu` (`wgpu-renderer` feature), portable `cmvs-host`, and portable `cmvs-console` modules are maintained in `crysirror-cmvs-native` (MIT OR Apache-2.0); `crysirror-cmvs-integrated` supplies the CrySirror host adapter and console sessions. `crysirror-cmvs` remains preserved and inactive. | [Native source record](../crates/crysirror-cmvs-native/SOURCE.json), [adapter](../crates/crysirror-cmvs-integrated/src/adapter.rs) |
+| Lifecycle/input | One session worker drives `HostSession` and translates CrySirror `InputFrame` (0x140056780 key codes), focus, window title, and custom cursors. | [Adapter](../crates/crysirror-cmvs-integrated/src/adapter.rs), [input mapping](../crates/crysirror-cmvs-integrated/src/input.rs) |
+| Graphics | Desktop renders offscreen via `cmvs-wgpu` and reads back logical RGBA8 frames (CPU raster fallback when no GPU adapter exists). Console sessions drive native Switch `deko3d` and Vita `GXM` compositors directly. | [Adapter](../crates/crysirror-cmvs-integrated/src/adapter.rs), [console](../crates/crysirror-cmvs-integrated/src/console.rs) |
+| Audio | Pull-only `NativeAudio::pull_with_fs` (no OS playback device) submits 48 kHz stereo PCM through `host.submit_pcm` (desktop) and `pull_pcm` (Switch/Vita). Movie audio reads through `HostFs`. | [Native audio](../crates/crysirror-cmvs-native/src/cmvs_audio/native.rs) |
+| Files/saves/network | `ClientStorageHostFs` maps read-only `/game` onto `Mount::Asset` (streaming local, NFS, and SMB archives with zero local staging) and writable `/save` onto `Mount::Save` (`cmvs/`). Framework snapshots are rejected. | [Storage](../crates/crysirror-cmvs-integrated/src/storage.rs), [detection](../crates/crysirror-launch/src/detect/cmvs.rs) |
+| Console output | Switch shares `gpu.c`'s `DkDevice` / `DkQueue` / `DkSwapchain` (`platform/switch/runtime/source/cmvs_gpu.c`, `cmvs_*.dksh` in romfs). Vita uses `native/vita/gpu.c` with offline `.gxp` shaders on `vita2d`'s GXM context. | [Console session](../crates/crysirror-cmvs-integrated/src/console.rs), [adapter README](../crates/crysirror-cmvs-integrated/README.md) |
+
+Behavior and build evidence: [CMVS integrated validation](validation/cmvs-integrated.md).
 
 ## Updating an integrated engine
 

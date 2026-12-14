@@ -1,6 +1,6 @@
 // Copyright (c) 2026 CrySirror contributors. MPL-2.0.
 //! Native HG3 frame selection and two-stage resource preparation. The optional
-//! GPL format plugin parses/decodes the container; shared Image workers own the
+//! HG3 format plugin decodes the container; shared Image workers own the
 //! immutable pixels. This module has no pixel codec, renderer or composition.
 //! Native FES completion remains the caller's responsibility after publication.
 // Native selection requests the shared HG3 decoder's `native` pixel profile:
@@ -427,18 +427,37 @@ impl Pending {
             .as_ref()
             .context("CatSystem2 image selection phase")?;
         if self.image_job.is_none() {
-            self.image_job = Some(if frame.raster {
-                self.images.begin_encoded(&frame.path,frame.bytes.clone())?
+            let begun = if frame.raster {
+                self.images.begin_encoded(&frame.path,frame.bytes.clone())
             }else{self.images.begin_process(
                 frame.input()?,
                 Arc::from(b"[]".as_slice()),
-            )?});
+            )};
+            match begun {
+                Ok(job) => self.image_job = Some(job),
+                Err(error) => {
+                    //An undecodable frame keeps the object without a surface,
+                    //the same empty outcome as an absent native file.
+                    log::warn!(
+                        "catsystem2: image '{}' unavailable, continuing without it: {error:#}",
+                        frame.path
+                    );
+                    self.outcome = Some(Outcome::MissingFile);
+                    return Ok(self.outcome.clone());
+                }
+            }
             return Ok(None);
         }
         match self.image_job.as_mut().unwrap().poll()? {
             ImageProcessState::Pending => Ok(None),
             ImageProcessState::Failed(error) => {
-                anyhow::bail!("CatSystem2 shared image worker: {error}")
+                log::warn!(
+                    "catsystem2: image '{}' unavailable, continuing without it: {error}",
+                    frame.path
+                );
+                self.image_job = None;
+                self.outcome = Some(Outcome::MissingFile);
+                Ok(self.outcome.clone())
             }
             ImageProcessState::Ready(image) => {
                 let mut geometry=frame.output_geometry()?;

@@ -121,6 +121,9 @@ pub fn bake(source: &mut dyn PuppetSource, options: &BakeOptions) -> Result<(Pup
     let mut all_frames: Vec<&PuppetFrame> = vec![&base];
     all_frames.extend(samples.iter().flat_map(|(_, f)| f.iter().map(|(_, fr)| fr)));
     for frame in &all_frames {
+        // A rig has neither offscreen layers nor screen colours.
+        ensure!(frame.layers.is_empty(), "baking does not support offscreen layers");
+        ensure!(frame.parts.iter().all(|p| p.screen.is_empty()), "baking does not support screen colours");
         for (i, fp) in frame.parts.iter().enumerate() {
             if parts.iter().any(|p| p.id == fp.id) {
                 continue;
@@ -272,6 +275,8 @@ pub fn bake(source: &mut dyn PuppetSource, options: &BakeOptions) -> Result<(Pup
         format: FORMAT.into(),
         version: VERSION,
         size: source.size(),
+        stored_rgb: base.stored_rgb,
+        coverage_masks: base.coverage_masks,
         textures: textures.iter().map(|t| t.file.clone()).collect(),
         parameters: params.iter().map(|p| Parameter { id: p.id.clone(), min: p.min, max: p.max, default: p.default }).collect(),
         deformers: Vec::new(),

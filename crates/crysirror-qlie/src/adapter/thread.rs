@@ -87,32 +87,6 @@ pub(super) struct Callback {
     pub same_reader: bool,
 }
 impl Callback {
-    pub(super) fn for_button(object: &Object) -> Option<Self> {
-        if object.kind != "sbtn" {
-            return None;
-        }
-        let strings = object.properties.get("us")?;
-        let target = strings.get(2).map(Value::text).unwrap_or_default();
-        let same_reader = target.eq_ignore_ascii_case("self");
-        let file = if same_reader || target.is_empty() {
-            object
-                .properties
-                .get("callback_file")
-                .and_then(|values| values.first())
-                .map(Value::text)
-                .unwrap_or_default()
-        } else {
-            target
-        };
-        let callback = Self {
-            action: strings.first().map(Value::text).unwrap_or_default().to_ascii_lowercase(),
-            label: strings.get(1).map(Value::text).unwrap_or_default(),
-            file,
-            same_reader,
-        };
-        callback.has_entry().then_some(callback)
-    }
-
     pub(super) fn default_label(&self) -> Option<&'static str> {
         match self.action.as_str() {
             "config" => Some("@@!Config"),
@@ -145,10 +119,6 @@ impl Callback {
             _ => 0,
         }
     }
-    pub(super) fn is_engine_reset(&self) -> bool {
-        self.action == "engine_reset"
-    }
-
     pub(super) fn has_entry(&self) -> bool {
         !self.label.is_empty()
             || self.default_label().is_some()
@@ -305,20 +275,17 @@ impl QlieVm {
             scope_next: self.scope_next,
         };
         let resume = m.frame.pc;
-        // Same-reader callbacks can interrupt a query before its next
-        // instruction reads the calculator result. Keep that receipt while
-        // allowing input callbacks to deliver their button and wait results.
-        let mut results = m.capture_call_results();
-        if !callback.action.is_empty() {
-            results.retain(|name, _| {
-                name.starts_with("resultint[")
-                    || name.starts_with("resultstr[")
-                    || name.starts_with("resultobj[")
-            });
-        }
+        // Timer/OnFrame events interrupt between arbitrary instructions and
+        // keep the reader's call receipt: Result banks return restored
+        // (routine +8/+104, 6EA164). Button/key actions deliver ResultBtn*.
+        let results = callback.action.is_empty().then(|| m.capture_call_results());
         m.jump(label, Some(&callback.file), Some(vec![]), false)?;
-        m.frame.call_results = Some(results);
-        m.stack.last_mut().unwrap().pc = resume;
+        if let Some(results) = results {
+            m.set_call_results(context.depth, results);
+        }
+        // jump advanced the interrupted reader before pushing the call and
+        // any textual include frames. Resume that reader at its original PC.
+        m.stack[context.depth].pc = resume;
         self.frame_event = Some(context);
         Ok(())
     }
@@ -495,7 +462,11 @@ impl QlieVm {
             .filter(|(_, o)| o.thread == ThreadKind::System)
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        self.free_objects(h, ids, &[])?;
+        for id in ids {
+            if let Some(object) = self.objects.remove(&id) {
+                self.free_object(h, object)?;
+            }
+        }
         let captures = [
             self.capture.then_some(self.capture_id(0)),
             self.second_capture.then_some(self.capture_id(2)),
@@ -644,5 +615,41 @@ impl QlieVm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use crate::adapter::objects::cfg_query_tests::{vm, Host};
+
+    #[test]
+    fn nested_inline_callback_resumes_interrupted_branch_with_original_result() {
+        let mut vm = vm();
+        let mut m = vm.machine.take().unwrap();
+        for (name, source) in [
+            ("startup.s", "@@@middle.s\n@@!reset\n\t\\jmp,@@!done\n\t\\ret\n@@!done\n\t\\stop\n"),
+            ("middle.s", "@@@events.s\n"),
+            ("events.s", "@@!onframe\n\t\\ret\n"),
+        ] {
+            let p = Program::parse_text(name, source).unwrap();
+            m.programs.insert(p.path.clone(), Arc::new(p));
+        }
+        m.reset_to("startup.s", "@@!reset").unwrap();
+        m.result_text(0, "caller");
+        vm.dispatch_callback(&mut Host, &mut m, Callback {
+            action: String::new(), file: "self".into(),
+            label: "@@!onframe".into(), same_reader: true,
+        }).unwrap();
+        assert_eq!(m.frame.path, "events.s");
+        m.result_text(0, "event");
+        let ret = m.current().unwrap().unwrap();
+        assert!(m.control(&ret).unwrap());
+        assert!(m.stack.is_empty());
+        let branch = m.current().unwrap().unwrap();
+        assert_eq!(branch.op, "jmp");
+        assert_eq!(m.value("resultstr[0]").unwrap().text(), "caller");
+        assert!(m.control(&branch).unwrap());
+        assert_eq!(m.current().unwrap().unwrap().op, "stop");
     }
 }

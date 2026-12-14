@@ -1,5 +1,5 @@
 // Copyright (C)2019 Nunuhara Cabbage; Rust (C)2026 CrySirror contributors.
-// GPL-2.0-or-later. Pinned vm_reset/vm_execute_ain/library lifecycle and original
+// Pinned vm_reset/vm_execute_ain/library lifecycle and original
 // Sys42VM100248F0 reset callback. Reset is a nonreturning native control request,
 // never an alias for Exit or an input-file signature accepted as a save.
 use super::*;
@@ -233,7 +233,7 @@ impl NativeAdapter {
             };
             let storage = host.storage(self.client)?;
             let nonce = NEXT_RESET
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| anyhow::anyhow!("System4 reset nonce exhausted"))?;
             let mut todo = BTreeSet::from([1, 2, 16,crate::sact::BACK_SCENE]);
             if let Some(sprites) = self.bridge.sact.as_ref().and_then(|s| s.sprites.as_ref()) {

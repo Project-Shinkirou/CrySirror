@@ -822,6 +822,38 @@ impl RuntimeTraceApi {
         true
     }
 
+    /// Read only enough header bytes from `archive:file` to classify the audio
+    /// container without reading the entire sound file twice from storage.
+    fn probe_native_audio_asset(
+        &self,
+        archive: &str,
+        file: &str,
+    ) -> Option<(crate::native_audio::AudioInfo, usize)> {
+        let entry = if archive.is_empty() {
+            self.manager.find(file)
+        } else {
+            find_runtime_resource(&self.manager, archive, file)
+        }?;
+        let (prefix, total_len) = self
+            .manager
+            .read_by_entry_decoded_prefix(&entry, 256)
+            .ok()?;
+        let info = crate::native_audio::probe_audio(&prefix);
+        if info.kind == crate::native_audio::AudioKind::BurikoWaveBoxUnknown
+            && let Some(payload_offset) = info.payload_offset
+            && payload_offset.saturating_add(4) > prefix.len()
+            && payload_offset.saturating_add(4) <= total_len
+        {
+            if let Ok((wider, wider_len)) = self
+                .manager
+                .read_by_entry_decoded_prefix(&entry, payload_offset.saturating_add(4))
+            {
+                return Some((crate::native_audio::probe_audio(&wider), wider_len));
+            }
+        }
+        Some((info, total_len))
+    }
+
     /// sub_4A4B00 / sub_4A40E0: a missing file throws 12 ("BWファイル ..
     /// は存在しません"); data no decoder takes throws 14 ("BWファイルではない").
     /// Ogg and RIFF payloads without a BW header stay accepted.
@@ -831,18 +863,17 @@ impl RuntimeTraceApi {
         label: &str,
     ) -> crate::native_vm::VmResult<()> {
         for &(archive, file) in files {
-            let Some(asset) = self.load_native_audio_asset(archive, file) else {
+            let Some((info, total_len)) = self.probe_native_audio_asset(archive, file) else {
                 return Err(crate::native_vm::VmError::Runtime(format!(
                     "指定されたBWファイル [ {label} ] は存在しません"
                 )));
             };
-            if asset.bytes.len() < 0x40
+            if total_len < 0x40
                 && !matches!(
-                    crate::native_audio::probe_audio(&asset.bytes).kind,
+                    info.kind,
                     crate::native_audio::AudioKind::Ogg | crate::native_audio::AudioKind::RiffWave
                 )
-                || crate::native_audio::probe_audio(&asset.bytes).kind
-                    == crate::native_audio::AudioKind::Unknown
+                || info.kind == crate::native_audio::AudioKind::Unknown
             {
                 return Err(crate::native_vm::VmError::Runtime(format!(
                     "指定されたファイル [ {label} ] はBWファイルではないようです"
@@ -855,10 +886,9 @@ impl RuntimeTraceApi {
     /// CProcLoadSound (sub_43A3C0): data that is not a BW wave is a script
     /// error. A missing file is the load procedure's own failure.
     fn native_se_asset_check(&self, archive: &str, file: &str) -> crate::native_vm::VmResult<()> {
-        let Some(asset) = self.load_native_audio_asset(archive, file) else {
+        let Some((info, _)) = self.probe_native_audio_asset(archive, file) else {
             return Ok(());
         };
-        let info = crate::native_audio::probe_audio(&asset.bytes);
         if info.kind == crate::native_audio::AudioKind::Unknown {
             return Err(crate::native_vm::VmError::Runtime(format!(
                 "指定されたファイル [ {archive} : {file} ] はBWファイルではないようです"
@@ -1468,20 +1498,21 @@ fn poll_sound_ramp(ramp: &mut Option<NativeSoundRamp>, volume: &mut u8, now: u32
     true
 }
 
-/// Mirrors sub_4A21C0's four-factor attenuation composition, then converts
-/// the target 0..=128 attenuation domain to the portable backend's 0.0..=1.0
-/// gain domain. Each native factor is independently clamped before combining.
+/// sub_4A21C0 sums the deficits at 3/8 dB per step and truncates to whole dB.
+/// sub_4A68E0 caps the resulting DirectSound attenuation at 100 dB (silence).
 fn native_mixer_volume(factors: [u8; 4]) -> f64 {
-    let deficits = factors.map(|value| 128_u32.saturating_sub(u32::from(value.min(128))));
-    if deficits
-        .into_iter()
-        .any(|deficit| f64::from(deficit) / 2.666_666_66 >= 48.0)
-    {
+    if factors.contains(&0) {
         return 0.0;
     }
-    let deficit = deficits.into_iter().sum::<u32>();
-    let attenuation = ((f64::from(deficit) / 2.666_666_66) as i32).clamp(0, 128);
-    f64::from(128 - attenuation) / 128.0
+    let deficit: u16 = factors
+        .into_iter()
+        .map(|value| u16::from(128u8.saturating_sub(value)))
+        .sum();
+    let attenuation_db = deficit * 3 / 8;
+    if attenuation_db >= 100 {
+        return 0.0;
+    }
+    10_f64.powf(-f64::from(attenuation_db) / 20.0)
 }
 
 fn native_audio_fixed(value: i32) -> f64 {
@@ -1836,9 +1867,20 @@ mod tests {
         assert_eq!(native_audio_fixed(0x0010_0000), 16.0);
         assert_eq!(native_se_audio_channel(0), 0x100);
         assert_eq!(native_se_audio_channel(24), 0x118);
+    }
+
+    #[test]
+    fn mixer_converts_native_decibel_steps_to_amplitude() {
         assert_eq!(native_mixer_volume([128; 4]), 1.0);
         assert_eq!(native_mixer_volume([0, 128, 128, 128]), 0.0);
-        assert!(native_mixer_volume([64, 128, 128, 128]) > 0.0);
-        assert!(native_mixer_volume([64, 128, 128, 128]) < 1.0);
+        for (factors, expected) in [
+            ([1, 128, 128, 128], 0.004467),  // -47 dB
+            ([64, 128, 128, 128], 0.063096), // -24 dB
+            ([102, 100, 128, 128], 0.1),     // -20 dB combined
+        ] {
+            let gain = native_mixer_volume(factors);
+            assert!((gain - expected).abs() < 0.000001, "{factors:?}: {gain}");
+        }
+        assert_eq!(native_mixer_volume([48, 48, 48, 96]), 0.0); // -102 dB
     }
 }

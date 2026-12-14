@@ -140,9 +140,7 @@ impl QlieVm {
             job.matches(id, slot, source),
             "QLIE filter continuation identity"
         );
-        let Some(image) = job.poll(h, self.client, &self.pool).with_context(|| {
-            format!("QLIE image filter {source:?} on {:?}", self.objects[id].originals[&slot].size)
-        })? else {
+        let Some(image) = job.poll(h, self.client, &self.pool)? else {
             return Ok(false);
         };
         self.filter_job = None;

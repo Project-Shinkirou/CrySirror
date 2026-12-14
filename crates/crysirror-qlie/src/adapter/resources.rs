@@ -10,7 +10,6 @@ pub(super) struct Prepared {
 pub(super) fn prepare(
     storage: Arc<dyn ClientStorage>,
     assets: &BTreeMap<String, String>,
-    skip_disc_check: bool,
     cancel: &crysirror_tasks::Cancellation,
 ) -> Result<Prepared> {
     let mut programs = BTreeMap::new();
@@ -45,12 +44,13 @@ pub(super) fn prepare(
             "QLIE script/text preparation budget"
         );
         if logical.ends_with(".s") {
-            let mut script = Program::parse(logical, &bytes)
-                .with_context(|| format!("QLIE source {logical}"))?;
-            if skip_disc_check {
-                script.skip_optical_media_check()?;
-            }
-            programs.insert(logical.clone(), Arc::new(script));
+            programs.insert(
+                logical.clone(),
+                Arc::new(
+                    Program::parse(logical, &bytes)
+                        .with_context(|| format!("QLIE source {logical}"))?,
+                ),
+            );
         } else {
             text.insert(logical.clone(), crate::program::decode_text(&bytes)?);
         }
@@ -60,10 +60,7 @@ pub(super) fn prepare(
     // slot. Query retained mount metadata; do not reread a package's bytes.
     for directory in container_dirs {
         for slot in 0..32 {
-            for name in [
-                format!("data{slot}.pack"), format!("Data{slot}.pack"),
-                format!("data{slot}.pac"), format!("Data{slot}.pac"),
-            ] {
+            for name in [format!("data{slot}.pack"), format!("Data{slot}.pack")] {
                 let source = if directory.is_empty() {
                     name
                 } else {
@@ -83,11 +80,11 @@ pub(super) fn prepare(
 }
 fn pack_slot(source: &str) -> Option<u32> {
     let source = source.rsplit('/').next()?.to_ascii_lowercase();
-    let (stem, extension) = source.rsplit_once('.')?;
-    if !matches!(extension, "pack" | "pac") {
-        return None;
-    }
-    let slot = stem.strip_prefix("data")?.parse::<u32>().ok()?;
+    let slot = source
+        .strip_prefix("data")?
+        .strip_suffix(".pack")?
+        .parse::<u32>()
+        .ok()?;
     (slot < 32).then_some(slot)
 }
 pub(super) struct Member {
@@ -153,12 +150,9 @@ pub(super) fn load(
         cancel,
         0,
         &mut slots,
-        ROOT_BUNDLE_ID,
+        usize::MAX,
     )?))
 }
-
-pub(super) const ROOT_BUNDLE_ID: usize = usize::MAX;
-
 fn bundle(
     input: Arc<[u8]>,
     client: ClientId,

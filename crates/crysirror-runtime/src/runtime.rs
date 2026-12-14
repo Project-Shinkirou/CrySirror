@@ -120,6 +120,7 @@ pub struct SharedHost {
     host_tasks: crysirror_tasks::TaskPool,
     //Owner-only capabilities: never serialized from VM/project/save data.
     http_origins: BTreeMap<ClientId, BTreeSet<String>>,
+    audio_capture: BTreeMap<ClientId, Arc<dyn crysirror_core::service::AudioCaptureSource>>,
     pub(crate) published_images: crate::published_images::PublishedImages,
     audio_loop_catalog: crysirror_audio::loop_catalog::AudioLoopCatalog,
     keyboard_locks: BTreeMap<ClientId, crysirror_core::service::KeyboardLockSnapshot>,
@@ -128,6 +129,10 @@ pub struct SharedHost {
     pub scene: SceneState,
     pub engine: crysirror_scene::EngineSystems,
     pub fs: RuntimeStorage,
+    /// Clients whose asset provider mounts still need the renderer's storage
+    /// re-synchronized; drained by the owning `Runtime` before it steps any
+    /// VM (the host seam cannot reach the Runtime-owned asset stores).
+    pending_asset_mounts: BTreeSet<ClientId>,
     mounted_media: BTreeMap<ClientId, crysirror_core::service::MountedMediaCatalog>,
     clock_ms: u64,
     clients: BTreeSet<ClientId>,
@@ -143,6 +148,9 @@ pub struct SharedHost {
     pub media: crate::media::MediaManager,
     pub fonts: crate::font_resources::FontResources,
     pub text: crysirror_text::TextSystem,
+    /// Host-mounted translation override; absent until the host installs one.
+    /// Never serialized from VM/project/save data.
+    translation: Option<crate::translation::Override>,
     decoders: crysirror_image::DecoderRegistry,
     image_dimensions: BTreeMap<(ClientId, String), ([u32; 2], bool)>,
     image_tasks: crysirror_tasks::TaskPool,
@@ -246,6 +254,13 @@ impl SharedHost {
         #[cfg(target_arch="wasm32")]
         {let _=origin;Err(Error::Unsupported("authorized HTTP transport"))}
     }
+    /// Grant a client an audio input. Only the presenting host owner can
+    /// call this; HostServices has no grant method.
+    pub fn grant_audio_capture(&mut self, client: ClientId, source: Arc<dyn crysirror_core::service::AudioCaptureSource>) -> crysirror_core::Result<()> {
+        if !self.clients.contains(&client) {return Err(Error::NotFound);}
+        self.audio_capture.insert(client, source);
+        Ok(())
+    }
     /// Revoke admission of future HTTP jobs. Already admitted exclusive jobs
     /// retain their original deadline/cancellation ownership until dropped.
     pub fn revoke_http_origin(&mut self,client:ClientId,origin:&str)->crysirror_core::Result<()> {
@@ -332,6 +347,23 @@ impl FileSystem for SharedHost {
     }
 }
 impl HostServices for SharedHost {
+    fn mount_asset_provider(
+        &mut self,
+        client: ClientId,
+        point: &str,
+        provider: Arc<dyn crysirror_core::vfs::VfsProvider>,
+    ) -> crysirror_core::Result<()> {
+        if !self.clients.contains(&client) {
+            return Err(crysirror_core::Error::NotFound);
+        }
+        self.fs
+            .mount_provider(client, point, provider)
+            .map_err(|e| crysirror_core::Error::Io(format!("asset provider mount: {e:#}")))?;
+        // The renderer's asset source holds its own storage handle; the
+        // owning Runtime re-synchronizes it before stepping any VM.
+        self.pending_asset_mounts.insert(client);
+        Ok(())
+    }
     fn mounted_media(&mut self, client: ClientId) -> crysirror_core::Result<crysirror_core::service::MountedMediaCatalog> {
         if !self.clients.contains(&client) { return Err(Error::NotFound); }
         self.mounted_media.get(&client).cloned().map(Ok)
@@ -688,6 +720,17 @@ impl HostServices for SharedHost {
         }
         #[cfg(target_arch="wasm32")]
         {let _=origin;Ok(false)}
+    }
+    fn audio_capture_available(&self, client: ClientId) -> bool {
+        self.audio_capture.contains_key(&client)
+    }
+    fn open_audio_capture(&mut self, client: ClientId, rate: u32)
+        -> crysirror_core::Result<Box<dyn crysirror_core::service::AudioCaptureStream>> {
+        if !(8000..=192_000).contains(&rate) {return Err(Error::Invalid("capture sample rate"));}
+        match self.audio_capture.get(&client) {
+            Some(source) => source.open(rate),
+            None => Err(Error::Unsupported("audio capture is not granted")),
+        }
     }
     fn begin_http(&mut self,client:ClientId,request:crysirror_core::service::HttpRequest)
         ->crysirror_core::Result<Box<dyn crysirror_core::service::HttpRequestJob>> {
@@ -1434,6 +1477,10 @@ impl HostServices for SharedHost {
                 .media
                 .seek(client, id, position_ms, self.clock_ms)
                 .map_err(|e| Error::Io(e.to_string()))?,
+            MediaRequest::SetRate { rate, preserve_pitch, .. } => self
+                .media
+                .set_rate(client, id, rate, preserve_pitch, self.clock_ms)
+                .map_err(|e| Error::Io(e.to_string()))?,
         }
         for audio in self.media.take_audio() {
             self.channel_audio
@@ -1555,6 +1602,9 @@ impl HostServices for SharedHost {
     fn begin_desktop_request(&mut self,client:ClientId,request:crysirror_core::service::DesktopRequest)->crysirror_core::Result<Box<dyn crysirror_core::service::DesktopRequestJob>>{
         if !self.clients.contains(&client){return Err(Error::NotFound);}
         request.validate()?;
+        if let crysirror_core::service::DesktopRequest::InputMethod {open} = request {
+            return self.text_input.request_input_method(client,open);
+        }
         self.desktop_provider.as_ref().ok_or(Error::Unsupported("desktop host provider"))?.begin(client,request)
     }
     fn platform_integration(
@@ -1651,6 +1701,10 @@ impl HostServices for SharedHost {
         Ok(self.media.frame(client, id))
     }
 
+    fn midi_bank_preparation(&mut self, client: ClientId) -> crysirror_core::Result<Arc<dyn crysirror_core::service::MidiBankPreparation>> {
+        let storage = self.storage(client)?;
+        Ok(self.channel_audio.midi_bank(client.0, storage))
+    }
     fn begin_audio(
         &mut self,
         client: ClientId,
@@ -1823,8 +1877,16 @@ impl HostServices for SharedHost {
         if !self.clients.contains(&client) {
             return Err(Error::NotFound);
         }
-        self.scene
-            .apply_batch(client, commands, Limits::default())?;
+        // A mounted translation override replaces whole text runs before the
+        // batch reaches the scene; without one the batch is submitted as-is.
+        let translation = self.translation.as_mut().filter(|t| t.client == client);
+        let translated = translation.as_ref().map(|t| t.apply(commands));
+        let submitted = translated.as_deref().unwrap_or(commands);
+        self.scene.apply_batch(client, submitted, Limits::default())?;
+        if let Some(translation) = translation {
+            translation.record(&self.text, commands);
+        }
+        let commands = submitted;
         if self.trace.len() == 256 {
             self.trace.pop_front();
         }
@@ -1953,7 +2015,25 @@ impl HostServices for SharedHost {
         if self.generated.iter().map(|(_, _, b)| b.len()).sum::<usize>() + glb.len() > 2 * limit {
             return Err(Error::Limit("model upload batch"));
         }
+        self.released_models.retain(|(c, p)| !(*c == client && p == &path));
         self.generated.push((client, path.clone(), glb.to_vec()));
+        VfsPath::new(crysirror_core::path::Mount::Asset, &path)
+    }
+    fn upload_model_image(&mut self, client: ClientId, encoded: &[u8], extension: &str) -> crysirror_core::Result<VfsPath> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
+        }
+        if !matches!(extension, "png" | "jpg") || encoded.is_empty() {
+            return Err(Error::Invalid("model image is not a PNG or JPEG upload"));
+        }
+        let path = format!("__crysirror/tex-{}.{extension}", blake3::hash(encoded).to_hex());
+        if !self.generated.iter().any(|(c, p, _)| *c == client && *p == path) {
+            let limit = crysirror_core::limits::LARGE_ASSET_BYTES as usize;
+            if self.generated.iter().map(|(_, _, b)| b.len()).sum::<usize>() + encoded.len() > 2 * limit {
+                return Err(Error::Limit("model upload batch"));
+            }
+            self.generated.push((client, path.clone(), encoded.to_vec()));
+        }
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
     }
     fn upload_hdr(&mut self, client: ClientId, id: u32, width: u32, height: u32, rgb: &[[f32; 3]]) -> crysirror_core::Result<VfsPath> {
@@ -1969,6 +2049,7 @@ impl HostServices for SharedHost {
         if self.generated.iter().map(|(_, _, b)| b.len()).sum::<usize>() + bytes.len() > 128 * 1024 * 1024 {
             return Err(Error::Limit("environment upload batch"));
         }
+        self.released_models.retain(|(c, p)| !(*c == client && p == &path));
         self.generated.push((client, path.clone(), bytes));
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
     }
@@ -1982,7 +2063,9 @@ impl HostServices for SharedHost {
         }
         // Not yet published this tick: drop the pending upload as well.
         self.generated.retain(|(c, p, _)| !(*c == client && p == path));
-        self.released_models.push((client, path.to_owned()));
+        if !self.released_models.iter().any(|(c, p)| *c == client && p == path) {
+            self.released_models.push((client, path.to_owned()));
+        }
         Ok(())
     }
     fn upload_rgba(
@@ -2017,7 +2100,7 @@ impl HostServices for SharedHost {
         let images = self
             .generated
             .iter()
-            .filter(|(_, p, _)| p.ends_with(".png"))
+            .filter(|(_, p, _)| p.ends_with(".png") && !p.starts_with("__crysirror/tex-"))
             .map(|(_, _, b)| b.len())
             .sum::<usize>();
         let total = self.generated.iter().map(|(_, _, b)| b.len()).sum::<usize>();
@@ -2027,6 +2110,7 @@ impl HostServices for SharedHost {
         self.collect_retired_images()?;
         let opaque=surface.rgba.chunks_exact(4).all(|pixel|pixel[3]==255);
         self.published_images.retain_upload(client,&path,[width,height],surface.rgba.into(),opaque)?;
+        self.released_models.retain(|(c, p)| !(*c == client && p == &path));
         self.generated.push((client, path.clone(), bytes));
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
     }
@@ -2231,6 +2315,9 @@ impl HostServices for RestoreResources<'_> {
     fn upload_hdr(&mut self, c: ClientId, id: u32, w: u32, h: u32, rgb: &[[f32; 3]]) -> crysirror_core::Result<VfsPath> {
         self.source.upload_hdr(c, id, w, h, rgb)
     }
+    fn upload_model_image(&mut self, c: ClientId, encoded: &[u8], extension: &str) -> crysirror_core::Result<VfsPath> {
+        self.source.upload_model_image(c, encoded, extension)
+    }
     fn upload_encoded_image(
         &mut self,
         c: ClientId,
@@ -2310,6 +2397,8 @@ pub struct Runtime {
     transition_mask: Option<u64>,
     /// Loaded puppet rigs by (client, rig asset) (ADR 0029).
     puppet_rigs: std::collections::HashMap<(u32, String), Arc<crysirror_puppet::PuppetRig>>,
+    /// Active generated-model leases held by queued/presented render snapshots.
+    pub(crate) model_leases: crate::frame::ModelLeases,
 }
 /// Surface slot holding the generated Siglus pattern mask of a transition.
 pub const TRANSITION_MASK_SLOT: u32 = 999;
@@ -2475,6 +2564,13 @@ pub fn asset_root(project_path: &Path, project: &Project) -> Result<PathBuf> {
     Ok(assets)
 }
 impl Runtime {
+    /// Raises or lowers the resident published-image bytes (platform budget;
+    /// the desktop default is 512 MiB and an embedded mobile host may raise
+    /// it when a retail scene holds more, per docs/MEMORY_MANAGEMENT.md).
+    pub fn set_published_image_budget(&mut self, bytes: usize) {
+        self.host.published_images.set_budget(bytes);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load(path: &Path, writable: &Path) -> Result<Self> {
         Self::with_registry(
@@ -2602,6 +2698,7 @@ impl Runtime {
                 text_input: crate::text_input::TextInputBroker::default(),
                 host_tasks: assets.io_tasks(),
                 http_origins: BTreeMap::new(),
+                audio_capture: BTreeMap::new(),
                 published_images,
                 audio_loop_catalog: Default::default(),
                 keyboard_locks: Default::default(),
@@ -2613,6 +2710,7 @@ impl Runtime {
                 canvas_images: crate::canvas_images::Broker::new(assets.store_id()),
                 capture_canvas,
                 pending_canvas_size: None,
+                pending_asset_mounts: BTreeSet::new(),
                 vfx_image_dependencies: BTreeSet::new(),
                 display: None,
                 window_focused: None,
@@ -2644,6 +2742,7 @@ impl Runtime {
                 media: Default::default(),
                 fonts,
                 text,
+                translation: None,
                 decoders: assets.decoders.clone(),
                 image_dimensions: BTreeMap::new(),
             },
@@ -2659,6 +2758,7 @@ impl Runtime {
             videos: Default::default(),
             transition_mask: None,
             puppet_rigs: Default::default(),
+            model_leases: Default::default(),
         })
     }
     /// Decode every world video up to its saved time and publish the frame
@@ -2737,6 +2837,30 @@ impl Runtime {
         self.host
             .channel_audio
             .configure_preparation(self.assets.io_tasks(), enabled);
+    }
+    /// Bind a table to the unique client whose adapter and resource fingerprint match.
+    pub fn mount_translation(&mut self, table: crate::translation::Table) -> Result<()> {
+        let mut matches = self.sessions.iter().filter(|session| session.vm.engine_id() == table.engine());
+        let session = matches.next()
+            .with_context(|| format!("translation engine {} has no client", table.engine()))?;
+        ensure!(matches.next().is_none(), "ambiguous translation client for {}", table.engine());
+        table.verify(self.host.fs.storage(session.id)?.as_ref())?;
+        self.host.translation = Some(crate::translation::Override::new(session.id, table));
+        Ok(())
+    }
+    /// Load and mount `pc2android-l10n.tsv`. A malformed table fails by name
+    /// before any VM starts; the caller must not fall back to the raw text.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_translation_override(&mut self, path: &Path) -> Result<()> {
+        self.mount_translation(crate::translation::Table::load(path)?)
+    }
+    /// Override counters for the host `Status.translation`; `None` when no
+    /// table is mounted.
+    pub fn translation_status(&self) -> Option<crate::translation::Status> {
+        self.host
+            .translation
+            .as_ref()
+            .map(crate::translation::Override::status)
     }
     /// True while a standalone native/media audio frame awaits worker completion.
     pub fn audio_frame_pending(&self) -> bool {
@@ -2826,6 +2950,7 @@ impl Runtime {
             .any(|session| session.vm.presentation_pending())
     }
     fn tick_inner(&mut self, delta_ms: u64, input: InputFrame, render_audio: bool) -> Result<()> {
+        self.drain_asset_mounts()?;
         ensure!(
             self.audio_frame.is_none() && !self.host.channel_audio.mixer.is_rendering(),
             "audio frame pending before runtime tick"
@@ -2931,12 +3056,26 @@ impl Runtime {
         for (client, path, bytes) in std::mem::take(&mut self.host.generated) {
             self.assets.register_generated(client, &path, bytes)?;
         }
-        // Released generated models leave the cache once no entity uses them.
+        self.assets.purge_unreferenced_model_images();
+        // Released generated models leave the cache once neither the live world
+        // nor any queued/presented RenderSnapshot still references them.
         let mut deferred = Vec::new();
         for (client, path) in std::mem::take(&mut self.host.released_models) {
-            let used = self.host.engine.world.entities(client).iter().any(|(_, _, spec)| {
-                matches!(&spec.geometry, Some(crysirror_scene::Geometry::Scene { asset }) | Some(crysirror_scene::Geometry::Model { asset, .. }) if *asset == path)
-            });
+            let env_used = self
+                .host
+                .engine
+                .world
+                .view
+                .environment
+                .as_ref()
+                .is_some_and(|(owner, env)| {
+                    *owner == client.0 && env.hdr.as_deref() == Some(path.as_str())
+                });
+            let used = env_used
+                || self.model_leases.is_leased(client, &path)
+                || self.host.engine.world.entities(client).iter().any(|(_, _, spec)| {
+                    matches!(&spec.geometry, Some(crysirror_scene::Geometry::Scene { asset }) | Some(crysirror_scene::Geometry::Model { asset, .. }) if *asset == path)
+                });
             if used {
                 deferred.push((client, path));
             } else {
@@ -3022,6 +3161,19 @@ impl Runtime {
     /// Applies pending puppet commands, advances every puppet layer and
     /// publishes its meshes (ADR 0029). Texture paths become client asset
     /// paths relative to the rig file.
+    /// Re-synchronizes the renderer's asset storage for every client whose
+    /// provider mount landed since the last tick.
+    fn drain_asset_mounts(&mut self) -> Result<()> {
+        let pending: Vec<ClientId> = self.host.pending_asset_mounts.iter().copied().collect();
+        for client in pending {
+            let storage = core(self.host.fs.storage(client))?;
+            self.assets.refresh_storage(client, storage)?;
+            self.physics.invalidate_client(client.0);
+            self.host.pending_asset_mounts.remove(&client);
+        }
+        Ok(())
+    }
+
     fn tick_puppets(&mut self, delta_ms: u64) -> Result<()> {
         for (client, id, asset) in self.host.engine.layers.puppet_layers() {
             let rig = self.puppet_rig(ClientId(client), &asset)?;

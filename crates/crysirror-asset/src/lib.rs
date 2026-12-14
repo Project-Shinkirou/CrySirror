@@ -225,8 +225,10 @@ pub fn import_gltf(
             particles: None,
             vfx: None,
             light: None,
+            diffuse_probe: None,
             reflection_probe: None,
             irradiance_volume: None,
+            shadow_casting: Default::default(),
         };
         if let Some(light) = node.light() {
             node_entity.light = punctual_light(&light, &mut report);
@@ -273,8 +275,10 @@ pub fn import_gltf(
                         particles: None,
                         vfx: None,
                         light: None,
+                        diffuse_probe: None,
                         reflection_probe: None,
                         irradiance_volume: None,
+                        shadow_casting: Default::default(),
                     });
                     next = next.checked_add(1).context("entity id overflow")?;
                 }

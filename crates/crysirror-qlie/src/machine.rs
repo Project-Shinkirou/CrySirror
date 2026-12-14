@@ -14,6 +14,18 @@ mod checkpoint;
 mod context;
 pub use context::{ExecutionContext, ThreadKind};
 
+/// Every object kind the reader factory declares (6E6AD0). The save/restore
+/// coverage matrix is derived from this list: a kind the factory can declare
+/// but restore cannot rebuild would silently drop saved fields, so both sides
+/// read the same set.
+pub(crate) const DECLARED_KINDS: &[&str] = &[
+    "int", "str", "obj", "null", "img", "msg", "btn", "bar", "simg", "sbtn", "file",
+    "list", "table", "theora", "timer", "sys", "dat", "sdat", "snd", "dsnd", "eff",
+    "scsr", "csr", "log", "cam", "camex", "rep", "path", "mdat", "tdat", "slog",
+    "flog", "math", "cfg", "misc", "inp", "skey", "clip", "dlgs", "reg", "twitter",
+    "ppngpool", "ext",
+];
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Frame {
     pub path: String,
@@ -47,7 +59,6 @@ pub struct Frame {
     pub return_scope: Option<String>,
 }
 pub struct Machine {
-    pub(crate) mixed_resource_names: bool,
     pub programs: BTreeMap<String, Arc<Program>>,
     pub frame: Frame,
     pub stack: Vec<Frame>,
@@ -78,7 +89,6 @@ impl Machine {
             .unwrap_or(0);
         let mut m = Self {
             programs,
-            mixed_resource_names: false,
             frame: Frame {
                 reader_path: path.clone(),
                 call_label: "@@top".into(),
@@ -138,7 +148,7 @@ impl Machine {
         }
         for builtin in [
             "sys", "cfg", "skey", "inp", "dat", "mdat", "eff", "rep", "log", "flog", "llog",
-            "misc", "math", "cam", "camex", "dlgs", "tdat", "path", "twitter",
+            "misc", "math", "cam", "camex", "dlgs", "tdat", "path",
         ] {
             m.globals
                 .insert(builtin.into(), Value::Text(builtin.into()));
@@ -255,15 +265,28 @@ impl Machine {
             // TImoScript.Initialize registers #quot as a string constant.
             "#quot" => Ok(Value::Text("\"".into())),
             "false" | "null" | "nil" => Ok(Value::Int(0)),
-            // Inline code inherits its reader when entered. A file-qualified
-            // jump can subsequently replace it while the caller remains stacked.
-            "self" | "selffilename" => Ok(Value::Text(self.reader_path().to_owned())),
-            "selffilepath" => Ok(Value::Text(
-                self.reader_path()
-                    .rsplit_once('/')
-                    .map(|(path, _)| format!("{path}/"))
-                    .unwrap_or_default(),
-            )),
+            "self" => Ok(Value::Text(self.reader_path().to_owned())),
+            "selffilename" | "selffilepath" => {
+                // Generated ET/NT commands execute in their lexical reader;
+                // their temporary module names are not native script files.
+                let frame = if self.frame.inline {
+                    self.stack
+                        .iter()
+                        .rev()
+                        .find(|f| !f.inline)
+                        .unwrap_or(&self.frame)
+                } else {
+                    &self.frame
+                };
+                Ok(Value::Text(if name == "selffilepath" {
+                    Self::frame_reader_path(frame)
+                        .rsplit_once('/')
+                        .map(|(path, _)| format!("{path}/"))
+                        .unwrap_or_default()
+                } else {
+                    Self::frame_reader_path(frame).to_owned()
+                }))
+            }
             "selfthreadname" => Ok(Value::Text(self.thread_kind().native_name().into())),
             _ => bail!("undefined QLIE variable {name}"),
         }
@@ -468,16 +491,9 @@ impl Machine {
             .context("QLIE variable type")?
             .to_ascii_lowercase();
         ensure!(
-            [
-                //6E6AD0's original built-in factory is also available to
-                //declarations, not just startup's pre-created managers.
-                "int", "str", "obj", "null", "img", "msg", "btn", "bar", "simg", "sbtn", "file",
-                "list", "table", "theora", "timer", "sys", "dat", "sdat", "snd", "dsnd", "eff",
-                "scsr", "csr", "log", "cam", "camex", "rep", "path", "mdat", "tdat", "slog",
-                "flog", "math", "cfg", "misc", "inp", "skey", "clip", "dlgs", "reg", "twitter",
-                "ppngpool", "ext"
-            ]
-            .contains(&kind.as_str()),
+            //6E6AD0's original built-in factory is also available to
+            //declarations, not just startup's pre-created managers.
+            DECLARED_KINDS.contains(&kind.as_str()),
             "unsupported QLIE variable type {kind}"
         );
         let global = op != "var";
@@ -625,32 +641,23 @@ impl Machine {
                 && !file.contains(':') && !file.contains('\0'),
             "QLIE relative script path"
         );
-        let prefix = source.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        let find = |name: &str| -> Result<Option<String>> {
-            if let Ok(direct) = program::canonical(name)
-                && self.programs.contains_key(&direct)
-            {
-                return Ok(Some(direct));
-            }
-            let joined = if prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let relative = program::canonical(&joined)?;
-            Ok(self.programs.contains_key(&relative).then_some(relative))
-        };
-        if let Some(path) = find(file)? {
-            return Ok(path);
-        }
-        if self.mixed_resource_names {
-            for name in program::recovered_resource_names(file) {
-                if let Ok(Some(path)) = find(&name) {
-                    return Ok(path);
-                }
+        if let Ok(direct) = program::canonical(file) {
+            if self.programs.contains_key(&direct) {
+                return Ok(direct);
             }
         }
-        bail!("QLIE script module absent: {file}")
+        let prefix = source
+            .rsplit_once('/')
+            .map(|(p, _)| p)
+            .unwrap_or("");
+        let joined = if prefix.is_empty() { file.to_owned() }
+            else { format!("{prefix}/{file}") };
+        let relative = program::canonical(&joined)?;
+        ensure!(
+            self.programs.contains_key(&relative),
+            "QLIE script module absent: {file}"
+        );
+        Ok(relative)
     }
     fn find_label(
         &self,
@@ -715,14 +722,15 @@ impl Machine {
         call: Option<Vec<Value>>,
         clear: bool,
     ) -> Result<()> {
-        let path = if let Some(file) = file.filter(|s| !s.is_empty() && *s != "self") {
+        let file = file.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("self"));
+        let path = if let Some(file) = file {
             self.resolve_file(file)?
         } else if self.frame.inline && self.transient.contains(&self.frame.path) {
             self.frame.path.clone()
         } else {
             self.reader_path().to_owned()
         };
-        let reader_path = if file.is_some_and(|file| !file.is_empty() && file != "self") {
+        let reader_path = if file.is_some() {
             path.clone()
         } else {
             self.reader_path().to_owned()
@@ -753,7 +761,7 @@ impl Machine {
         // Library routines imported by one script share that script's include
         // scope. A routine can call a sibling module without importing it again.
         // Explicit file-qualified calls remain confined to that selected file.
-        if found.is_none() && file.is_none_or(|s| s.is_empty() || s == "self") {
+        if found.is_none() && file.is_none() {
             for caller in self.stack.iter().rev() {
                 found = self.find_label(Self::frame_reader_path(caller), label, &mut seen)?;
                 if found.is_some() {
@@ -762,9 +770,6 @@ impl Machine {
             }
         }
         let (path, pc) = found.with_context(|| format!("QLIE label not found {path}:{label}"))?;
-        if call.is_none() && trace_enabled() {
-            eprintln!("QLIE transfer {} -> {path}:{label}", self.frame.path);
-        }
         if let Some(parameters) = call {
             ensure!(self.stack.len() < 256, "QLIE call stack limit");
             let mut frame = Frame {
@@ -875,6 +880,12 @@ impl Machine {
         };
         self.stack.push(std::mem::replace(&mut self.frame, frame));
         Ok(())
+    }
+    /// A textual include may add frames above the native routine. Its result
+    /// bank belongs to the routine that an explicit return unwinds to.
+    pub(crate) fn set_call_results(&mut self, caller_depth: usize, results: BTreeMap<String, Value>) {
+        let routine = self.stack.get_mut(caller_depth + 1).unwrap_or(&mut self.frame);
+        routine.call_results = Some(results);
     }
     pub(crate) fn capture_call_results(&self) -> BTreeMap<String, Value> {
         let mut result = BTreeMap::new();
@@ -1186,30 +1197,44 @@ impl Machine {
             "sub" | "subp" | "subr" | "jmp" | "go" => {
                 ensure!(!a.is_empty(), "QLIE jump arguments");
                 let label = self.eval(&a[0])?.text();
-                let file = a
-                    .get(1)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| self.eval(s).map(|v| v.text()))
+                let mut file = a.get(1)
+                    .map(|s| self.call_parameter(s).map(|v| v.text()))
                     .transpose()?;
+                // Calls can omit the file slot: ^select expands to a sub with
+                // option captions immediately after the label. An empty selector
+                // (including an empty variable) still occupies the file slot.
+                let is_call = matches!(ins.op.as_str(), "sub" | "subp" | "subr");
+                let mut start = 2;
+                if is_call && file.as_deref().is_some_and(|name| {
+                    !name.is_empty() && !name.eq_ignore_ascii_case("self")
+                        && self.resolve_file(name).is_err()
+                }) {
+                    file = None;
+                    start = 1;
+                }
                 let call = if ins.op == "subp" {
-                    Some(match a.get(2) {
-                        Some(parameter) => vec![self.call_parameter(parameter)?],
-                        None => Vec::new(),
+                    Some(if a.len() > start {
+                        vec![self.call_parameter(
+                            &a.iter().skip(start).cloned().collect::<Vec<_>>().join(","),
+                        )?]
+                    } else {
+                        vec![]
                     })
                 } else if matches!(ins.op.as_str(), "sub" | "subr") {
                     Some(
                         a.iter()
-                            .skip(2)
+                            .skip(start)
                             .map(|s| self.call_parameter(s))
                             .collect::<Result<_>>()?,
                     )
                 } else {
                     None
                 };
+                let caller_depth = self.stack.len();
                 let results = (ins.op == "subr").then(|| self.capture_call_results());
                 self.jump(&label, file.as_deref(), call, ins.op == "go")?;
                 if let Some(results) = results {
-                    self.frame.call_results = Some(results);
+                    self.set_call_results(caller_depth, results);
                 }
 
                 return Ok(true);
@@ -1319,20 +1344,20 @@ impl Machine {
             "garr" => {
                 ensure!(a.len() == 1, "QLIE array extent query ABI");
                 let key = a[0].split('[').next().unwrap().trim().to_ascii_lowercase();
-                let declared = self.frame.locals.contains_key(&key)
-                    || self.frame.arrays.contains_key(&key)
-                    || self.global_contains(&key)
-                    || self.global_array_extent(&key).is_some();
+                ensure!(
+                    self.frame.locals.contains_key(&key)
+                        || self.frame.arrays.contains_key(&key)
+                        || self.global_contains(&key)
+                        || self.global_array_extent(&key).is_some(),
+                    "QLIE array not declared"
+                );
                 let shape = self
                     .frame_array_shape(&self.frame, &key)
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| vec![1]);
                 for index in 0..4 {
                     self.result(
                         index,
-                        Value::Int(
-                            shape.iter().rev().nth(index).copied()
-                                .unwrap_or(usize::from(declared)) as i32,
-                        ),
+                        Value::Int(shape.iter().rev().nth(index).copied().unwrap_or(1) as i32),
                     );
                 }
             }
@@ -1377,33 +1402,91 @@ fn trace_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod sub_parameter_tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-    #[test]
-    fn subp_keeps_dialogue_punctuation_in_one_parameter() -> Result<()> {
-        let dialogue = "中文备注（draft), next";
-        let source = format!("\\subp,@@say,self,{dialogue}");
-        let program = Program::parse_inline("generated.s", &source)?;
-        assert_eq!(program.code[0].args, ["@@say", "self", dialogue]);
-        assert!(program::arguments(dialogue).is_err());
-        Ok(())
+    fn startup(source: &str) -> Machine {
+        let p = Program::parse_text("startup.s", source).unwrap();
+        Machine::new(BTreeMap::from([(p.path.clone(), Arc::new(p))]), "startup.s").unwrap()
     }
 
     #[test]
-    fn generated_command_reports_the_reader_selected_by_a_file_jump() -> Result<()> {
-        let programs = ["startup.s", "scenario/next.s"]
-            .into_iter()
-            .map(|path| Ok((path.to_owned(), Arc::new(Program::parse_text(path, "@@top\n")?))))
-            .collect::<Result<_>>()?;
-        let mut machine = Machine::new(programs, "startup.s")?;
-        machine.inject("\\jmp,@@top,\"scenario/next.s\"", BTreeMap::new())?;
-        assert_eq!(machine.eval("SelfFileName")?.text(), "startup.s");
+    fn subr_restores_results_when_returning_from_a_textual_include() {
+        let mut m = startup("@@@events.s\n@@!top\n\t\\subr,@@!event\n\t\\stop\n");
+        let p = Program::parse_text("events.s", "@@!event\n\t\\ret\n").unwrap();
+        m.programs.insert(p.path.clone(), Arc::new(p));
+        m.jump("@@!top", None, None, true).unwrap();
+        m.result_text(0, "caller");
+        let call = m.current().unwrap().unwrap();
+        assert!(m.control(&call).unwrap());
+        assert_eq!(m.frame.path, "events.s");
+        m.result_text(0, "changed");
+        let ret = m.current().unwrap().unwrap();
+        assert!(m.control(&ret).unwrap());
+        assert_eq!(m.value("resultstr[0]").unwrap().text(), "caller");
+        assert_eq!(m.current().unwrap().unwrap().op, "stop");
+    }
 
-        let instruction = machine.current()?.context("generated jump instruction")?;
-        assert!(machine.control(&instruction)?);
-        assert_eq!(machine.eval("SelfFileName")?.text(), "scenario/next.s");
-        assert_eq!(machine.eval("SelfFilePath")?.text(), "scenario/");
-        Ok(())
+    #[test]
+    fn explicit_file_jumps_reject_a_missing_module_even_with_a_local_label() {
+        let mut m = startup("@@Top\n\t\\ret\n@@target\n\t\\ret\n");
+        assert!(m.reset_to("missing.s", "@@target").unwrap_err().to_string().contains("missing.s"));
+
+        for op in ["jmp", "go"] {
+            let mut m = startup(&format!("@@Top\n\t\\{op},@@target,filename\n@@target\n\t\\ret\n"));
+            m.frame.locals.insert("filename".into(), Value::Text("missing.s".into()));
+            let ins = m.current().unwrap().unwrap();
+            assert!(m.control(&ins).unwrap_err().to_string().contains("missing.s"));
+            assert_eq!(m.current().unwrap().unwrap().op, op);
+        }
+    }
+
+    #[test]
+    fn an_empty_filename_variable_preserves_the_first_call_parameter() {
+        for op in ["sub", "subp", "subr"] {
+            let mut m = startup(&format!("@@Top\n\t\\{op},@@fn,filename,41\n\t\\ret\n@@fn\n\t\\ret\n"));
+            m.frame.locals.insert("filename".into(), Value::Text(String::new()));
+            let ins = m.current().unwrap().unwrap();
+            assert!(m.control(&ins).unwrap());
+            assert_eq!(m.frame.locals["paramcount"].integer().unwrap(), 1, "{op}");
+            assert_eq!(m.frame.locals["paramstr[0]"].text(), "41", "{op}");
+        }
+    }
+
+    #[test]
+    fn a_loaded_filename_variable_selects_the_named_reader() {
+        let mut m = startup("@@Top\n\t\\sub,@@choice,filename,41\n@@choice\n\t\\ret\n");
+        let p = Program::parse_text("other.s", "@@choice\n\t\\ret\n").unwrap();
+        m.programs.insert(p.path.clone(), Arc::new(p));
+        m.frame.locals.insert("filename".into(), Value::Text("other.s".into()));
+        let ins = m.current().unwrap().unwrap();
+        assert!(m.control(&ins).unwrap());
+        assert_eq!(m.frame.path, "other.s");
+        assert_eq!(m.frame.locals["paramcount"].integer().unwrap(), 1);
+        assert_eq!(m.frame.locals["paramstr[0]"].text(), "41");
+    }
+
+    /// `^select,a,b` expands to `\sub,@@!Avg_SelectExcute,a,b`: the option
+    /// captions occupy the file slot of the jump instruction. Undefined
+    /// names are plain parameters there, leaving the call in the current reader.
+    #[test]
+    fn sub_option_captions_do_not_need_a_script_file() {
+        let program = Program::parse_text(
+            "scenario/本編/01com_040.s",
+            "@@Top\n\t\\sub,@@!Avg_SelectExcute,脱がせる,やめておく\n\t\\ret\n@@!Avg_SelectExcute\n\t\\ret\n",
+        )
+        .unwrap();
+        let mut machine = Machine::new(
+            BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+            "scenario/本編/01com_040.s",
+        )
+        .unwrap();
+        let ins = machine.current().unwrap().unwrap();
+        assert!(machine.control(&ins).unwrap());
+        assert_eq!(machine.frame.locals["paramstr[0]"].text(), "脱がせる");
+        assert_eq!(machine.frame.locals["paramstr[1]"].text(), "やめておく");
+        assert_eq!(machine.frame.locals["paramcount"].integer().unwrap(), 2);
     }
 }

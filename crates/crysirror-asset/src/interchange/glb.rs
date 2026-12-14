@@ -6,10 +6,12 @@
 use anyhow::{ensure, Result};
 use serde_json::{json, Map, Value};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Primitive {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// glTF tangent and handedness. Empty keeps the UV-derived fallback.
+    pub tangents: Vec<[f32; 4]>,
     pub uvs: Vec<[f32; 2]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
@@ -17,12 +19,14 @@ pub struct Primitive {
     /// Optional per-vertex auxiliary vector, written as the custom glTF
     /// attribute `_AUX` (see `PbrPrimitive::aux`).
     pub aux: Vec<[f32; 4]>,
+    /// Independent occlusion of directional light at a vertex, not a layer mask.
+    pub baked_sun: Vec<[f32; 1]>,
     pub material: Option<usize>,
     /// Morph targets: dense position deltas per vertex. Every primitive of a
     /// mesh carries the same targets; their names are the mesh's
     /// `targetNames`.
     pub targets: Vec<Vec<[f32; 3]>>,
-    /// Dense normal deltas per morph target; empty, or one per target.
+    /// Dense normal deltas per morph target; an empty entry omits the normal accessor.
     pub target_normals: Vec<Vec<[f32; 3]>>,
     pub target_names: Vec<String>,
 }
@@ -112,9 +116,14 @@ pub struct Animation {
 #[derive(Default)]
 pub struct Document {
     pub meshes: Vec<(String, Vec<Primitive>)>,
+    /// Authored distance range [near,far), relative to the owning instance.
+    pub mesh_distance_lods:std::collections::BTreeMap<usize,[f32;2]>,
     pub materials: Vec<Material>,
     /// Encoded PNG or JPEG bytes and their MIME type.
     pub images: Vec<(Vec<u8>, &'static str)>,
+    /// Images (by index into `images`) written as a relative URI instead of
+    /// embedded bytes; their `images` bytes are ignored.
+    pub image_uris: std::collections::BTreeMap<usize, String>,
     pub nodes: Vec<Node>,
     pub roots: Vec<usize>,
     pub skins: Vec<Skin>,
@@ -263,6 +272,12 @@ impl Document {
                         json!(w.floats(&p.normals, "VEC3", false, Some(34962))),
                     );
                 }
+                if !p.tangents.is_empty() {
+                    ensure!(p.tangents.len() == n && p.tangents.iter().all(|t|
+                        t.iter().all(|v|v.is_finite()) && (t[3]==1. || t[3]==-1.)),
+                        "mesh `{name}`: invalid tangent stream");
+                    attributes.insert("TANGENT".into(),json!(w.floats(&p.tangents,"VEC4",false,Some(34962))));
+                }
                 if !p.uvs.is_empty() {
                     attributes.insert(
                         "TEXCOORD_0".into(),
@@ -272,6 +287,10 @@ impl Document {
                 if !p.aux.is_empty() {
                     ensure!(p.aux.len() == n, "mesh `{name}`: aux count");
                     attributes.insert("_AUX".into(), json!(w.floats(&p.aux, "VEC4", false, Some(34962))));
+                }
+                if !p.baked_sun.is_empty() {
+                    ensure!(p.baked_sun.len() == n && p.aux.len() == n && p.baked_sun.iter().all(|v| v[0].is_finite()), "mesh `{name}`: directional visibility");
+                    attributes.insert("_BAKED_SUN".into(), json!(w.floats(&p.baked_sun,"SCALAR",false,Some(34962))));
                 }
                 if !p.joints.is_empty() {
                     attributes.insert("JOINTS_0".into(), json!(w.joints(&p.joints)));
@@ -295,7 +314,7 @@ impl Document {
                     for (k, t) in p.targets.iter().enumerate() {
                         ensure!(t.len() == n, "mesh `{name}`: morph target vertex count");
                         let mut target = json!({"POSITION": w.floats(t, "VEC3", true, Some(34962))});
-                        if let Some(normals) = p.target_normals.get(k) {
+                        if let Some(normals) = p.target_normals.get(k).filter(|n| !n.is_empty()) {
                             ensure!(normals.len() == n, "mesh `{name}`: morph normal vertex count");
                             target["NORMAL"] = json!(w.floats(normals, "VEC3", false, Some(34962)));
                         }
@@ -317,13 +336,21 @@ impl Document {
                 );
                 mesh["extras"] = json!({ "targetNames": first.target_names });
             }
+            if let Some(range)=self.mesh_distance_lods.get(&meshes.len()){
+                ensure!(range[0].is_finite()&&range[1].is_finite()&&range[0]>=0.&&range[0]<range[1],"invalid distance LOD");
+                mesh["extras"]["crysirror_distance_lod"]=json!(range);
+            }
             meshes.push(mesh);
         }
         let mut images = Vec::new();
         let mut textures = Vec::new();
         for (i, (bytes, mime)) in self.images.iter().enumerate() {
-            let view = w.view(bytes, None);
-            images.push(json!({"bufferView":view,"mimeType":mime}));
+            if let Some(uri) = self.image_uris.get(&i) {
+                images.push(json!({"uri":uri,"mimeType":mime}));
+            } else {
+                let view = w.view(bytes, None);
+                images.push(json!({"bufferView":view,"mimeType":mime}));
+            }
             textures.push(json!({"source":i}));
         }
         let materials: Vec<Value> = self

@@ -11,4 +11,5 @@ pub mod save;
 pub mod system;
 pub mod vm;
 pub mod program;
+pub use crysirror_translation::vntextpatch as tunnel;
 mod tables;

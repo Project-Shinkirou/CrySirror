@@ -57,7 +57,6 @@ pub(super) struct Pending {
     task: Task<(String, Vec<String>)>,
 }
 
-
 impl QlieVm {
     /// Source reader's current directory, then root, then insertion-ordered
     /// search directories. 6CC2FC uses first success, not reverse insertion.
@@ -75,36 +74,22 @@ impl QlieVm {
         // 6CC2FC order: self path + name, the bare name, then \path prefixes.
         let source = m.source_code_path();
         let directory = source.rsplit_once('/').map(|v| v.0).unwrap_or("");
-        let path = self.objects.get(&Self::builtin("path", m.source_thread_kind()));
-        let candidates_for = |name: &str| {
-            let mut candidates = Vec::new();
-            if !directory.is_empty() {
-                candidates.push(format!("{directory}/{name}"));
-            }
-            candidates.push(name.to_owned());
-            if let Some(path) = path {
-                candidates.extend(path.lines.iter().map(|prefix| format!("{prefix}{name}")));
-            }
-            candidates
-                .into_iter()
-                .filter_map(|candidate| crate::program::canonical(&candidate).ok())
-        };
-        let mut seen = BTreeSet::new();
-        let mut candidates: Vec<_> = candidates_for(name)
-            .filter(|candidate| seen.insert(candidate.clone()))
-            .collect();
-        if self.config.mixed_resource_names
-            && !candidates
-                .iter()
-                .any(|candidate| self.config.assets.contains_key(candidate))
-        {
-            for alias in crate::program::recovered_resource_names(name) {
-                candidates.extend(candidates_for(&alias).filter(|candidate| {
-                    self.config.assets.contains_key(candidate) && seen.insert(candidate.clone())
-                }));
-            }
+        let mut candidates = vec![format!("{directory}/{name}"), name.to_owned()];
+        if directory.is_empty() {
+            candidates.remove(0);
         }
-        Ok(candidates)
+        if let Some(path) = self
+            .objects
+            .get(&Self::builtin("path", m.source_thread_kind()))
+        {
+            candidates.extend(path.lines.iter().map(|prefix| format!("{prefix}{name}")));
+        }
+        let mut seen = BTreeSet::new();
+        Ok(candidates
+            .into_iter()
+            .filter_map(|candidate| crate::program::canonical(&candidate).ok())
+            .filter(|candidate| seen.insert(candidate.clone()))
+            .collect())
     }
 
     pub(super) fn file_method(
@@ -215,8 +200,20 @@ impl QlieVm {
                 }
                 let pending = self.file_operation.as_mut().unwrap();
                 ensure!(pending.owner == owner, "QLIE text file completion owner");
-                let Some((filename, lines)) = pending.task.try_take()? else {
-                    return Ok(false);
+                let (filename, lines) = match pending.task.try_take() {
+                    Ok(Some(done)) => done,
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        self.file_operation = None;
+                        self.degrade_asset("text", &owner.4, format!("{error:#}"));
+                        let object = self
+                            .objects
+                            .get_mut(id)
+                            .context("QLIE file object absent")?;
+                        object.lines.clear();
+                        object.asset = None;
+                        return Ok(true);
+                    }
                 };
                 self.file_operation = None;
                 let object = self

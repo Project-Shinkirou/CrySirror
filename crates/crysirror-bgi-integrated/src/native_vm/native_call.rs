@@ -5310,7 +5310,7 @@ pub mod opcodes {
     ///
     /// # Port
     ///
-    /// Audit status: deferred (ADR 0003). Deferred: the port writes and deletes a BGIxxxxxxxx.tmp file without the directory creation or impersonation.
+    /// Audit status: deferred (ADR 0003). Deferred: the host probes the resolved directory without Windows shell-user impersonation.
     pub const SYS81_TEST_PATH_WRITABLE: NativeOpcode = NativeOpcode {
         group: 0x81,
         id: 0x2F,
@@ -9825,27 +9825,6 @@ pub mod opcodes {
     pub const GRAPH90_GET_WINDOW_VALID_REGION: NativeOpcode = NativeOpcode {
         group: 0x90,
         id: 0x89,
-    };
-    /// `90:8A` sets legacy window line spacing as a percentage.
-    pub const GRAPH90_SET_WINDOW_LINE_SPACING: NativeOpcode = NativeOpcode {
-        group: 0x90,
-        id: 0x8A,
-    };
-    /// `90:8C` enables the backing bitmap's contribution to a window.
-    pub const GRAPH90_ENABLE_WINDOW_BACKING: NativeOpcode = NativeOpcode {
-        group: 0x90,
-        id: 0x8C,
-    };
-    /// `90:8D` blits a resource to the legacy window backing bitmap.
-    pub const GRAPH90_BLIT_WINDOW_BACKING: NativeOpcode = NativeOpcode {
-        group: 0x90,
-        id: 0x8D,
-    };
-    /// `90:8E` in the legacy dispatcher fills the independent window bitmap.
-    /// It takes the live window handle and packed ARGB value in BP order.
-    pub const GRAPH90_FILL_WINDOW_BACKING: NativeOpcode = NativeOpcode {
-        group: 0x90,
-        id: 0x8E,
     };
     /// `90:90` — `Graph90_90_StartWindowMessageProcedure`, BGI 1.622 handler `sub_47EAA0`.
     ///
@@ -36061,38 +36040,6 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         notes: "sub_47EA50 -> sub_4630C0: valid region into four DWORDs; unknown window fatal.",
     },
     NativeOpcodeSpec {
-        opcode: opcodes::GRAPH90_SET_WINDOW_LINE_SPACING,
-        symbol: "Graph90_8A_SetWindowLineSpacing",
-        parameters: GRAPH91_WINDOW_LINE_SPACING_PARAMETERS,
-        returns: "void or script error",
-        scheduling: NativeSchedulingEffect::Continue,
-        notes: "legacy 439E40 -> 413B00 stores the window line gap percentage (0..800).",
-    },
-    NativeOpcodeSpec {
-        opcode: opcodes::GRAPH90_ENABLE_WINDOW_BACKING,
-        symbol: "Graph90_8C_EnableWindowBacking",
-        parameters: GRAPH92_TEXT_OBJECT_VALUE_PARAMETERS,
-        returns: "void",
-        scheduling: NativeSchedulingEffect::Continue,
-        notes: "legacy 439F00 -> 413090 controls the window backing pass before child draws.",
-    },
-    NativeOpcodeSpec {
-        opcode: opcodes::GRAPH90_BLIT_WINDOW_BACKING,
-        symbol: "Graph90_8D_BlitWindowBacking",
-        parameters: GRAPH92_TEXT_OBJECT_COMPOSITE_PARAMETERS,
-        returns: "void or script error",
-        scheduling: NativeSchedulingEffect::Continue,
-        notes: "legacy 439F40 -> 4130E0 blits a bitmap into the window using x, y, mode and level.",
-    },
-    NativeOpcodeSpec {
-        opcode: opcodes::GRAPH90_FILL_WINDOW_BACKING,
-        symbol: "Graph90_8E_FillWindowBacking",
-        parameters: GRAPH92_TEXT_OBJECT_VALUE_PARAMETERS,
-        returns: "void",
-        scheduling: NativeSchedulingEffect::Continue,
-        notes: "legacy 43A030 -> 4130B0 fills the full window backing bitmap.",
-    },
-    NativeOpcodeSpec {
         opcode: opcodes::GRAPH90_START_WINDOW_MESSAGE_PROCEDURE,
         symbol: "Graph90_90_StartWindowMessageProcedure",
         parameters: GRAPH90_START_WINDOW_MESSAGE_PROCEDURE_PARAMETERS,
@@ -39278,10 +39225,6 @@ const TARGET_CONFIRMED_OPCODES: &[NativeOpcode] = &[
     opcodes::GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION,
     opcodes::GRAPH90_SET_WINDOW_VALID_REGION,
     opcodes::GRAPH90_GET_WINDOW_VALID_REGION,
-    opcodes::GRAPH90_SET_WINDOW_LINE_SPACING,
-    opcodes::GRAPH90_ENABLE_WINDOW_BACKING,
-    opcodes::GRAPH90_BLIT_WINDOW_BACKING,
-    opcodes::GRAPH90_FILL_WINDOW_BACKING,
     opcodes::GRAPH90_START_WINDOW_MESSAGE_PROCEDURE,
     opcodes::GRAPH90_CONFIGURE_MESSAGE_CARET_FRAMES,
     opcodes::GRAPH90_SET_MESSAGE_CARET_FRAME_DELAY,
@@ -39633,10 +39576,6 @@ const PORTABLE_EQUIVALENT_OPCODES: &[NativeOpcode] = &[
     opcodes::GRAPH90_SET_WINDOW_DRAW_ENABLED,
     opcodes::GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION,
     opcodes::GRAPH90_GET_WINDOW_VALID_REGION,
-    opcodes::GRAPH90_SET_WINDOW_LINE_SPACING,
-    opcodes::GRAPH90_ENABLE_WINDOW_BACKING,
-    opcodes::GRAPH90_BLIT_WINDOW_BACKING,
-    opcodes::GRAPH90_FILL_WINDOW_BACKING,
     opcodes::GRAPH90_SET_MESSAGE_CARET_FRAME_DELAY,
     opcodes::GRAPH90_SET_MESSAGE_CARET_POSITION,
     opcodes::GRAPH90_SET_TEXT_SHADOW_ENABLED,
@@ -40377,6 +40316,7 @@ pub fn scheduling_effect(opcode: NativeOpcode) -> NativeSchedulingEffect {
 pub struct NativeCallFrame {
     opcode: NativeOpcode,
     args: Vec<Value>,
+    text_encoding: Option<&'static encoding_rs::Encoding>,
     procedure_completion: Option<NativeProcedureCompletion>,
     procedure_start: Option<NativeProcedureStart>,
 }
@@ -40494,9 +40434,19 @@ impl NativeCallFrame {
         Self {
             opcode,
             args,
+            text_encoding: None,
             procedure_completion: None,
             procedure_start: None,
         }
+    }
+
+    pub(crate) fn set_text_encoding(&mut self, encoding: Option<&'static encoding_rs::Encoding>) {
+        self.text_encoding = encoding;
+    }
+
+    /// Code page used by the guest message before it was normalized to Unicode.
+    pub fn text_encoding(&self) -> Option<&'static encoding_rs::Encoding> {
+        self.text_encoding
     }
 
     pub fn opcode(&self) -> NativeOpcode {

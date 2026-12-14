@@ -39,6 +39,7 @@ pub const PAT_NO_STAND: u32 = 1 << 7;
 pub const PAT_PASS_THRU: u32 = 1 << 10;
 pub const PAT_CAM_PASS_THRU: u32 = 1 << 13;
 pub const PAT_WATER: u32 = 1 << 14;
+pub const PAT_SNOW: u32 = 1 << 17;
 pub const PAT_NO_EDGE_GRAB: u32 = 1 << 27;
 
 /// Surface type names by PAT bits 0–5 (the EBOOT's name table at
@@ -69,9 +70,20 @@ pub struct Edge {
     pub n0: Vec3,
     /// Edge: wall (front) normal; corner: wall normal B.
     pub n1: Vec3,
-    pub prev: Option<u16>,
-    pub next: Option<u16>,
+    pub prev: Option<usize>,
+    pub next: Option<usize>,
     pub flags: u16,
+}
+
+/// Links in a native feature database start at zero. Preserve that namespace
+/// when joining databases from multiple joints or level packages.
+pub(crate) fn append_edges(destination: &mut Vec<Edge>, source: &[Edge]) {
+    let base = destination.len();
+    destination.extend(source.iter().map(|edge| Edge {
+        prev: edge.prev.map(|index| base + index),
+        next: edge.next.map(|index| base + index),
+        ..*edge
+    }));
 }
 
 /// Edge flags (`sub_62EC50` prints them): `EdgeNoSwing` 0x1,
@@ -86,16 +98,109 @@ pub const EDGE_CAN_STAND: u16 = 0x2;
 pub const EDGE_CAN_HANG: u16 = 0x4;
 pub const EDGE_LADDER: u16 = 0x20;
 
+pub(crate) const MIN_SHIMMY_TRAVEL: f32 = f32::from_bits(0x3dd7_0a3e);
+pub(crate) const FULL_SHIMMY_TRAVEL: f32 = 0.55;
+
+/// Necessary free-path test for an ordinary ledge shuffle, *not* for
+/// explicit corner actions. 599B40 and 59B7B8 → 59B268 (sync and queued)
+/// measure travel in the requested direction on this owner's feature
+/// chain. This is the no-obstruction bound: the retail sweeps can shorten
+/// it further. 5A62D4 rejects values below the actual TOC float DB8634.
+pub(crate) fn has_shimmy_room(edges: &[Edge], start: usize, s: f32, travel: Vec3) -> bool {
+    shimmy_travel(edges, start, s, travel) >= MIN_SHIMMY_TRAVEL
+}
+
+// 5A5F14 also clamps the live input, not its derivative, by travel / .55.
+// Past that distance an unobstructed extension cannot affect the result.
+pub(crate) fn shimmy_travel(edges: &[Edge], start: usize, s: f32, travel: Vec3) -> f32 {
+    const END_RESERVE: f32 = 0.05;
+    let Some(mut e) = edges.get(start) else { return 0. };
+    let axis = e.p1 - e.p0;
+    let forward = axis.dot(travel) > 0.;
+    let length = axis.length();
+    let mut room = if forward { length - s } else { s }.clamp(0., length);
+    // The reserve is subtracted on a terminal extension, not for an
+    // unlinked current edge. Bound traversal even on a malformed cycle.
+    for depth in 0..edges.len() {
+        if room >= FULL_SHIMMY_TRAVEL + END_RESERVE { return FULL_SHIMMY_TRAVEL; }
+        let link = if forward { e.next } else { e.prev };
+        if link == Some(start) { return room; }
+        let next = link.and_then(|i| edges.get(i)).filter(|n| {
+            n.flags & (EDGE_CAN_HANG | EDGE_LADDER) != 0 && n.n1.dot(e.n1) >= 0.35
+        });
+        let Some(n) = next else {
+            return if depth == 0 { room } else { (room - END_RESERVE).max(0.) };
+        };
+        room += n.p0.distance(n.p1);
+        e = n;
+    }
+    // Incomplete/cyclic data does not establish a blocked end.
+    FULL_SHIMMY_TRAVEL
+}
+
+/// A necessary condition for the retail 0x587d08 pull-up off an unflagged
+/// grip. 0x6c5f50 (and the alternate 0x6c56b0) submit that same grip to
+/// 0x59aa48: candidate projection follows the original feature links
+/// (0x5072e4 copies the owner and selects +0x38/+0x3a). Both paths test
+/// bit 1 on the resulting feature. A nearby surface or *another* feature
+/// database is never a substitute. Passing this gate alone is not a pull-up.
+pub(crate) fn chain_has_standing_edge(edges: &[Edge], start: usize) -> bool {
+    if start >= edges.len() { return false; }
+    // Small prop DBs include the prologue's 12-edge handrail. Stay entirely
+    // on the stack for those. Keep the general path bounded even on cycles.
+    if edges.len() <= 64 {
+        let mut todo = 1u64 << start;
+        let mut seen = 0u64;
+        while todo != 0 {
+            let i = todo.trailing_zeros() as usize;
+            seen |= 1u64 << i;
+            let e = &edges[i];
+            if e.flags & EDGE_CAN_STAND != 0 { return true; }
+            for n in [e.prev, e.next].into_iter().flatten().filter(|&n| n < edges.len()) {
+                todo |= 1u64 << n;
+            }
+            todo &= !seen;
+        }
+    } else {
+        let mut todo = vec![start];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(i) = todo.pop() {
+            if !seen.insert(i) { continue; }
+            let Some(e) = edges.get(i) else { continue };
+            if e.flags & EDGE_CAN_STAND != 0 { return true; }
+            todo.extend([e.prev, e.next].into_iter().flatten());
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FeatureDb {
     pub edges: Vec<Edge>,
     pub corners: Vec<Edge>,
+    /// Per-edge native neighborhood membership. The unindexed path checks the
+    /// moving top normal at query time; an indexed DB visits its actual leaves.
+    pub(crate) query: Vec<EdgeQuery>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EdgeQuery { #[default] Linear, TreeLeaf, NotInTree }
+impl EdgeQuery {
+    pub(crate) fn accepts(self, edge: &Edge) -> bool {
+        match self { Self::Linear => edge.n0.y >= 0.707, Self::TreeLeaf => true, Self::NotInTree => false }
+    }
+}
+
+impl Edge {
+    pub(crate) fn transformed(self, m: Mat4) -> Self {
+        Self { p0: m.transform_point3(self.p0), p1: m.transform_point3(self.p1),
+            n0: m.transform_vector3(self.n0).normalize_or_zero(), n1: m.transform_vector3(self.n1).normalize_or_zero(), ..self }
+    }
 }
 
 impl FeatureDb {
     pub fn transformed(&self, m: Mat4) -> Self {
-        let tf = |e: &Edge| Edge { p0: m.transform_point3(e.p0), p1: m.transform_point3(e.p1), n0: m.transform_vector3(e.n0).normalize_or_zero(), n1: m.transform_vector3(e.n1).normalize_or_zero(), ..*e };
-        Self { edges: self.edges.iter().map(tf).collect(), corners: self.corners.iter().map(tf).collect() }
+        Self { query: self.query.clone(), edges: self.edges.iter().map(|e| e.transformed(m)).collect(), corners: self.corners.iter().map(|e| e.transformed(m)).collect() }
     }
 }
 
@@ -103,6 +208,12 @@ impl FeatureDb {
 /// art-group (prop) or world (level) frame.
 #[derive(Clone, Debug, Default)]
 pub struct Object {
+    /// hkpRigidBody embedded motion discriminator (+0xe8); absent for level geometry.
+    pub motion_type: Option<u8>,
+    pub mass_frame: Option<crate::prop_motion::MassFrame>,
+    /// For an articulated body: source-animation joint and fixed-body attachments.
+    pub attachments: Vec<crate::prop_motion::Attachment>,
+    pub render_joint: Option<crate::prop_motion::DrivenJoint>,
     pub joint: Option<usize>,
     pub triangles: Vec<Triangle>,
     pub features: FeatureDb,
@@ -115,7 +226,10 @@ pub fn feature_db(p: &Loaded, at: usize) -> Result<FeatureDb> {
     let (edges, corners) = (p.u32(at + 4)?, p.u32(at + 12)?);
     ensure!(edges <= MAX_FEATURES && corners <= MAX_FEATURES, "ND feature count");
     let v = |o: usize| -> Result<Vec3> { Ok(Vec3::new(p.f32(o)?, p.f32(o + 4)?, p.f32(o + 8)?)) };
-    let link = |x: u16| (x != 0xffff).then_some(x);
+    let link = |index: u16| -> Result<Option<usize>> {
+        ensure!(index == u16::MAX || u32::from(index) < edges, "ND edge link outside feature database");
+        Ok((index != u16::MAX).then_some(usize::from(index)))
+    };
     let edges = if edges == 0 {
         Vec::new()
     } else {
@@ -123,7 +237,7 @@ pub fn feature_db(p: &Loaded, at: usize) -> Result<FeatureDb> {
         (0..edges as usize)
             .map(|i| {
                 let e = base + 64 * i;
-                Ok(Edge { p0: v(e)?, p1: v(e + 0xc)?, n0: v(e + 0x18)?, n1: v(e + 0x24)?, prev: link(p.u16(e + 0x38)?), next: link(p.u16(e + 0x3a)?), flags: p.u16(e + 0x3c)? })
+                Ok(Edge { p0: v(e)?, p1: v(e + 0xc)?, n0: v(e + 0x18)?, n1: v(e + 0x24)?, prev: link(p.u16(e + 0x38)?)?, next: link(p.u16(e + 0x3a)?)?, flags: p.u16(e + 0x3c)? })
             })
             .collect::<Result<_>>()?
     };
@@ -138,7 +252,28 @@ pub fn feature_db(p: &Loaded, at: usize) -> Result<FeatureDb> {
             })
             .collect::<Result<_>>()?
     };
-    Ok(FeatureDb { edges, corners })
+    // 0x4f8318 takes two distinct paths. In an authored sphere tree only
+    // the leaf ids participate (0x4f5b38 child-pointer table +0x10).
+    // Without one the scan checks dot(transform^-1 * up, n0) >= 0.707.
+    let mut query = vec![EdgeQuery::Linear; edges.len()];
+    if !edges.is_empty() && let Ok(root) = p.ptr(at + 20) {
+        query.fill(EdgeQuery::NotInTree);
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node) { continue; }
+            ensure!(seen.len() <= MAX_FEATURES as usize * 2, "ND edge tree node count");
+            let count = usize::from(p.u16(node + 20)?);
+            if count == 0 {
+                let index = usize::from(p.u16(node + 22)?);
+                *query.get_mut(index).context("ND edge tree leaf outside edge table")? = EdgeQuery::TreeLeaf;
+            } else {
+                let children = p.ptr(node + 16)?;
+                for i in 0..count { stack.push(p.ptr(children + i*4)?); }
+            }
+        }
+    }
+    Ok(FeatureDb { edges, corners, query })
 }
 
 /// A Havok 6.1.0 binary packfile (big-endian, 4-byte pointers) inside
@@ -199,7 +334,7 @@ impl<'a> Packfile<'a> {
         Ok(Self { b, pointers, classes, root })
     }
     fn ptr(&self, at: usize) -> Result<usize> {
-        self.pointers.get(&at).copied().context("ND Havok pointer")
+        self.pointers.get(&at).copied().with_context(|| format!("ND Havok pointer at {at:#x}"))
     }
     fn u32(&self, at: usize) -> Result<u32> {
         be32(self.b, at)
@@ -217,10 +352,101 @@ impl<'a> Packfile<'a> {
         Ok((if n == 0 { 0 } else { self.ptr(at)? }, n))
     }
 
+    fn is_convex(&self,at:usize,depth:usize)->bool {
+        match self.classes.get(&at).map(String::as_str) {
+            Some("hkpBoxShape"|"hkpConvexVerticesShape")=>true,
+            Some("hkpConvexTranslateShape") if depth<16=>self.ptr(at+0x18).is_ok_and(|c|self.is_convex(c,depth+1)),
+            _=>false,
+        }
+    }
+    fn gadget(&self, s:&crate::skeleton::Skeleton)->Result<crate::gadget::Definition>{
+        use crate::gadget::{Definition,Body,Cone};
+        let class=|o:usize,n:&str| self.classes.get(&o).is_some_and(|v|v==n);
+        let (&rag,_)=self.classes.iter().find(|(_,v)|v.as_str()=="hkaRagdollInstance").context("accessory ragdoll")?;
+        let (list,n)=self.array(rag+8)?; ensure!(n>1 && n<=128,"accessory body count");
+        let (ix,nj)=self.array(rag+32)?;let es=self.ptr(rag+44)?;
+        let (&mapper,_)=self.classes.iter().find(|(o,n)|n.as_str()=="hkaSkeletonMapperData"&&self.pointers.get(o)==Some(&es)).context("accessory render mapper")?;
+        let (maps,nm)=self.array(mapper+8)?;
+        let matrix=|o:usize| -> Result<Mat4> { Ok(Mat4::from_cols(self.vec3(o)?.extend(0.),self.vec3(o+16)?.extend(0.),self.vec3(o+32)?.extend(0.),self.vec3(o+48)?.extend(1.))) };
+        let body_ptrs=(0..n).map(|i|self.ptr(list+4*i)).collect::<Result<Vec<_>>>()?;
+        let mut bodies=vec![];
+        for (i,&r) in body_ptrs.iter().enumerate(){
+            let shape=self.ptr(r+16)?;ensure!(class(r,"hkpRigidBody")&&class(shape,"hkpCapsuleShape"),"unsupported accessory shape");
+            let j=(0..nj).find(|j|self.u32(ix+4*j).ok()==Some(i as u32)).context("accessory ragdoll bone")?;
+            let e=(0..nm).map(|m|maps+64*m).find(|e|self.b.get(*e..*e+2)==Some(&(j as u16).to_be_bytes())).context("accessory mapped bone")?;
+            let render=u16::from_be_bytes(self.b[e+2..e+4].try_into()?) as usize;
+            ensure!(render<s.names.len(),"accessory mapper joint out of render rig");
+            let inv=self.f32(r+428)?;let bind=matrix(r+0xf0)?;let radius=self.f32(shape+16)?;
+            ensure!(inv.is_finite()&&inv>=0.&&radius>0.&&radius.is_finite()&&bind.is_finite(),"accessory body data");
+            bodies.push(Body{joint:render,bind,mass:(inv>0.).then(||inv.recip()),ends:[self.vec3(shape+32)?,self.vec3(shape+48)?],radius});
+        }
+        let(c,nc)=self.array(rag+20)?;let mut cones=vec![];
+        for i in 0..nc {
+            let slot=c+4*i;
+            let Some(&c)=self.pointers.get(&slot) else {ensure!(self.u32(slot)?==0,"invalid accessory constraint slot");continue};
+            let d=self.ptr(c+12)?;
+            ensure!(class(d,"hkpRagdollConstraintData")&&self.b[d+16..d+18]==[0,2],"unsupported accessory constraint");
+            let indices=[self.ptr(c+20)?,self.ptr(c+24)?].map(|v|body_ptrs.iter().position(|b|*b==v));
+            let [Some(a),Some(b)]=indices else {anyhow::bail!("accessory joint body reference")};
+            let twist=[self.f32(d+0x104)?,self.f32(d+0x108)?];let swing=self.f32(d+0x11c)?;
+            let plane=[self.f32(d+0x12c)?,self.f32(d+0x130)?];
+            // These three hair constraints all have a plane range enclosing
+            // their cone. A narrower independent plane needs a different solver.
+            ensure!(plane[0]<=-swing&&swing<=plane[1]&&self.b[d+0xa2]==0,"unsupported independent plane or angular motor");
+            cones.push(Cone{ab:[a,b],frames:[matrix(d+32)?,matrix(d+96)?],twist,swing});
+        }
+        Ok(Definition{bodies,cones,parents:s.parents.clone(),names:s.names.clone(),bind:s.inverse_bind.iter().map(|m|Mat4::from_cols_array(m).inverse()).collect()})
+    }
+
+    /// Read the fixed/dynamic pairs and their mapper, not every coincident
+    /// rigid body in an HK stream. Unsupported constraint models are left
+    /// alone, never launched as unconstrained debris.
+    fn suspended_prop(&self,s:&crate::skeleton::Skeleton)->Result<Vec<Object>> {
+        use crate::prop_motion::{MassFrame,Attachment,DrivenJoint};
+        let Some((&rag,_))=self.classes.iter().find(|(_,c)|c.as_str()=="hkaRagdollInstance") else{return Ok(vec![])};
+        let (bodies,n)=self.array(rag+8)?; if n!=2 {return Ok(vec![])}
+        let body=[self.ptr(bodies)?,self.ptr(bodies+4)?];
+        let frame=|r:usize|->Result<Mat4> {Ok(Mat4::from_cols(self.vec3(r+0xf0)?.extend(0.),self.vec3(r+0x100)?.extend(0.),
+            self.vec3(r+0x110)?.extend(0.),self.vec3(r+0x120)?.extend(1.)))};
+        let Some(i)=body.iter().position(|&r|self.f32(r+428).is_ok_and(|f|f>0.)) else{return Ok(vec![])};
+        let (r,f)=(body[i],body[1-i]); if self.f32(f+428)?!=0. {return Ok(vec![])}
+        let (constraints,nc)=self.array(rag+0x14)?; if nc==0||nc>64{return Ok(vec![])}
+        let mut attachments=vec![];
+        for ci in 0..nc {
+            let c=self.ptr(constraints+4*ci)?;let d=self.ptr(c+0xc)?;
+            if self.classes.get(&d).map(String::as_str)!=Some("hkpStiffSpringConstraintData")
+                || self.b.get(d+0x10..d+0x12)!=Some(&[0,3]) || self.b.get(d+0x40..d+0x42)!=Some(&[0,6]) {return Ok(vec![])}
+            let (a,b)=(self.ptr(c+0x14)?,self.ptr(c+0x18)?);
+            let (pa,pb)=match (a,b){(a,b) if a==r&&b==f=>(0x20,0x30),(a,b) if a==f&&b==r=>(0x30,0x20),_=>return Ok(vec![])};
+            let rest=self.f32(d+0x44)?; ensure!(rest.is_finite()&&rest>0.,"invalid stiff spring length");
+            attachments.push(Attachment{at:self.vec3(d+pa)?,fixed:frame(f)?.transform_point3(self.vec3(d+pb)?),rest});
+        }
+        // ragdoll bones → rigid-body indices, then FromRagdollMapping
+        // (skeleton A = embedded ragdoll, B = external animation skeleton).
+        let (indices,nj)=self.array(rag+0x20)?;
+        let Some(rag_joint)=(0..nj).find(|j|self.u32(indices+4*j).ok()==Some(i as u32)) else{return Ok(vec![])};
+        let embedded=self.ptr(rag+0x2c)?;
+        let Some((&mapper,_))=self.classes.iter().find(|(m,c)|c.as_str()=="hkaSkeletonMapperData"&&self.pointers.get(&(**m))==Some(&embedded)) else{return Ok(vec![])};
+        let (maps,nmap)=self.array(mapper+8)?;
+        let Some(entry)=(0..nmap).map(|k|maps+64*k).find(|e|self.b.get(*e..e+2)==Some(&(rag_joint as u16).to_be_bytes()))else{return Ok(vec![])};
+        let j=u16::from_be_bytes(self.b[entry+2..entry+4].try_into()?) as usize;
+        let Some(name)=s.names.get(j)else{return Ok(vec![])};
+        let bind=frame(r)?;
+        let mass=MassFrame{convex:self.is_convex(self.ptr(r+0x10)?,0),bind,local_center:self.vec3(r+368)?,inverse_inertia:self.vec3(r+416)?,inverse_mass:self.f32(r+428)?};
+        let mut triangles=vec![];self.shape(self.ptr(r+0x10)?,bind,&mut triangles,0)?;
+        let joint_bind=Mat4::from_cols_array(&s.inverse_bind[j]).inverse();
+        let parent_bind_inverse=s.parents[j].map_or(Mat4::IDENTITY,|p|Mat4::from_cols_array(&s.inverse_bind[p]));
+        let moving=Object{joint:Some(j),motion_type:self.b.get(r+0xe8).copied(),mass_frame:Some(mass),
+            render_joint:Some(DrivenJoint{name:name.clone(),joint_bind,parent_bind_inverse}),attachments,triangles,..Default::default()};
+        let mut fixed=vec![];self.shape(self.ptr(f+0x10)?,frame(f)?,&mut fixed,0)?;
+        Ok(vec![Object{triangles:fixed,..Default::default()},moving])
+    }
     /// Triangles of shape `at` under `m`.
     fn shape(&self, at: usize, m: Mat4, out: &mut Vec<Triangle>, depth: usize) -> Result<()> {
         ensure!(depth < 16, "ND Havok shape depth");
         match self.classes.get(&at).map(String::as_str) {
+            Some("hkpConvexTranslateShape") => self.shape(self.ptr(at+0x18)?,
+                m * Mat4::from_translation(self.vec3(at+0x20)?),out,depth+1)?,
             Some("hkpListShape") => {
                 let (children, n) = self.array(at + 0x18)?;
                 for i in 0..n {
@@ -361,7 +587,24 @@ pub fn prop_objects(p: &Loaded, bind: &dyn Fn(usize) -> Option<Mat4>) -> Result<
                 Some(db) => feature_db(p, db)?.transformed(m),
                 None => FeatureDb::default(),
             };
-            out.push(Object { joint, triangles, features });
+            let mass=crate::prop_motion::MassFrame {
+                convex:havok.is_convex(havok.ptr(r+0x10)?,0),bind:m*body, local_center:havok.vec3(r+368)?, inverse_inertia:havok.vec3(r+416)?, inverse_mass:havok.f32(r+428)?,
+            };
+            out.push(Object { attachments:vec![],render_joint:None,mass_frame: Some(mass), motion_type:Some(*havok.b.get(r+0xe8).context("Havok body motion type")?), joint, triangles, features });
+        }
+    }
+    // Ragdoll-body props store their Havok pack in JOINT_HIERARCHY,
+    // not COLLISION_DATA_FOREGROUND. Keep complex character articulation
+    // separate from the fixed/dynamic prop path.
+    if out.is_empty() {
+        for sk in p.directory.items.iter().filter(|i| i.kind=="JOINT_HIERARCHY") {
+            let at=sk.payload_offset as usize;
+            let Ok(aux)=p.ptr(at+0x18) else{continue};
+            let Ok(wrapper)=p.ptr(aux+0x4c) else{continue};
+            if p.data.get(wrapper+16..wrapper+24)!=Some(&[0x57,0xe0,0xe0,0x57,0x10,0xc0,0xc0,0x10]) {continue}
+            let hk=Packfile::read(&p.data,wrapper+16)?;
+            let skeleton=crate::skeleton::read(p,at)?;
+            out.extend(hk.suspended_prop(&skeleton)?);
         }
     }
     Ok(out)
@@ -405,15 +648,59 @@ pub fn level_object(p: &Loaded) -> Result<Object> {
     let mut features = FeatureDb::default();
     for item in p.directory.items.iter().filter(|i| i.kind == "FEATURE_DB_2") {
         let db = feature_db(p, item.payload_offset as usize)?;
-        features.edges.extend(db.edges);
+        append_edges(&mut features.edges, &db.edges);
         features.corners.extend(db.corners);
+        features.query.extend(db.query);
     }
-    Ok(Object { joint: None, triangles, features })
+    Ok(Object { attachments:vec![],render_joint:None,mass_frame:None, motion_type:None, joint: None, triangles, features })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shimmy_room_uses_the_requested_chain_and_original_comparison() {
+        // tools/replay_nd_shimmy_reach.py: same owner, unobstructed
+        // short current edge and a separate linked continuation.
+        let edge = |len, prev, next| Edge {
+            p0: Vec3::ZERO, p1: Vec3::X * len, n0: Vec3::Y, n1: Vec3::Z,
+            prev, next, flags: EDGE_CAN_HANG,
+        };
+        let mut db = [edge(0.085, None, Some(1)), edge(0.115, Some(0), None)];
+        let room = |db: &[Edge]| has_shimmy_room(db, 0, 0.0425, Vec3::X);
+        assert!(room(&db)); // .0425 + .115 - .05
+        assert!(!has_shimmy_room(&db, 0, 0.0425, -Vec3::X));
+        assert!(!has_shimmy_room(&db, 0, 0.085, Vec3::X));
+        db[1].flags = 0;
+        assert!(!room(&db));
+        db[1].flags = EDGE_LADDER;
+        assert!(room(&db));
+        db[1].n1 = Vec3::X;
+        assert!(!room(&db));
+        let short = [edge(0.061519, None, Some(1)), edge(0.028492, Some(0), None)];
+        assert!(!has_shimmy_room(&short, 1, 0.014246, -Vec3::X));
+        assert!(!has_shimmy_room(&short, 1, 0.014246, Vec3::X));
+        let straight = [edge(0.5, None, None)];
+        assert!(!has_shimmy_room(&straight, 0, f32::from_bits(0x3dd7_0a3d), -Vec3::X));
+        assert!(has_shimmy_room(&straight, 0, f32::from_bits(0x3dd7_0a3e), -Vec3::X));
+    }
+
+    #[test]
+    fn standing_requires_a_link_from_the_original_grip_even_on_coincident_geometry() {
+        let e = |prev, next, flags| Edge { p0: Vec3::ZERO, p1: Vec3::X,
+            n0: Vec3::Y, n1: Vec3::Z, prev, next, flags };
+        for n in [4, 66] {
+            let mut db = vec![e(None, None, 0xa005); n];
+            db[0].next = Some(1); db[1].next = Some(0); // Closed non-standing rail.
+            db[2].flags |= EDGE_CAN_STAND; // Coincident, but unrelated.
+            assert!(!chain_has_standing_edge(&db, 0));
+            db[1].prev = Some(2);
+            assert!(chain_has_standing_edge(&db, 0)); // Linked, including second hop.
+            db[1].prev = Some(n + 1);
+            assert!(!chain_has_standing_edge(&db, 0));
+        }
+    }
 
     #[test]
     fn hull_of_a_cube_has_twelve_outward_triangles() {
@@ -430,5 +717,235 @@ mod tests {
             assert!(n.dot(c) > 0., "outward winding");
             assert!(t.iter().all(|v| v.abs().max_element() > 0.499), "faces on the planes");
         }
+    }
+}
+
+
+/// Separate actor accessory pack (not the owner's main body). The embedded
+/// skeleton's body order is not interchangeable with the render palette.
+pub(crate) fn jointed_accessory(p:&Loaded,s:&crate::skeleton::Skeleton)->Result<crate::gadget::Definition>{
+    let item=p.directory.items.iter().find(|i|i.kind=="COLLISION_HAVOK_JOINTED").context("jointed accessory item")?;
+    let at=item.payload_offset as usize;let size=p.u32(at+16)? as usize;
+    let end=(at+32).checked_add(size).context("accessory size")?;
+    let b=p.data.get(..end).context("truncated accessory")?;
+    Packfile::read(b,at+32)?.gadget(s)
+}
+/// Main actor, not the extra physics slot used by hair. Resolve both the
+/// embedded skeleton and the from-ragdoll mapping: rigid body order is NOT
+/// the render hierarchy, and intermediary chain joints have no simple map.
+pub(crate) fn actor_physics(
+    p: &Loaded,
+    s: &crate::skeleton::Skeleton,
+) -> Result<crate::character_physics::Rig> {
+    for item in &p.directory.items {
+        let at = item.payload_offset as usize;
+        let base = match item.kind.as_str() {
+            "JOINT_HIERARCHY" => {
+                let Ok(aux) = p.ptr(at + 0x18) else { continue };
+                let Ok(wrapper) = p.ptr(aux + 0x4c) else {
+                    continue;
+                };
+                wrapper + 16
+            }
+            "COLLISION_HAVOK_JOINTED" => at + 32,
+            _ => continue,
+        };
+        if p.data.get(base..base + 8) == Some(&[0x57, 0xe0, 0xe0, 0x57, 0x10, 0xc0, 0xc0, 0x10]) {
+            return Packfile::read(&p.data, base)?.character(s);
+        }
+    }
+    anyhow::bail!("actor has no attached physics skeleton")
+}
+
+impl Packfile<'_> {
+    fn character(&self, s: &crate::skeleton::Skeleton) -> Result<crate::character_physics::Rig> {
+        use crate::character_physics::{Capsule, Limit, Link, Rig};
+        let class = |o: usize, n: &str| self.classes.get(&o).is_some_and(|v| v == n);
+        let (&rag, _) = self
+            .classes
+            .iter()
+            .find(|(_, v)| v.as_str() == "hkaRagdollInstance")
+            .context("actor ragdoll")?;
+        let (list, n) = self.array(rag + 8)?;
+        let (ix, nj) = self.array(rag + 32)?;
+        ensure!(
+            n > 1 && n <= 128 && nj >= n && nj <= 1024,
+            "actor body/bone count"
+        );
+        let es = self.ptr(rag + 44)?;
+        let (&mapper, _) = self
+            .classes
+            .iter()
+            .find(|(o, c)| {
+                c.as_str() == "hkaSkeletonMapperData" && self.pointers.get(o) == Some(&es)
+            })
+            .context("actor from-ragdoll mapper")?;
+        let (maps, nm) = self.array(mapper + 8)?;
+        let (chains, nc) = self.array(mapper + 20)?;
+        ensure!(nm <= nj && nc <= nj, "actor mapper bounds");
+        let body_ptrs = (0..n)
+            .map(|i| self.ptr(list + 4 * i))
+            .collect::<Result<Vec<_>>>()?;
+        let index = |j: usize| -> Result<usize> {
+            ensure!(j < nj, "actor physics bone");
+            let i = self.u32(ix + 4 * j)? as usize;
+            ensure!(i < n, "invalid body ID");
+            Ok(i)
+        };
+        let frame = |o: usize| -> Result<Mat4> {
+            let m = Mat4::from_cols(
+                self.vec3(o)?.extend(0.),
+                self.vec3(o + 16)?.extend(0.),
+                self.vec3(o + 32)?.extend(0.),
+                self.vec3(o + 48)?.extend(1.),
+            );
+            ensure!(
+                m.is_finite() && (m.determinant() - 1.).abs() < 0.01,
+                "invalid HK joint frame"
+            );
+            Ok(m)
+        };
+        let mut map = vec![None; n];
+        for k in 0..nm {
+            let e = maps + 64 * k;
+            let ids = self.u32(e)?;
+            let i = index((ids >> 16) as usize)?;
+            let j = (ids & 65535) as usize;
+            ensure!(
+                j < s.names.len() && map[i].is_none(),
+                "invalid mapped joint"
+            );
+            let rotation = glam::Quat::from_xyzw(
+                self.f32(e + 32)?,
+                self.f32(e + 36)?,
+                self.f32(e + 40)?,
+                self.f32(e + 44)?,
+            );
+            let t = self.vec3(e + 16)?;
+            ensure!(
+                t.is_finite()
+                    && rotation.is_normalized()
+                    && self.vec3(e + 48)?.abs_diff_eq(Vec3::ONE, 1e-4),
+                "invalid actor mapper transform"
+            );
+            map[i] = Some((j, Mat4::from_rotation_translation(rotation, t)));
+        }
+        let (parents, np) = self.array(es + 4)?;
+        ensure!(np == nj, "actor hierarchy size");
+        let mut spans = vec![];
+        for k in 0..nc {
+            let e = chains + 112 * k;
+            let src = self.u32(e)?;
+            let dst = self.u32(e + 4)?;
+            let (from, to) = ((src >> 16) as usize, (src & 65535) as usize);
+            let (a, b) = (index(from)?, index(to)?);
+            ensure!(
+                map[a].is_some_and(|m| m.0 == (dst >> 16) as usize)
+                    && map[b].is_some_and(|m| m.0 == (dst & 65535) as usize),
+                "unknown actor mapper chain"
+            );
+            let mut p = to;
+            for _ in 0..nj {
+                let at = parents + 2 * p;
+                p = u16::from_be_bytes(self.b.get(at..at + 2).context("actor parent")?.try_into()?)
+                    as usize;
+                if p == from {
+                    break;
+                }
+                spans.push((index(p)?, a, b));
+            }
+            ensure!(p == from, "cyclic physics chain");
+        }
+        let mut bodies = Vec::with_capacity(n);
+        for (i, &r) in body_ptrs.iter().enumerate() {
+            let shape = self.ptr(r + 16)?;
+            ensure!(
+                class(r, "hkpRigidBody") && class(shape, "hkpCapsuleShape"),
+                "unsupported actor shape"
+            );
+            let inverse_mass = self.f32(r + 428)?;
+            let inverse_inertia = self.vec3(r + 416)?;
+            let radius = self.f32(shape + 16)?;
+            ensure!(
+                inverse_mass.is_finite()
+                    && inverse_mass > 0.
+                    && radius > 0.
+                    && radius.is_finite()
+                    && inverse_inertia.is_finite()
+                    && inverse_inertia.min_element() > 0.,
+                "invalid actor mass/shape"
+            );
+            ensure!(
+                map[i].is_some() || spans.iter().any(|s| s.0 == i),
+                "unmapped actor body"
+            );
+            // BCAS20097 class metadata: hkpEntity.material +84 (D89F00),
+            // friction +4, restitution +8 (E1A8E0/E1A8F8). hkMotionState
+            // damping at A4/A8 (D8DFB0/D8DFC8).
+            bodies.push(Capsule {
+                map: map[i],
+                bind: frame(r + 0xf0)?,
+                mass: inverse_mass.recip(),
+                inertia: inverse_inertia.recip(),
+                center: self.vec3(r + 368)?,
+                ends: [self.vec3(shape + 32)?, self.vec3(shape + 48)?],
+                radius,
+                friction: self.f32(r + 0x88)?,
+                restitution: self.f32(r + 0x8c)?,
+                damping: [self.f32(r + 0x194)?, self.f32(r + 0x198)?],
+            });
+        }
+        let (constraints, nn) = self.array(rag + 20)?;
+        ensure!(nn + 1 == n, "unrecognized actor graph");
+        let mut links = Vec::with_capacity(nn);
+        for k in 0..nn {
+            let c = self.ptr(constraints + 4 * k)?;
+            let d = self.ptr(c + 12)?;
+            let part = |ptr: usize| {
+                body_ptrs
+                    .iter()
+                    .position(|&b| b == ptr)
+                    .context("actor link target")
+            };
+            let child = part(self.ptr(c + 20)?)?;
+            let parent = part(self.ptr(c + 24)?)?;
+            ensure!(
+                child != parent && self.u32(d + 16)? >> 16 == 2 && self.b.get(d + 0xa2) == Some(&0),
+                "unsupported actor frame or enabled angular motor"
+            );
+            let limit = if class(d, "hkpLimitedHingeConstraintData") {
+                ensure!(self.u32(d + 0xc0)? == 0x000e0100, "unsupported hinge axis");
+                Limit::Hinge([self.f32(d + 0xc4)?, self.f32(d + 0xc8)?])
+            } else if class(d, "hkpRagdollConstraintData") {
+                ensure!(
+                    self.u32(d + 0x110)? == 0x00100100
+                        && self.u32(d + 0x114)? >> 16 == 0
+                        && self.u32(d + 0x124)? == 0x00100100
+                        && self.u32(d + 0x128)? >> 16 == 0x0101,
+                    "unsupported actor cone axis"
+                );
+                Limit::Cone {
+                    twist: [self.f32(d + 0x104)?, self.f32(d + 0x108)?],
+                    swing: self.f32(d + 0x11c)?,
+                    plane: [self.f32(d + 0x12c)?, self.f32(d + 0x130)?],
+                }
+            } else {
+                anyhow::bail!("unresolved actor constraint")
+            };
+            links.push(Link {
+                child,
+                parent,
+                frames: [frame(d + 32)?, frame(d + 96)?],
+                limit,
+            });
+        }
+        ensure!(bodies[0].map.is_some(), "missing root");
+        Ok(Rig {
+            bodies,
+            links,
+            spans,
+            parents: s.parents.clone(),
+            names: s.names.clone(),
+        })
     }
 }

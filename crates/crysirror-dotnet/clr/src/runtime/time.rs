@@ -5,10 +5,12 @@ use std::sync::OnceLock;
 use std::time::{Instant, UNIX_EPOCH};
 mod json;
 mod calendar;
+mod civil;
 mod local;
 mod parse;
 pub(super) mod zone;
 mod span;
+pub(super) mod utf8;
 #[cfg(test)]
 mod span_tests;
 pub(crate) mod format;
@@ -45,6 +47,10 @@ pub(super) fn is_time_value(name: &str) -> bool {
         name,
         "System.TimeSpan" | "System.DateTime" | "System.DateTimeOffset"
     )
+}
+// JSON and Utf8Formatter recognize only the original three time types.
+pub(super) fn is_time_record_type(name: &str) -> bool {
+    is_time_value(name) || matches!(name, "System.DateOnly" | "System.TimeOnly")
 }
 fn field(ty: &TypeHandle, token: u32) -> FieldHandle {
     FieldHandle::new(usize::MAX, token, ty.clone())
@@ -328,10 +334,52 @@ fn parse_span(text: &str, exact: Option<&str>) -> Result<i64> {
 }
 
 impl Runtime {
+    /// A `System.DateTime` (`kind`: 0 unspecified, 1 UTC, 2 local) or
+    /// `System.TimeSpan` (`kind` 0) value of `ticks`.
+    pub fn new_time_value(&mut self, name: &str, ticks: i64, kind: i32) -> Value {
+        self.time_value(name, ticks, kind, 0)
+    }
+
+    /// (ticks, kind) of a DateTime or TimeSpan value.
+    pub fn time_value_parts(&self, value: &Value) -> Result<(i64, i32)> {
+        Ok((self.time_get(value, TICKS)?, self.time_get(value, KIND)? as i32))
+    }
+
+    /// `DateTime.ToUniversalTime().Ticks`: local and unspecified values are
+    /// wall times of the local zone.
+    pub fn datetime_utc_ticks(&mut self, value: &Value) -> Result<i64> {
+        let (ticks, kind) = self.time_value_parts(value)?;
+        if kind == 1 {
+            return Ok(ticks);
+        }
+        let minutes = self.local_offset_for_wall(ticks)?;
+        Ok(ticks - i64::from(minutes) * 600_000_000)
+    }
+
+    /// Allocate a managed box containing one System.TimeSpan with the given tick count.
+    pub fn boxed_timespan_ticks(&mut self, ticks: i64) -> Result<Value> {
+        let ty = self.builtin_type("System.TimeSpan");
+        self.box_for_type(Self::time_value_type(ty.clone(), ticks, 0, 0), &ty)
+    }
+
+    /// Inspect an exact managed TimeSpan box. Null and other live objects yield None.
+    pub fn unbox_timespan_ticks(&self, value: &Value) -> Result<Option<i64>> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Object(object) => match self.heap.get(*object)? {
+                ObjectData::Boxed { ty, .. } if ty.is_builtin() && self.base_type_name(ty)? == "System.TimeSpan" => {
+                    self.timespan_ticks(value).map(Some)
+                }
+                _ => Ok(None),
+            },
+            _ => Err(invalid("expected an object reference or null")),
+        }
+    }
+
     fn time_record(&self, value: &Value) -> Result<StructValue> {
         match self.deref(value)? {
             Value::Struct(s)
-                if s.ty.is_builtin() && is_time_value(&self.base_type_name(&s.ty)?) =>
+                if s.ty.is_builtin() && is_time_record_type(&self.base_type_name(&s.ty)?) =>
             {
                 Ok(*s)
             }
@@ -508,7 +556,7 @@ impl Runtime {
         };
         let actual_name = self.base_type_name(actual)?;
         if !actual.is_builtin()
-            || !(is_time_value(&actual_name) || actual_name == "System.TimeZoneInfo")
+            || !(is_time_record_type(&actual_name) || actual_name == "System.TimeZoneInfo")
             || !e.owner.is_builtin()
             || !e.signature.has_this
         {
@@ -517,15 +565,20 @@ impl Runtime {
         let declared = self.base_type_name(&e.owner)?;
         if !matches!(
             declared.as_str(),
-            "System.Object" | "System.ValueType" | "System.IComparable" | "System.IFormattable" | "System.IEquatable`1"
+            "System.Object" | "System.ValueType" | "System.IComparable" | "System.IFormattable" | "System.IEquatable`1" | "System.IComparable`1"
         ) || !matches!(
             e.name.as_str(),
             "ToString" | "GetHashCode" | "Equals" | "CompareTo"
         ) {
             return Ok(None);
         }
+        // The declaring interface supplies !0. Keep it until time_call
+        // resolves the concrete receiver and validates the type argument.
+        if declared=="System.IEquatable`1" || declared=="System.IComparable`1" {
+            return Ok(Some(target.clone()));
+        }
         let mut forwarded = e.clone();
-        forwarded.owner = actual.clone();
+        std::sync::Arc::make_mut(&mut forwarded).owner = actual.clone();
         Ok(Some(CallTarget::External(forwarded)))
     }
     pub(crate) fn time_equal(&self, left: &Value, right: &Value) -> Result<Option<bool>> {
@@ -556,6 +609,9 @@ impl Runtime {
         if self.time_record(value).is_err() {
             return Ok(None);
         }
+        if self.base_type_name(&self.time_record(value)?.ty)? == "System.DateOnly" {
+            return Ok(Some((self.time_get(value, TICKS)? / DAY) as i32));
+        }
         Ok(Some(hash_ticks(self.time_comparison_ticks(value)?)))
     }
     pub(crate) fn time_text(&mut self, value: &Value) -> VmResult<Option<Vec<u16>>> {
@@ -570,6 +626,9 @@ impl Runtime {
         let Ok(r)=self.time_record(value) else{return Ok(None);};
         let name=self.base_type_name(&r.ty)?;
         let ticks=self.time_get(value,TICKS)?;
+        if matches!(name.as_str(), "System.DateOnly" | "System.TimeOnly") {
+            return self.civil_text(name == "System.DateOnly", ticks, &[], &Value::Null).map(Some);
+        }
         if name=="System.TimeSpan"{return Ok(Some(span_text(ticks,"c")?.encode_utf16().collect()));}
         let mut kind=self.time_get(value,KIND)? as i32;
         if name=="System.DateTime" && kind==2 && self.time_get(value,OFFSET)?!=0 {kind=3;}
@@ -589,6 +648,9 @@ impl Runtime {
             Ok(n) => n,
             Err(x) => return Some(Err(x.into())),
         };
+        if self.civil_parser(e).is_some() {
+            return Some(self.datetime_parse_call(e, args, false));
+        }
         if self.timespan_parse_interface(e) {
             return Some(self.timespan_text_call(e, args));
         }
@@ -631,7 +693,7 @@ impl Runtime {
         if name == "System.Diagnostics.Stopwatch" {
             return Some(self.stopwatch_call(e, args));
         }
-        if is_time_value(&name) {
+        if is_time_record_type(&name) {
             return Some(self.time_dispatch(e, args, &name));
         }
         if e.signature.has_this
@@ -657,6 +719,27 @@ impl Runtime {
                     Ok(n) => n,
                     Err(x) => return Some(Err(x.into())),
                 };
+                // The generic interfaces over the receiver's own type:
+                // IComparable<T>.CompareTo(T) and IEquatable<T>.Equals(T).
+                if matches!(name.as_str(), "System.IComparable`1" | "System.IEquatable`1") {
+                    if e.owner.generic_args.first() != Some(&r.ty) || args.len() != 2 || e.signature.params.len() != 1 {
+                        return None;
+                    }
+                    return Some((|| {
+                        if e.name == "Equals" {
+                            return Ok(Some(Value::I32(i32::from(self.time_equal(&args[0], &args[1])?.unwrap_or(false)))));
+                        }
+                        if e.name != "CompareTo" {
+                            return Err(unsupported(e));
+                        }
+                        let order = if actual == "System.TimeSpan" {
+                            self.timespan_ticks(&args[0])?.cmp(&self.timespan_ticks(&args[1])?)
+                        } else {
+                            self.time_comparison_ticks(&args[0])?.cmp(&self.time_comparison_ticks(&args[1])?)
+                        };
+                        Ok(Some(Value::I32(order as i32)))
+                    })());
+                }
                 return Some(self.time_dispatch(e, args, &actual));
             }
         }
@@ -671,6 +754,9 @@ impl Runtime {
         if name == "System.TimeSpan" {
             return self.timespan_call(e, args);
         }
+        if matches!(name, "System.DateOnly" | "System.TimeOnly") {
+            return self.civil_call(e, args, name);
+        }
         self.datetime_call(e, args, name == "System.DateTimeOffset")
     }
     fn timespan_call(&mut self, e: &ExternalMethod, args: &[Value]) -> VmResult<Option<Value>> {
@@ -678,7 +764,7 @@ impl Runtime {
         if matches!(n, "ToString" | "TryFormat" | "Parse" | "TryParse" | "ParseExact" | "TryParseExact") {
             return self.timespan_text_call(e, args);
         }
-        let p = self.external_key(e)?.parameter_types;
+        let p = self.external_key(e)?.parameter_types.clone();
         let this = if e.signature.has_this && n != ".ctor" {
             self.timespan_ticks(&args[0])?
         } else {
@@ -960,6 +1046,29 @@ fn compare_value(name: &str, a: i64, b: i64) -> Value {
     }))
 }
 
+fn shift_months(t: i64, n: &str, v: i32) -> Result<i64> {
+    let months = if n == "AddYears" {
+        if !(-10000..=10000).contains(&v) {
+            return Err(range("years outside range").into());
+        }
+        v * 12
+    } else {
+        if !(-120000..=120000).contains(&v) {
+            return Err(range("months outside range").into());
+        }
+        v
+    };
+    let (y, m, d) = date_parts(t)?;
+    let index = (y - 1) * 12 + m - 1 + months;
+    if !(0..9999 * 12).contains(&index) {
+        return Err(range("result year outside range").into());
+    }
+    let ny = index / 12 + 1;
+    let nm = index % 12 + 1;
+    let nd = d.min(month_days(ny, nm)?);
+    Ok(date_ticks(ny, nm, nd)? + t % DAY)
+}
+
 fn clock_ticks(a: &[Value]) -> Result<i64> {
     let h = a[0].as_i32()?;
     let m = a[1].as_i32()?;
@@ -1045,7 +1154,7 @@ impl Runtime {
         if let Some(result) = self.datetime_local_call(e, args, offset_type) {
             return result;
         }
-        let p = self.external_key(e)?.parameter_types;
+        let p = self.external_key(e)?.parameter_types.clone();
         let calendar_constructor = n == ".ctor" && !offset_type
             && p.iter().any(|part| part == "System.Globalization.Calendar");
         if e.signature.explicit_this || e.signature.generic_arity != 0
@@ -1343,27 +1452,7 @@ impl Runtime {
                 )?
             }
             ("AddMonths" | "AddYears", 2) => {
-                let v = args[1].as_i32()?;
-                let months = if n == "AddYears" {
-                    if !(-10000..=10000).contains(&v) {
-                        return Err(range("years outside range").into());
-                    }
-                    v * 12
-                } else {
-                    if !(-120000..=120000).contains(&v) {
-                        return Err(range("months outside range").into());
-                    }
-                    v
-                };
-                let (y, m, d) = date_parts(t)?;
-                let index = (y - 1) * 12 + m - 1 + months;
-                if !(0..9999 * 12).contains(&index) {
-                    return Err(range("result year outside range").into());
-                }
-                let ny = index / 12 + 1;
-                let nm = index % 12 + 1;
-                let nd = d.min(month_days(ny, nm)?);
-                self.date_make(offset_type, date_ticks(ny, nm, nd)? + t % DAY, k, off)?
+                self.date_make(offset_type, shift_months(t, n, args[1].as_i32()?)?, k, off)?
             }
             ("ToOffset", 2) if offset_type => {
                 let offset = checked_offset(self.timespan_ticks(&args[1])?)?;

@@ -58,7 +58,7 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     crysirror_bgi_integrated::flash::register(&mut registry)?;
     crysirror_softpal::register(&mut registry)?;
     crysirror_circus::register(&mut registry)?;
-    crysirror_cmvs::adapter::register(&mut registry)?;
+    crysirror_cmvs_integrated::register(&mut registry)?;
     crysirror_catsystem2::register(&mut registry)?;
     crysirror_majiro::adapter::register(&mut registry)?;
     crysirror_qlie::adapter::register(&mut registry)?;
@@ -71,16 +71,30 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     crysirror_system_nnn::installed::register(&mut registry)?;
     crysirror_system4::factory::register(&mut registry)?;
     crysirror_avg32::register(&mut registry)?;
+    crysirror_aoi::adapter::register(&mut registry)?;
+    crysirror_livemaker::register(&mut registry)?;
     crysirror_willplus::adapter::register(&mut registry)?;
     crysirror_cm3d2::register(&mut registry)?;
     crysirror_exhibit::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_rgss::register(&mut registry)?;
+    crysirror_rpg2k::register(&mut registry)?;
+    crysirror_wolf::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_rmmv::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_vnm::register(&mut registry)?;
     crysirror_renpy::adapter::register(&mut registry)?;
     crysirror_cocos2d::adapter::register(&mut registry)?;
     crysirror_tyrano::adapter::register(&mut registry)?;
     crysirror_amanatsu::register(&mut registry)?;
+    crysirror_pasture::adapter::register(&mut registry)?;
     #[cfg(feature = "unity-player")]
     crysirror_unity::player::register(&mut registry)?;
     crysirror_naughty_dog::register(&mut registry)?;
+    crysirror_srpgstudio::adapter::register(&mut registry)?;
+    crysirror_artemis::adapter::register(&mut registry)?;
+    crysirror_bishop::adapter::register(&mut registry)?;
     Ok(registry)
 }
 pub fn load_project(path: &Path) -> Result<Project> {
@@ -99,6 +113,9 @@ pub fn load_project(path: &Path) -> Result<Project> {
     }
     for c in project.clients.iter().filter(|c| c.adapter == "rfvp") {
         serde_json::from_value::<crysirror_rfvp_integrated::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == "cmvs") {
+        serde_json::from_value::<crysirror_cmvs_integrated::Config>(c.config.clone())?.validate()?;
     }
     for c in project.clients.iter().filter(|c| c.adapter == "reallive") {
         serde_json::from_value::<crysirror_reallive::Config>(c.config.clone())?.validate()?;
@@ -126,6 +143,18 @@ pub fn load_project(path: &Path) -> Result<Project> {
     }
     for c in project.clients.iter().filter(|c| c.adapter == "avg32") {
         serde_json::from_value::<crysirror_avg32::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_aoi::ENGINE_ID) {
+        serde_json::from_value::<crysirror_aoi::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == "artemis") {
+        serde_json::from_value::<crysirror_artemis::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_bishop::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_bishop::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_livemaker::ENGINE_ID) {
+        serde_json::from_value::<crysirror_livemaker::Config>(c.config.clone())?.validate()?;
     }
     Ok(project)
 }
@@ -245,6 +274,10 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::rgss_rtp::mount(&mut rt)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::rgss_rtp::mount_rpg2k(&mut rt)?;
     if plan.mounts.is_empty() {
         return Ok(Core::Plain(rt));
     }
@@ -404,6 +437,12 @@ fn load_fonts_with_override(rt: &mut Runtime, override_font: Option<&[u8]>) -> R
         rt.assets.text.add_font(alias, bytes.to_vec())?;
         rt.host.text.add_font(alias, bytes.to_vec())?;
     }
+    if rt.project.clients.iter().any(|client| client.adapter == "rgss") {
+        crate::rgss_fonts::load(rt)?;
+    }
+    if rt.project.clients.iter().any(|client| client.adapter == "rpg2k") {
+        crate::rgss_fonts::load_rpg2k(rt)?;
+    }
     if let Some(bytes) = override_font {
         rt.host.text.add_font("default", bytes.to_vec())?;
         rt.assets.text.add_font("default", bytes.to_vec())?;
@@ -508,9 +547,14 @@ pub fn materialize_canvases(renderer: &mut Renderer, rt: &mut Runtime) -> Result
     rt.prepare_world_photos(|scene,size,assets| renderer.world_photo(scene,size,assets));
     rt.prepare_frame_captures(|rt| {
         let _span = profiler.span(frame, "canvas.frame_capture");
-        let canvas = rt.project.canvas;
-        renderer.set_engine_frame(rt.host.engine.frame(canvas)?)?;
-        let image = renderer.capture(&rt.host.scene, &mut rt.assets, canvas, rt.project.background)?;
+        // The whole presented frame: 3D world and PBR views as well as layers.
+        let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
+        renderer.set_scene3d(snapshot.simple.as_ref())?;
+        renderer.set_pbr_scene(snapshot.pbr)?;
+        renderer.set_engine_frame(snapshot.layers)?;
+        renderer.set_transition(snapshot.transition)?;
+        let (canvas, background) = (rt.project.canvas, rt.project.background);
+        let image = rt.assets.with_frame_surfaces(snapshot.surfaces, |assets| renderer.capture(&snapshot.scene, assets, canvas, background))?;
         Ok(image.into_raw())
     })?;
     rt.prepare_canvas_images(|request,assets| {

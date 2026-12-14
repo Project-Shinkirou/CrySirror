@@ -16,13 +16,18 @@ pub(crate) use crysirror_launch::input_track;
 mod launch;
 pub(crate) use crysirror_launch::virtual_window;
 mod native_menu;
+#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+mod settings;
+#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+pub use settings::application_input as native_settings_input;
 mod showcase;
 pub use crysirror_launch::nls;
+#[cfg(feature = "embedded-host")]
 pub use app::embedded;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use crysirror_core::service::InputFrame;
-use crysirror_runtime::{AdapterRegistry, Project, Runtime};
+use crysirror_runtime::{Project, Runtime};
 use crysirror_wgpu::{Gpu, RenderingPath};
 use std::{
     path::{Path, PathBuf},
@@ -65,6 +70,14 @@ struct PlayOptions {
     /// for additional origins. Game/project data cannot grant network access.
     #[arg(long = "allow-http-origin")]
     allow_http_origins: Vec<String>,
+    /// Explicitly authorize the default audio input device (a microphone)
+    /// for the game's capture APIs. Without a grant there is no capture device.
+    #[arg(long = "allow-audio-capture")]
+    allow_audio_capture: bool,
+    /// Grant an audio file as the capture input instead of a device, played
+    /// in real time once (deterministic capture for tests and replays).
+    #[arg(long = "audio-capture-file")]
+    audio_capture_file: Option<PathBuf>,
     /// Installed game directory/file, smb://server/share/game, or nfs://server/export/game.
     game: Option<PathBuf>,
     #[arg(long)]
@@ -74,6 +87,9 @@ struct PlayOptions {
     /// Native text encoding override (options depend on the detected engine).
     #[arg(long)]
     nls: Option<String>,
+    /// Start at a named checkpoint in the original Naughty Dog task graph.
+    #[arg(long)]
+    start_task: Option<String>,
     /// Print the detected engine, project and archive mount plan, then exit.
     #[arg(long)]
     detect_only: bool,
@@ -97,6 +113,9 @@ struct PlayOptions {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Open native input settings without starting a game.
+    #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+    Settings,
     /// Detect the engine of an installed game and run it in place: the
     /// game folder (or a file inside it, such as its executable).
     Play(PlayOptions),
@@ -376,10 +395,13 @@ pub(crate) fn boot_headless_game(
 fn play(options: PlayOptions) -> Result<()> {
     let PlayOptions {
         allow_http_origins,
+        allow_audio_capture,
+        audio_capture_file,
         game,
         data_dir,
         font,
         detect_only,
+        start_task,
         nls,
         headless,
         frames,
@@ -389,10 +411,11 @@ fn play(options: PlayOptions) -> Result<()> {
         profile,
         allow_borderless,
     } = options;
-    anyhow::ensure!(
-        headless || input_track.is_none(),
-        "--input-track requires --headless"
-    );
+    anyhow::ensure!(headless || input_track.is_none() || frames.is_some(), "a window input replay requires --frames");
+    let window_track=if !headless {
+        input_track.as_ref().map(|p|input_track::InputTrack::load(Some(p.as_path()))).transpose()?
+    } else { None };
+    anyhow::ensure!(window_track.as_ref().is_none_or(|t|!t.has_text()), "committed text replay requires --headless");
     anyhow::ensure!(!headless || profile.is_none(), "--profile requires a window");
     let input = match game {
         Some(path) => path,
@@ -417,6 +440,12 @@ fn play(options: PlayOptions) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("engine detection worker panicked"))??;
     log::info!("detected {} game in {}", plan.engine, dir.display());
+    if let Some(task) = start_task {
+        let client = plan.project["clients"].as_array_mut()
+            .and_then(|clients| clients.iter_mut().find(|c| c["adapter"] == "naughty-dog"))
+            .context("--start-task requires a Naughty Dog task graph")?;
+        client["config"]["task"] = task.into();
+    }
     if detect_only {
         nls::apply(&mut plan.project, nls.as_deref())?;
         println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -466,6 +495,23 @@ fn play(options: PlayOptions) -> Result<()> {
             rt.host.grant_http_origin(crysirror_core::state::ClientId((index+1) as u32),origin)?;
         }
     }
+    let audio_input: Option<Arc<dyn crysirror_core::service::AudioCaptureSource>> = match (&audio_capture_file, allow_audio_capture) {
+        (Some(file), _) => {
+            let bytes: Arc<[u8]> = std::fs::read(file).with_context(|| format!("audio capture file {}", file.display()))?.into();
+            let ext = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            Some(Arc::new(crysirror_audio::capture::ReplayCapture::from_encoded(bytes, ext.as_deref())?))
+        }
+        #[cfg(feature = "audio")]
+        (None, true) => Some(Arc::new(crysirror_audio::capture::DeviceCapture)),
+        #[cfg(not(feature = "audio"))]
+        (None, true) => anyhow::bail!("--allow-audio-capture needs a build with audio output"),
+        (None, false) => None,
+    };
+    if let Some(source) = audio_input {
+        for index in 0..rt.project.clients.len() {
+            rt.host.grant_audio_capture(crysirror_core::state::ClientId((index+1) as u32), source.clone())?;
+        }
+    }
     rt.assets
         .decoders
         .register("g00", Arc::new(crysirror_siglus::SiglusImageDecoder))?;
@@ -495,6 +541,7 @@ fn play(options: PlayOptions) -> Result<()> {
     app::App::run(
         core,
         app::RunOptions {
+            window_track,
             font,
             muted: no_audio,
             frames: frames.map(u64::from),
@@ -565,6 +612,8 @@ fn run() -> Result<()> {
         .command
         .unwrap_or(Command::Play(PlayOptions::default()));
     match command {
+        #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+        Command::Settings => crysirror_input_settings::native::run(),
         Command::Play(options) => play(options),
         Command::Library { root, data_dir, font, no_audio } => library(&root, data_dir, font, no_audio),
         Command::Run {
@@ -596,6 +645,7 @@ fn run() -> Result<()> {
             app::App::run(
                 core,
                 app::RunOptions {
+                    window_track:None,
                     font,
                     muted: no_audio,
                     frames,
@@ -873,7 +923,8 @@ fn run() -> Result<()> {
                         "nscripter_native_vm":adapters.contains(&"nscripter"),
                         "reallive_native_vm":adapters.contains(&"reallive"),
                         "avg32_native_vm":adapters.contains(&"avg32"),
-                        "siglus_native_vm":adapters.contains(&"siglus")})
+                        "siglus_native_vm":adapters.contains(&"siglus"),
+                        "cmvs_native_vm":adapters.contains(&"cmvs")})
                 )?
             );
             Ok(())
