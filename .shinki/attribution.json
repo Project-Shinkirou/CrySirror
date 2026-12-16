@@ -1,0 +1,10 @@
+{
+  "adapter_branch": "nightly",
+  "release_sequence": 1,
+  "upstream_identity": {
+    "repo": "https://github.com/xmoezzz/CrySirror",
+    "ref_kind": "branch",
+    "ref_name": "main",
+    "commit": "69545a1e0f23c1358cbe17fc064c89aab3a41142"
+  }
+}

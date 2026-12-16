@@ -287,31 +287,9 @@ fn state_dir(project: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     }
     let p = Project::load(project)?;
     let fingerprint = p.fingerprint()?;
-    let base = if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-    }
-    .unwrap_or_else(|| PathBuf::from(".crysirror-state"));
-    Ok(base.join("CrySirror").join(&fingerprint[..16]))
+    Ok(state_dir_base().join("CrySirror").join(&fingerprint[..16]))
 }
-fn state_dir_base() -> PathBuf {
-    if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-    }
-    .unwrap_or_else(|| PathBuf::from(".crysirror-state"))
-}
-use crysirror_launch::core::{adapter_registry, load_project};
+use crysirror_launch::core::{adapter_registry, installed_state_dir, load_project, state_dir_base};
 fn load_runtime(path: &Path, dir: &Path) -> Result<Runtime> {
     let registry = adapter_registry()?;
     let mut project=load_project(path)?;
@@ -404,40 +382,13 @@ fn engine_core(rt: Runtime, scripts: &[PathBuf], client: &str) -> Result<app::Co
     app.start()?;
     Ok(app::Core::Scripted(Box::new(app)))
 }
-/// Boot an installed local game headless, exactly as `play --headless` does,
-/// with an explicit state directory. Returns the core and the font in use.
 pub(crate) fn boot_headless_game(
     game: &Path,
     state_dir: &Path,
     font: Option<PathBuf>,
     nls: Option<&str>,
 ) -> Result<(app::Core, Option<PathBuf>)> {
-    let mut dir = source_path::SourcePath::from_input(game)?;
-    if dir.metadata()?.is_file() {
-        dir = dir.parent().context("game file without a folder")?;
-    }
-    let dir = dir.canonicalize().context("game source directory")?;
-    let local = dir.local_path().context("showcase games must be local folders")?.to_path_buf();
-    let mut plan = detect::detect_source(&dir)?;
-    log::info!("showcase: detected {} game in {}", plan.engine, local.display());
-    nls::apply(&mut plan.project, nls)?;
-    let mut project: Project = serde_json::from_value(plan.project.clone())?;
-    std::fs::create_dir_all(state_dir)?;
-    integrated_roots::bind(&mut project, &local, state_dir, font.as_deref())?;
-    let mut rt = Runtime::with_asset_root(project, &local, state_dir, adapter_registry()?)?;
-    desktop_provider::install(&mut rt, false)?;
-    rt.assets
-        .decoders
-        .register("g00", Arc::new(crysirror_siglus::SiglusImageDecoder))?;
-    rt.set_audio_nonblocking(false);
-    let font = font.or_else(|| {
-        (!rt.project.fonts.contains_key("default"))
-            .then(detect::system_font)
-            .flatten()
-    });
-    app::load_fonts(&mut rt, font.as_deref())?;
-    virtual_window::VirtualWindow::new(rt.project.canvas).publish(&mut rt);
-    Ok((launch::bootstrap(rt, &plan)?, font))
+    crysirror_launch::core::boot_headless_game(game, Some(state_dir), font, nls, None, |_| {}, || false)
 }
 /// `crysirror play`: engine detection, then the ordinary scripted host with
 /// the game folder as the explicit asset root.
@@ -503,32 +454,7 @@ fn play(options: PlayOptions) -> Result<()> {
     let mut project: Project = serde_json::from_value(plan.project.clone())?;
     let state_dir = match data_dir {
         Some(d) => d,
-        None => {
-            // Same per-user location as projects, keyed by the folder too so
-            // two copies of a game keep separate saves.
-            // FNV-1a 64 over the folder path: stable across builds.
-            let folder = dir
-                .to_string_lossy()
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-                });
-            // Player launch options do not change the installed game's save
-            // directory. Keep the previous identity while the actual project
-            // fingerprint still validates framework snapshots independently.
-            let mut identity_project = project.clone();
-            for client in &mut identity_project.clients {
-                if client.adapter == "krkr" {
-                    if let Some(config) = client.config.as_object_mut() {
-                        config.remove("arguments");
-                    }
-                }
-            }
-            let fingerprint = identity_project.fingerprint()?;
-            state_dir_base()
-                .join("CrySirror")
-                .join(format!("{}-{folder:016x}", &fingerprint[..8]))
-        }
+        None => installed_state_dir(&project, &dir.to_string_lossy())?,
     };
     // Native encoding changes decoding/snapshot configuration, not the installed
     // game identity used for native save roots.

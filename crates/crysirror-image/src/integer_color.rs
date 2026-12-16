@@ -1,5 +1,5 @@
 //! Integer RGB mixing and1536-step HSV modulation over straight stored bytes.
-use crate::{effects::MAX_EFFECT_PIXELS, ImageSurface};
+use crate::ImageSurface;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -157,10 +157,6 @@ fn map(
     f: impl Fn([u8; 3]) -> [u8; 3],
 ) -> Result<ImageSurface> {
     input.validate()?;
-    ensure!(
-        u64::from(input.width) * u64::from(input.height) <= MAX_EFFECT_PIXELS,
-        "integer colour pixel budget"
-    );
     check()?;
     let mut out = input.clone();
     for row in out.rgba.chunks_exact_mut(input.width as usize * 4) {

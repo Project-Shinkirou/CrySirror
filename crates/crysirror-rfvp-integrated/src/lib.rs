@@ -6,6 +6,7 @@ use crysirror_core::{
     path::{Mount, VfsPath},
     service::{
         ClientStorage, HostServices, InputFrame, MediaPhase, MediaRequest, MediaSourceOptions,
+        MemoryAssetReader,
         buttons,
     },
     state::{ClientId, Color, Command, Rect, Sprite, Visual, VisualNode},
@@ -63,29 +64,51 @@ impl Config {
         Ok(())
     }
 }
-struct Factory;
+struct Factory {
+    font_override: Option<Arc<[u8]>>,
+}
 impl VmFactory for Factory {
     fn create(&self, id: ClientId, spec: &ClientSpec) -> Result<Box<dyn VmAdapter>> {
         ensure!(spec.program.is_empty(), "RFVP executes native HCB");
-        Ok(Box::new(RfvpVm::new(
+        Ok(Box::new(RfvpVm::with_font_override(
             id,
             serde_json::from_value(spec.config.clone())?,
+            self.font_override.clone(),
         )?))
     }
 }
 pub fn register(registry: &mut AdapterRegistry) -> Result<()> {
-    registry.register("rfvp", Arc::new(Factory))
+    register_with_font_override(registry, None)
+}
+
+/// Register an RFVP factory with a host-selected font for this runtime.
+pub fn register_with_font_override(
+    registry: &mut AdapterRegistry,
+    font_override: Option<Arc<[u8]>>,
+) -> Result<()> {
+    registry.register("rfvp", Arc::new(Factory { font_override }))
 }
 const FRAME: u32 = 0x52000000;
 struct NativeHost {
     root: String,
     default_font: String,
+    font_override: Option<Arc<[u8]>>,
     storage: Arc<dyn ClientStorage>,
     now_us: u64,
     renderer: SoftRaster,
     audio: Audio,
 }
 impl NativeHost {
+    fn selected_font(&self, path: &str) -> Option<&Arc<[u8]>> {
+        let path = path
+            .strip_prefix("./")
+            .or_else(|| path.strip_prefix(".\\"))
+            .unwrap_or(path);
+        self.font_override
+            .as_ref()
+            .filter(|_| path.eq_ignore_ascii_case("default.ttf"))
+    }
+
     fn asset(&self, path: &str) -> RfvpResult<VfsPath> {
         let path = path.replace('\\', "/");
         let path = path.strip_prefix("./").unwrap_or(&path);
@@ -156,6 +179,9 @@ impl RfvpStorage for SaveStorage {
 impl RfvpFileSystem for NativeHost {
     type File = AssetFile;
     fn open(&mut self, path: &str) -> RfvpResult<AssetFile> {
+        if let Some(font) = self.selected_font(path) {
+            return Ok(AssetFile(Arc::new(MemoryAssetReader(font.clone()))));
+        }
         let p = self.asset(path)?;
         let reader = self
             .capability()?
@@ -173,6 +199,9 @@ impl RfvpFileSystem for NativeHost {
         }))
     }
     fn metadata(&mut self, path: &str) -> RfvpResult<RfvpFileInfo> {
+        if let Some(font) = self.selected_font(path) {
+            return Ok(RfvpFileInfo::file(font.len() as u64));
+        }
         let p = self.asset(path)?;
         let storage = self.capability()?;
         let meta = storage
@@ -545,7 +574,7 @@ struct Worker {
     rx: mpsc::Receiver<Output>,
 }
 impl Worker {
-    fn new(config: Config) -> Result<Self> {
+    fn new(config: Config, font_override: Option<Arc<[u8]>>) -> Result<Self> {
         let (storage, srx) = mpsc::sync_channel::<Arc<dyn ClientStorage>>(1);
         let (tx, commands) = mpsc::sync_channel(1);
         let (products, rx) = mpsc::sync_channel(1);
@@ -567,6 +596,7 @@ impl Worker {
                             host: NativeHost {
                                 root: config.root,
                                 default_font: config.default_font,
+                                font_override,
                                 storage,
                                 now_us: 0,
                                 renderer: SoftRaster::new(size[0], size[1]),
@@ -714,10 +744,18 @@ pub struct RfvpVm {
 }
 impl RfvpVm {
     pub fn new(client: ClientId, config: Config) -> Result<Self> {
+        Self::with_font_override(client, config, None)
+    }
+
+    fn with_font_override(
+        client: ClientId,
+        config: Config,
+        font_override: Option<Arc<[u8]>>,
+    ) -> Result<Self> {
         config.validate()?;
         Ok(Self {
             client,
-            worker: Worker::new(config.clone())?,
+            worker: Worker::new(config.clone(), font_override)?,
             config,
             ready: false,
             pending: false,
@@ -895,5 +933,57 @@ impl VmAdapter for RfvpVm {
 impl Drop for RfvpVm {
     fn drop(&mut self) {
         let _ = self.worker.tx.try_send(Control::Stop);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct GameAssets;
+
+    impl ClientStorage for GameAssets {
+        fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            match path.relative() {
+                "font/original.ttf" => Ok(b"game font".to_vec()),
+                "scene.hcb" => Ok(b"game script".to_vec()),
+                _ => Err(Error::Unsupported("test asset")),
+            }
+        }
+
+        fn write_atomic(&self, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+            Err(Error::ReadOnly)
+        }
+
+        fn remove(&self, _: &VfsPath) -> crysirror_core::Result<()> {
+            Err(Error::ReadOnly)
+        }
+
+        fn list(&self, _: Mount, _: &str) -> crysirror_core::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn selected_font_replaces_only_the_native_default_font() {
+        let mut host = NativeHost {
+            root: String::new(),
+            default_font: "font/original.ttf".into(),
+            font_override: Some(Arc::from(b"selected font".as_slice())),
+            storage: Arc::new(GameAssets),
+            now_us: 0,
+            renderer: SoftRaster::new(1, 1),
+            audio: Audio::new(),
+        };
+        let mut bytes = Vec::new();
+        host.read_required_file("default.ttf", &mut bytes).unwrap();
+        assert_eq!(bytes, b"selected font");
+        host.read_required_file("scene.hcb", &mut bytes).unwrap();
+        assert_eq!(bytes, b"game script");
+
+        host.font_override = None;
+        host.read_required_file("default.ttf", &mut bytes).unwrap();
+        assert_eq!(bytes, b"game font");
     }
 }

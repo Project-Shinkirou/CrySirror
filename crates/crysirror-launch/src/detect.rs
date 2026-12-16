@@ -143,6 +143,16 @@ pub fn detect_source(dir: &SourcePath) -> Result<Plan> {
 /// Preserve a file explicitly selected by the host. Directory discovery keeps
 /// the existing ranking. The selected entry must belong to this directory.
 pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result<Plan> {
+    detect_source_with_options(dir, entry, None)
+}
+
+/// Detect installed content using the selected script encoding when the
+/// detector needs to read a script (currently N2System).
+pub fn detect_source_with_nls(dir: &SourcePath, nls: Option<&str>) -> Result<Plan> {
+    detect_source_with_options(dir, None, nls)
+}
+
+fn detect_source_with_options(dir: &SourcePath, entry: Option<&str>, nls: Option<&str>) -> Result<Plan> {
     let explicit_exe = entry.filter(|s| s.to_ascii_lowercase().ends_with(".exe"));
     if let Some(entry) = explicit_exe {
         ensure!(!entry.contains(['/', '\\', ':']) && !entry.contains('\0'), "invalid executable name");
@@ -153,7 +163,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
             flash::plan(dir, movie, &name)?
         }
-        None => detect_layout(dir, explicit_exe)?,
+        None => detect_layout(dir, explicit_exe, nls)?,
     };
     // Original engines clear the game screen to black before their first
     // draw; the authored-project default is a demo colour.
@@ -226,7 +236,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
     Ok(plan)
 }
 
-fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>) -> Result<Plan> {
+fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, nls: Option<&str>) -> Result<Plan> {
     let names = listing(dir)?;
     let name = dir
         .file_name()
@@ -280,7 +290,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>) -> Result<Plan> {
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = malie::detect(dir,&names,&name)? {return Ok(plan);}
-    if let Some(plan) = n2system::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = n2system::detect(dir,&names,&name,nls)? {return Ok(plan);}
     if let Some(plan) = rscript::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = willplus::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = aoi::detect(dir,&names,&name)? {return Ok(plan);}
@@ -1488,6 +1498,28 @@ pub fn system_font() -> Option<PathBuf> {
         ]
     };
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+pub fn simplified_chinese_system_font() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let fonts = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+        return ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
+            .into_iter()
+            .map(|name| fonts.join(name))
+            .find(|path| path.is_file());
+    }
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        return [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/Core/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file());
+    }
+    system_font()
 }
 
 #[cfg(test)]

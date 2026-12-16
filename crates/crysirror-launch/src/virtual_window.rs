@@ -8,6 +8,7 @@ use crysirror_runtime::Runtime;
 
 pub struct VirtualWindow {
     windowed_size: [u32; 2],
+    window_size_follows_canvas: bool,
     windowed_position: [i32; 2],
     fullscreen: bool,
     visible: bool,
@@ -20,10 +21,19 @@ impl VirtualWindow {
     pub fn new(canvas: [u32; 2]) -> Self {
         Self {
             windowed_size: canvas,
+            window_size_follows_canvas: true,
             windowed_position: [0, 0],
             fullscreen: false,
             visible: true,
             minimized: false,
+        }
+    }
+
+    /// Resize the implicit presentation surface when a game changes canvas.
+    /// An explicit virtual window size belongs to the game instead.
+    pub fn canvas_changed(&mut self, next: [u32; 2]) {
+        if self.window_size_follows_canvas {
+            self.windowed_size = next;
         }
     }
 
@@ -65,6 +75,7 @@ impl VirtualWindow {
         }
         if let Some((_, size)) = ui.window_requests.size.take() {
             self.windowed_size = size;
+            self.window_size_follows_canvas = false;
         }
         if let Some((_, position)) = ui.window_requests.position.take() {
             self.windowed_position = position;
