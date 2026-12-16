@@ -1,0 +1,136 @@
+name: CrySirror nightly
+on:
+  schedule:
+    - cron: '37 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: crysirror-nightly
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Project-Shinkirou/CrySirror' && github.ref == 'refs/heads/Shinki'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.replay.outputs.commit }}
+      tag: ${{ steps.replay.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - id: replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/xmoezzz/CrySirror refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          previous=$(git rev-parse --verify -q refs/remotes/origin/nightly || true)
+          commit=$(python3 .shinki/nightly.py "$GITHUB_SHA" "$upstream" "$previous")
+          sequence=$(git show "$commit:.shinki/attribution.json" | jq -er .release_sequence)
+          tag="nightly-$sequence-${commit:0:12}"
+          echo "Upstream $upstream, adapter $GITHUB_SHA, candidate $commit" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$commit" != "$previous" ]]; then
+            git push origin "$commit:refs/heads/nightly"
+          elif gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100"             --jq '.[] | select(.draft == false) | .tag_name' > "$RUNNER_TEMP/tags"; then
+            if grep -Fxq "$tag" "$RUNNER_TEMP/tags"; then
+              echo "Already published $tag"
+              exit 0
+            fi
+          else
+            exit 1
+          fi
+          printf 'commit=%s\ntag=%s\n' "$commit" "$tag" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: sync
+    if: needs.sync.outputs.commit != ''
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@a496a3a2f99cd6d396c98daabd473e347ce0f407
+    with:
+      source-commit: ${{ needs.sync.outputs.commit }}
+      corekit-rev: a496a3a2f99cd6d396c98daabd473e347ce0f407
+      runner: ubuntu-24.04
+      target: x86_64-unknown-linux-gnu
+      mode: standalone
+      plugin-id: crysirror-nightly
+      producer: crysirror-shinkiemu
+      attribution: .shinki/attribution.json
+      about-config: .shinki/about.toml
+      timeout-minutes: 330
+      upload: true
+
+  stage:
+    needs: [sync, linux]
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        include:
+          - {target: x86_64-pc-windows-msvc, runner: windows-2022}
+          - {target: aarch64-linux-android, runner: ubuntu-24.04}
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@a496a3a2f99cd6d396c98daabd473e347ce0f407
+    with:
+      source-commit: ${{ needs.sync.outputs.commit }}
+      corekit-rev: a496a3a2f99cd6d396c98daabd473e347ce0f407
+      runner: ${{ matrix.runner }}
+      target: ${{ matrix.target }}
+      mode: standalone
+      plugin-id: crysirror-nightly
+      producer: crysirror-shinkiemu
+      attribution: .shinki/attribution.json
+      about-config: .shinki/about.toml
+      timeout-minutes: 330
+      upload: true
+
+  publish:
+    needs: [sync, stage]
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          path: producer
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Project-Shinkirou/ShinkiEMU-CoreKit
+          ref: a496a3a2f99cd6d396c98daabd473e347ce0f407
+          path: corekit
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: staged
+          pattern: standalone-crysirror-nightly-*
+      - name: Verify all targets before creating the immutable prerelease tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.sync.outputs.commit }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          args=(--source producer --repo "https://github.com/$GITHUB_REPOSITORY"
+                --commit "$COMMIT" --tag "$TAG" --plugin-id crysirror-nightly
+                --attribution .shinki/attribution.json
+                --targets '["x86_64-unknown-linux-gnu","x86_64-pc-windows-msvc","aarch64-linux-android"]')
+          for dir in staged/standalone-crysirror-nightly-*; do
+            args+=(--artifact "$dir")
+          done
+          python3 -B corekit/tools/core-ci/publish_core.py "${args[@]}"
+          base="repos/$GITHUB_REPOSITORY/git"
+          [[ "$(gh api "$base/ref/heads/nightly" --jq .object.sha)" == "$COMMIT" ]]
+          if ! gh api "$base/ref/tags/$TAG" --silent; then
+            gh api "$base/refs" -f ref="refs/tags/$TAG" -f sha="$COMMIT" --silent
+          fi
+          python3 -B corekit/tools/core-ci/publish_core.py "${args[@]}" --publish
