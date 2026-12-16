@@ -1,6 +1,6 @@
 # CrySirror Nightly
 
-The scheduled workflow runs on Shinki at 20:37 UTC. Its inputs are the exact
+The scheduled workflow runs on Shinki at 16:00 UTC (00:00 Beijing time). Its inputs are the exact
 Shinki revision (including the pinned CoreKit workflow) and xmoezzz/main.
 The upstream commit in .shinki/attribution.json is the explicit merge base,
 even when the stable sync was squashed. Maintain the adapter on Shinki.

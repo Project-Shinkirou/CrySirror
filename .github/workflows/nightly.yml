@@ -1,7 +1,7 @@
 name: CrySirror nightly
 on:
   schedule:
-    - cron: '37 20 * * *'
+    - cron: '0 16 * * *'
   workflow_dispatch:
 
 permissions:
