@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [lib]
-name = "shinki_emu_crysirror"
+name = "shinki_emu_crysirror_nightly"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]

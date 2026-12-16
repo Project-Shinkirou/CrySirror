@@ -45,6 +45,13 @@ def replay(adapter, upstream, previous):
     put(path, json.dumps(evidence, indent=2) + "\n")
     put(".shinki/nightly.json", json.dumps(inputs, indent=2) + "\n")
     root = "crates/crysirror-shinkiemu/"
+    # Manager uses the cdylib stem as its installation slot on every target.
+    manifest = root + "Cargo.toml"
+    package = git("show", tree + ":" + manifest)
+    library = 'name = "shinki_emu_crysirror"'
+    if package.count(library) != 1:
+        raise ValueError("review the CrySirror library name before replay")
+    put(manifest, package.replace(library, 'name = "shinki_emu_crysirror_nightly"') + "\n")
     for name in [root + "src/lib.rs", root + "build.rs", ".shinki/runtime.json"]:
         src = git("show", tree + ":" + name)
         if name.endswith("build.rs"):
