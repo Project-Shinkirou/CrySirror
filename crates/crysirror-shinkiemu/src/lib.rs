@@ -5,10 +5,10 @@
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(target_env = "ohos")]
-mod ohos_audio;
 mod interaction;
 mod native;
+#[cfg(target_env = "ohos")]
+mod ohos_audio;
 mod session;
 
 use crate::native::Failure;
@@ -273,10 +273,19 @@ const INPUT_LIMIT: usize = 256;
 
 const RENDER_CAPS: u64 = abi::CAP_CPU_SURFACE | abi::CAP_RENDER_EXTENT;
 const RENDER_EXTENT: abi::RenderExtentSupport = abi::RenderExtentSupport {
-    min: abi::Extent { width: 1, height: 1 },
+    min: abi::Extent {
+        width: 1,
+        height: 1,
+    },
     // The largest request must fit the 64 MiB packed RGBA8 image budget.
-    max: abi::Extent { width: 4096, height: 4096 },
-    default: abi::Extent { width: 0, height: 0 },
+    max: abi::Extent {
+        width: 4096,
+        height: 4096,
+    },
+    default: abi::Extent {
+        width: 0,
+        height: 0,
+    },
     flags: abi::RENDER_PRESERVE_ASPECT,
     reserved: 0,
 };
@@ -444,15 +453,21 @@ const QLIE_CONFIGURATION: &[abi::ConfigField] =
 const KIRIKIRI_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(
     LAUNCH_ARGUMENTS,
     enum_field(
-        b"locale", b"Game locale", b"Language",
+        b"locale",
+        b"Game locale",
+        b"Language",
         &[
-            abi::Bytes::from_static(b"auto"), abi::Bytes::from_static(b"ja-JP"),
-            abi::Bytes::from_static(b"zh-CN"), abi::Bytes::from_static(b"zh-TW"),
+            abi::Bytes::from_static(b"auto"),
+            abi::Bytes::from_static(b"ja-JP"),
+            abi::Bytes::from_static(b"zh-CN"),
+            abi::Bytes::from_static(b"zh-TW"),
             abi::Bytes::from_static(b"en-US"),
         ],
         &[
-            abi::Bytes::from_static(b"System default"), abi::Bytes::from_static(b"Japanese"),
-            abi::Bytes::from_static(b"Simplified Chinese"), abi::Bytes::from_static(b"Traditional Chinese"),
+            abi::Bytes::from_static(b"System default"),
+            abi::Bytes::from_static(b"Japanese"),
+            abi::Bytes::from_static(b"Simplified Chinese"),
+            abi::Bytes::from_static(b"Traditional Chinese"),
             abi::Bytes::from_static(b"English (US)"),
         ],
     ),
@@ -469,8 +484,7 @@ const FAVORITE_SOFTPAL_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"utf8" => b"UTF-8");
 const NSCRIPTER_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Shift-JIS", b"utf8" => b"UTF-8");
-const BGI_CONFIGURATION: &[abi::ConfigField] =
-    nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)");
+const BGI_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)");
 const N2SYSTEM_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"utf8" => b"UTF-8");
 const SOFTPAL_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
@@ -618,8 +632,16 @@ unsafe fn session_options<const INDEX: usize>(
                     _ => return Err(invalid(abi::INVALID_ARGUMENT)),
                 };
             }
-            "lang" => options.softpal_language = Some(text_value()?).filter(|value| *value != "auto").map(str::to_owned),
-            "locale" => options.kirikiri_locale = Some(text_value()?).filter(|value| *value != "auto").map(str::to_owned),
+            "lang" => {
+                options.softpal_language = Some(text_value()?)
+                    .filter(|value| *value != "auto")
+                    .map(str::to_owned)
+            }
+            "locale" => {
+                options.kirikiri_locale = Some(text_value()?)
+                    .filter(|value| *value != "auto")
+                    .map(str::to_owned)
+            }
             "launch_arguments" => options.launch_arguments = parse_launch_arguments(text_value()?)?,
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
             "mixed_resource_names" => options.mixed_resource_names = entry.value.integer == 1,
@@ -648,17 +670,14 @@ unsafe fn session_options<const INDEX: usize>(
 const fn api<const INDEX: usize>() -> abi::CoreApi {
     abi::CoreApi {
         header: abi::Header::of::<abi::CoreApi>(),
-        initialize: Some(initialize),
+        layout: abi::CORE_LAYOUT,
         describe: Some(describe::<INDEX>),
-        probe: Some(probe::<INDEX>),
         open: Some(open::<INDEX>),
         input: Some(input),
-        control: Some(control),
         state: Some(state),
-        frame: Some(frame),
         cancel: Some(cancel),
         close: Some(close),
-        extension: Some(extension),
+        extension: Some(extension::<INDEX>),
     }
 }
 
@@ -814,7 +833,11 @@ unsafe extern "C" fn describe<const INDEX: usize>(
     })
 }
 
-fn detect_plan(path: &Path, nls: Option<&str>, probe: bool) -> Result<crysirror_launch::detect::Plan, Failure> {
+fn detect_plan(
+    path: &Path,
+    nls: Option<&str>,
+    probe: bool,
+) -> Result<crysirror_launch::detect::Plan, Failure> {
     use crysirror_launch::{detect::detect_source_with_nls, source_path::SourcePath};
 
     let source = SourcePath::local(path);
@@ -841,7 +864,11 @@ fn detect_plan(path: &Path, nls: Option<&str>, probe: bool) -> Result<crysirror_
     })
 }
 
-fn detect<const INDEX: usize>(path: &Path, nls: Option<&str>, probe: bool) -> Result<usize, Failure> {
+fn detect<const INDEX: usize>(
+    path: &Path,
+    nls: Option<&str>,
+    probe: bool,
+) -> Result<usize, Failure> {
     let engine = detect_plan(path, nls, probe)?.engine;
     let detected = ENGINES
         .iter()
@@ -909,7 +936,8 @@ unsafe extern "C" fn open<const INDEX: usize>(
         if !raw_request.is_aligned() {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
-        let request = unsafe { raw_request.as_ref() }.ok_or_else(|| invalid(abi::INVALID_ARGUMENT))?;
+        let request =
+            unsafe { raw_request.as_ref() }.ok_or_else(|| invalid(abi::INVALID_ARGUMENT))?;
         if !request.header.accepts::<abi::OpenRequest>()
             || !request.host.header.accepts::<abi::HostServices>()
             || request.host.cancellation.is_cancelled.is_none()
@@ -969,11 +997,19 @@ unsafe extern "C" fn open<const INDEX: usize>(
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-unsafe fn mobile_state_base(request: *const abi::OpenRequest) -> Result<std::path::PathBuf, Failure> {
-    let directories = unsafe { abi::OpenRequestDirectoriesV1::from_request(request) }.map_err(invalid)?;
-    if let Some(directories) = directories {
-        let data = unsafe { directories.data_directory.text(abi::MAX_HOST_DIRECTORY_BYTES) }
+unsafe fn mobile_state_base(
+    request: *const abi::OpenRequest,
+) -> Result<std::path::PathBuf, Failure> {
+    let directories =
+        unsafe { (*request).service::<abi::HostDirectoriesV1>(abi::DIRECTORIES_SERVICE, 1) }
             .map_err(invalid)?;
+    if let Some(directories) = directories {
+        let data = unsafe {
+            (*directories)
+                .data_directory
+                .text(abi::MAX_HOST_DIRECTORY_BYTES)
+        }
+        .map_err(invalid)?;
         if !data.is_empty() {
             let data = Path::new(data);
             if !data.is_absolute() || data.as_os_str().as_encoded_bytes().contains(&0) {
@@ -1081,16 +1117,6 @@ unsafe extern "C" fn close(handle: abi::Session, error: *mut abi::Error) -> abi:
     })
 }
 
-type SelectCore =
-    unsafe extern "C" fn(abi::Bytes, *mut *const abi::CoreApi, *mut abi::Error) -> abi::Status;
-
-#[repr(C)]
-struct MultiCoreV1 {
-    size: u32,
-    select_game: Option<SelectCore>,
-    select_plugin: Option<SelectCore>,
-}
-
 unsafe extern "C" fn select_game(
     path: abi::Bytes,
     output: *mut *const abi::CoreApi,
@@ -1108,34 +1134,30 @@ unsafe extern "C" fn select_game(
     })
 }
 
-unsafe extern "C" fn select_plugin(
-    plugin: abi::Bytes,
-    output: *mut *const abi::CoreApi,
-    error: *mut abi::Error,
-) -> abi::Status {
-    if output.is_null() {
-        return abi::INVALID_ARGUMENT;
+const IMPLEMENTATIONS: &[abi::ImplementationV1] = &{
+    let mut items = [abi::ImplementationV1 {
+        plugin_id: abi::Bytes::EMPTY,
+        family_id: abi::Bytes::EMPTY,
+        api: ptr::null(),
+    }; ENGINES.len()];
+    let mut i = 0;
+    while i < ENGINES.len() {
+        let engine = &ENGINES[i];
+        items[i] = abi::ImplementationV1 {
+            plugin_id: abi::Bytes::from_static(engine.plugin.as_bytes()),
+            family_id: abi::Bytes::from_static(engine.family.as_bytes()),
+            api: &APIS[i],
+        };
+        i += 1;
     }
-    unsafe { output.write(ptr::null()) };
-    boundary(error, || {
-        let plugin = unsafe { plugin.text(128) }.map_err(invalid)?;
-        if unsafe { PACKAGE_ID.text(128) }.ok() == Some(plugin) {
-            unsafe { output.write(&PACKAGE_API) };
-            return Ok(());
-        }
-        let index = ENGINES
-            .iter()
-            .position(|engine| engine.plugin == plugin)
-            .ok_or_else(|| Failure::new(abi::NO_MATCH, "", ""))?;
-        unsafe { output.write(&APIS[index]) };
-        Ok(())
-    })
-}
-
-static MULTI_CORE: MultiCoreV1 = MultiCoreV1 {
-    size: std::mem::size_of::<MultiCoreV1>() as u32,
+    items
+};
+const MULTI_CORE: &abi::MultiCoreV1 = &abi::MultiCoreV1 {
+    header: abi::MultiCoreV1::HEADER,
+    package_id: PACKAGE_ID,
+    entries: IMPLEMENTATIONS.as_ptr(),
+    count: IMPLEMENTATIONS.len(),
     select_game: Some(select_game),
-    select_plugin: Some(select_plugin),
 };
 
 unsafe extern "C" fn update_frame_pacing(
@@ -1145,7 +1167,11 @@ unsafe extern "C" fn update_frame_pacing(
     boundary(ptr::null_mut(), || {
         let session = unsafe { session_ref(handle) }?;
         let status = session.update_frame_pacing(hint);
-        if status == abi::OK { Ok(()) } else { Err(invalid(status)) }
+        if status == abi::OK {
+            Ok(())
+        } else {
+            Err(invalid(status))
+        }
     })
 }
 
@@ -1157,10 +1183,16 @@ unsafe extern "C" fn request_render_extent(
         if extent.width == 0 || extent.height == 0 {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
-        RENDER_EXTENT.validate_request(RENDER_CAPS, extent).map_err(invalid)?;
+        RENDER_EXTENT
+            .validate_request(RENDER_CAPS, extent)
+            .map_err(invalid)?;
         let session = unsafe { session_ref(handle) }?;
         let status = session.request_render_extent(extent);
-        if status == abi::OK { Ok(()) } else { Err(invalid(status)) }
+        if status == abi::OK {
+            Ok(())
+        } else {
+            Err(invalid(status))
+        }
     })
 }
 
@@ -1174,7 +1206,17 @@ static DYNAMIC_RENDER_EXTENT: abi::DynamicRenderExtentV1 = abi::DynamicRenderExt
     request: Some(request_render_extent),
 };
 
-unsafe extern "C" fn extension(
+struct Extensions<const INDEX: usize>;
+impl<const INDEX: usize> Extensions<INDEX> {
+    const TABLE: abi::StandardExtensions = abi::standard_extensions!(
+        Some(initialize),
+        Some(probe::<INDEX>),
+        Some(control),
+        Some(frame)
+    );
+}
+
+unsafe extern "C" fn extension<const INDEX: usize>(
     name: abi::Bytes,
     version: u32,
     output: *mut *const c_void,
@@ -1183,6 +1225,13 @@ unsafe extern "C" fn extension(
         return abi::INVALID_ARGUMENT;
     }
     unsafe { output.write(ptr::null()) };
+    let Ok(key) = (unsafe { name.as_slice(128) }) else {
+        return abi::INVALID_ARGUMENT;
+    };
+    if let Some(table) = Extensions::<INDEX>::TABLE.resolve(key, version) {
+        unsafe { output.write(table) };
+        return abi::OK;
+    }
     #[cfg(target_os = "android")]
     if version == abi::ANDROID_CONTEXT_VERSION
         && unsafe { name.text(64) }.ok().map(str::as_bytes) == Some(abi::ANDROID_CONTEXT_EXTENSION)
@@ -1216,7 +1265,7 @@ unsafe extern "C" fn extension(
     if version != 1 || unsafe { name.text(64) }.ok() != Some("shinki.emu.multi_core") {
         return abi::UNSUPPORTED;
     }
-    unsafe { output.write((&raw const MULTI_CORE).cast()) };
+    unsafe { output.write(ptr::from_ref(MULTI_CORE).cast()) };
     abi::OK
 }
 
@@ -1548,14 +1597,24 @@ mod tests {
             let locale = entry(b"locale", abi::VALUE_ENUM, locale, 0);
             assert!(unsafe { session_options::<3>(&[language]) }.is_err());
             assert!(unsafe { session_options::<6>(&[locale]) }.is_err());
-            unsafe { session_options::<6>(&[language]) }.unwrap().configure(&mut plan);
-            unsafe { session_options::<3>(&[locale]) }.unwrap().configure(&mut plan);
+            unsafe { session_options::<6>(&[language]) }
+                .unwrap()
+                .configure(&mut plan);
+            unsafe { session_options::<3>(&[locale]) }
+                .unwrap()
+                .configure(&mut plan);
             if unsafe { language.value.text.text(16) }.unwrap() == "auto" {
                 assert_eq!(plan.project, original);
             }
         }
-        assert_eq!(plan.project["clients"][0]["config"], serde_json::json!({"lang": "tc", "nls": "gbk"}));
-        assert_eq!(plan.project["clients"][1]["config"], serde_json::json!({"locale": "zh-TW", "arguments": {"-debugwin": "no"}}));
+        assert_eq!(
+            plan.project["clients"][0]["config"],
+            serde_json::json!({"lang": "tc", "nls": "gbk"})
+        );
+        assert_eq!(
+            plan.project["clients"][1]["config"],
+            serde_json::json!({"locale": "zh-TW", "arguments": {"-debugwin": "no"}})
+        );
     }
 
     #[test]
@@ -1641,29 +1700,26 @@ mod tests {
             abi::OK
         );
         assert!(!multi_core.is_null());
-        let select = unsafe { &*multi_core.cast::<MultiCoreV1>() }
-            .select_plugin
-            .unwrap();
+        let directory = unsafe { &*multi_core.cast::<abi::MultiCoreV1>() };
+        assert_eq!(
+            unsafe { directory.implementations() }.unwrap().len(),
+            ENGINES.len()
+        );
+        assert_eq!(unsafe { directory.find("missing") }, Err(abi::NO_MATCH));
 
         // The package ID is a query alias for the router, not a logical engine.
         let mut engines: Vec<_> = ENGINES.iter().collect();
         engines.sort_unstable_by_key(|engine| engine.plugin);
-        assert!(engines.windows(2).all(|pair| pair[0].plugin < pair[1].plugin));
+        assert!(
+            engines
+                .windows(2)
+                .all(|pair| pair[0].plugin < pair[1].plugin)
+        );
         let rows = runtime["implementations"].as_array().unwrap();
         assert_eq!(rows.len(), engines.len());
         for (row, engine) in rows.iter().zip(engines) {
             assert_eq!(row["plugin_id"], engine.plugin);
-            let mut selected = ptr::null();
-            assert_eq!(
-                unsafe {
-                    select(
-                        abi::Bytes::from_static(engine.plugin.as_bytes()),
-                        &mut selected,
-                        ptr::null_mut(),
-                    )
-                },
-                abi::OK
-            );
+            let selected = unsafe { directory.find(engine.plugin) }.unwrap();
             assert!(!ptr::eq(selected, package_api));
             let descriptor = describe_test_core(selected);
             assert_eq!(

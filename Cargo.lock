@@ -10020,7 +10020,7 @@ dependencies = [
 [[package]]
 name = "roukaku-byte-source"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=c065f7df3af8c4822045338a345dbfb4c191c5ba#c065f7df3af8c4822045338a345dbfb4c191c5ba"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04#46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04"
 dependencies = [
  "roukaku-core",
  "schemars",
@@ -10032,7 +10032,7 @@ dependencies = [
 [[package]]
 name = "roukaku-core"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=c065f7df3af8c4822045338a345dbfb4c191c5ba#c065f7df3af8c4822045338a345dbfb4c191c5ba"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04#46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04"
 dependencies = [
  "blake3",
  "hex",
@@ -10049,7 +10049,7 @@ dependencies = [
 [[package]]
 name = "roukaku-media-core"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=c065f7df3af8c4822045338a345dbfb4c191c5ba#c065f7df3af8c4822045338a345dbfb4c191c5ba"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04#46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04"
 dependencies = [
  "roukaku-byte-source",
  "roukaku-core",
@@ -10062,7 +10062,7 @@ dependencies = [
 [[package]]
 name = "roukaku-property-derive"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=c065f7df3af8c4822045338a345dbfb4c191c5ba#c065f7df3af8c4822045338a345dbfb4c191c5ba"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04#46f7694bdbf4d7e09d20dd1a944fd7b0d6fa1c04"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10929,12 +10929,10 @@ dependencies = [
 [[package]]
 name = "shinki-emu-abi"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae#3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae"
 
 [[package]]
 name = "shinki-emu-build"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae#3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae"
 dependencies = [
  "anyhow",
  "cc",
@@ -10956,7 +10954,6 @@ dependencies = [
 [[package]]
 name = "shinki-emu-sdk"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae#3dfd0f7fe25442eb27e7e34f5e776e9ab066a7ae"
 dependencies = [
  "cc",
  "roukaku-media-core",
