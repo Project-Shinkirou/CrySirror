@@ -1,6 +1,6 @@
 # ShinkiEMU adapter
 
-This crate connects the CrySirror player to ShinkiEMU's C ABI v3. The upstream
+This crate connects the CrySirror player to ShinkiEMU's C ABI v4. The upstream
 repository is [xmoezzz/CrySirror](https://github.com/xmoezzz/CrySirror). The
 adapter is based on upstream commit
 `f838310b3951eebe49a072a7fe4813c2a8dcacec`.
@@ -71,7 +71,7 @@ can replace it and sign/install the modified app for each distribution channel.
 ## Build the ShinkiEMU library
 
 Run from this repository with Python 3.11+, Rust stable (at least 1.99), and the
-requested Rust target installed. These commands produce the ABI v3 library and
+requested Rust target installed. These commands produce the ABI v4 library and
 Cargo build receipt, not the separate CrySirror application in `platform/`.
 Ruffle needs a host Java executable. Install a Java 17 JDK and set `JAVA_HOME`
 to its installation directory before building. The build driver puts the
