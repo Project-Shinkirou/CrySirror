@@ -74,9 +74,9 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@a01270fed9b5d5c934efe4b5884e8c0687d85141
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@86b061971e5cd4e6a249e9d159ab939128d3d086
     with:
-      corekit-rev: a01270fed9b5d5c934efe4b5884e8c0687d85141
+      corekit-rev: 86b061971e5cd4e6a249e9d159ab939128d3d086
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: standalone
@@ -122,7 +122,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Project-Shinkirou/ShinkiEMU-CoreKit
-          ref: a01270fed9b5d5c934efe4b5884e8c0687d85141
+          ref: 86b061971e5cd4e6a249e9d159ab939128d3d086
           path: corekit
           persist-credentials: false
       - uses: actions/download-artifact@v8

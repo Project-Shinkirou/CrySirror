@@ -53,10 +53,10 @@ jobs:
   linux:
     needs: sync
     if: needs.sync.outputs.commit != ''
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@a01270fed9b5d5c934efe4b5884e8c0687d85141
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@86b061971e5cd4e6a249e9d159ab939128d3d086
     with:
       source-commit: ${{ needs.sync.outputs.commit }}
-      corekit-rev: a01270fed9b5d5c934efe4b5884e8c0687d85141
+      corekit-rev: 86b061971e5cd4e6a249e9d159ab939128d3d086
       runner: ubuntu-24.04
       target: x86_64-unknown-linux-gnu
       mode: standalone
@@ -76,10 +76,10 @@ jobs:
         include:
           - {target: x86_64-pc-windows-msvc, runner: windows-2022}
           - {target: aarch64-linux-android, runner: ubuntu-24.04}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@a01270fed9b5d5c934efe4b5884e8c0687d85141
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@86b061971e5cd4e6a249e9d159ab939128d3d086
     with:
       source-commit: ${{ needs.sync.outputs.commit }}
-      corekit-rev: a01270fed9b5d5c934efe4b5884e8c0687d85141
+      corekit-rev: 86b061971e5cd4e6a249e9d159ab939128d3d086
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: standalone
@@ -106,7 +106,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: Project-Shinkirou/ShinkiEMU-CoreKit
-          ref: a01270fed9b5d5c934efe4b5884e8c0687d85141
+          ref: 86b061971e5cd4e6a249e9d159ab939128d3d086
           path: corekit
           persist-credentials: false
       - uses: actions/download-artifact@v8

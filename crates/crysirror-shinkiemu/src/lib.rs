@@ -10,6 +10,7 @@ mod native;
 #[cfg(target_env = "ohos")]
 mod ohos_audio;
 mod session;
+mod captions;
 
 use crate::native::Failure;
 use session::{Command, Session};
@@ -431,9 +432,16 @@ const fn enum_field(
     }
 }
 
+const SCREEN_TEXT: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"screen_text"),
+    label: abi::Bytes::from_static(b"Share scene text with Manager"),
+    description: abi::Bytes::from_static(b"Includes UI text. Manager may send it to the selected translation service. Only applies to semantic text layers."),
+    ..QLIE_DISC_CHECK
+};
+
 macro_rules! configuration_fields {
     ($($field:expr),* $(,)?) => {
-        &[FONT_PATH, AUDIO_DEVICE, SIMULATION_STEPS, $($field),*]
+        &[FONT_PATH, AUDIO_DEVICE, SIMULATION_STEPS, SCREEN_TEXT, $($field),*]
     };
 }
 
@@ -644,6 +652,7 @@ unsafe fn session_options<const INDEX: usize>(
             }
             "launch_arguments" => options.launch_arguments = parse_launch_arguments(text_value()?)?,
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
+            "screen_text" => options.screen_text = entry.value.integer == 1,
             "mixed_resource_names" => options.mixed_resource_names = entry.value.integer == 1,
             "font_locale" => {
                 options.simplified_chinese =
@@ -960,6 +969,9 @@ unsafe extern "C" fn open<const INDEX: usize>(
         options.raster = (request.render_extent != abi::Extent::default())
             .then_some([request.render_extent.width, request.render_extent.height]);
         options.window_input = interaction::WindowInput::new(request.host.window);
+        if options.screen_text {
+            options.captions = unsafe { captions::Capture::from_request(request) }.map_err(invalid)?;
+        }
         #[cfg(target_os = "android")]
         android::require_context()?;
         #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
@@ -1684,7 +1696,8 @@ mod tests {
             [
                 "font_path",
                 "headless_audio_device",
-                "headless_steps_per_frame"
+                "headless_steps_per_frame",
+                "screen_text"
             ]
         );
         let package_api = unsafe { &*package_api };
@@ -1735,6 +1748,7 @@ mod tests {
                 "font_path",
                 "headless_audio_device",
                 "headless_steps_per_frame",
+                "screen_text",
             ];
             let adapter = match engine.plugin {
                 "crysirror-reallive" => "reallive",

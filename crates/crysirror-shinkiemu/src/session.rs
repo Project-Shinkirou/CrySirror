@@ -36,6 +36,8 @@ impl Drop for Audio {
 }
 
 pub(super) struct Options {
+    pub(super) screen_text: bool,
+    pub(super) captions: Option<crate::captions::Capture>,
     pub(super) font_path: Option<PathBuf>,
     pub(super) nls: Option<String>,
     pub(super) softpal_language: Option<String>,
@@ -55,6 +57,8 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            screen_text: false,
+            captions: None,
             font_path: None,
             nls: None,
             softpal_language: None,
@@ -684,6 +688,9 @@ fn drive(
                 player.tick(delta, input)?;
                 input.buttons_pressed = 0;
                 let epoch = player.rt().restored;
+                if let Some(captions) = options.captions.as_mut() {
+                    captions.observe(epoch, &player.rt().host.scene);
+                }
                 let pcm = player.take_pcm_output()?;
                 if let Some(Audio(audio)) = &mut audio {
                     if epoch != audio_epoch {
