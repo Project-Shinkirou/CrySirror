@@ -1,0 +1,12 @@
+{
+ "plugin_id":"crysirror-onscripter",
+ "family_id":"onscripter",
+ "display_name":"CrySirror NScripter (UTF-8 0.txt)",
+ "version":"0.1.0-web.1",
+ "abi_layout":"53484b4900040002",
+ "crate":"crysirror-manager",
+ "license":"GPL-2.0-or-later",
+ "licenses":["LICENSE","crates/crysirror-manager/LICENSE-MPL-2.0","crates/crysirror-manager/LOCAL.md"],
+ "userFiles":["cry-slot.bin"],
+ "settings":[{"id":"silent","label":"Silent","type":"bool"}]
+}

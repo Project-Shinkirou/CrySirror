@@ -22,12 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-        Arc,
-    },
+    sync::Arc,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
 
 const TEXT: u32 = 0x6000_0000;
 const BG: u32 = 0x6000_0001;
@@ -257,10 +256,12 @@ impl Default for State {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 struct Loading {
     receiver: Receiver<Result<(String, Program, Option<native::Persistent>), String>>,
     cancel: Arc<AtomicBool>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Loading {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
@@ -278,6 +279,7 @@ pub struct NscripterVm {
     config: Config,
     program: Option<Program>,
     source: String,
+    #[cfg(not(target_arch = "wasm32"))]
     loading: Option<Loading>,
     state: State,
     last_error: Option<String>,
@@ -292,11 +294,17 @@ pub struct NscripterVm {
 impl NscripterVm {
     pub fn new(client: ClientId, config: Config) -> Result<Self> {
         config.validate()?;
+        #[cfg(target_arch = "wasm32")]
+        ensure!(
+            config.script == "0.txt" && config.encoding == "utf8" && config.archives.is_empty(),
+            "browser NScripter requires loose UTF-8 0.txt"
+        );
         Ok(Self {
             client,
             config,
             program: None,
             source: String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             loading: None,
             state: State::default(),
             last_error: None,
@@ -309,6 +317,29 @@ impl NscripterVm {
             screenshot: None,
         })
     }
+    #[cfg(target_arch = "wasm32")]
+    fn load(&mut self, host: &mut dyn HostServices) -> Result<bool> {
+        if self.program.is_some() {
+            return Ok(true);
+        }
+        // BrowserStorage already owns the imported bytes. Never spawn a native thread.
+        let storage = host.storage(self.client)?;
+        let bytes = storage.read(&VfsPath::new(Mount::Asset, "0.txt")?)?;
+        ensure!(bytes.len() <= MAX_SCRIPT.min(256 * 1024), "browser script budget");
+        let source = String::from_utf8(bytes).context("browser NScripter UTF-8")?;
+        let program = Program::parse(&source)?;
+        let save = VfsPath::new(Mount::Save, "nscripter-state.json")?;
+        if storage.metadata(Mount::Save, "nscripter-state.json")?.is_some() {
+            let bytes = storage.read(&save)?;
+            ensure!(bytes.len() <= 4 * 1024 * 1024, "persistent metadata budget");
+            let saved: native::Persistent = serde_json::from_slice(&bytes)?;
+            saved.validate()?;
+            self.loaded_persistent = Some(saved);
+        }
+        self.install_program(source, program)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(&mut self, host: &mut dyn HostServices) -> Result<bool> {
         if self.program.is_some() {
             return Ok(true);
@@ -355,6 +386,10 @@ impl NscripterVm {
         };
         let (source, program, persistent) = result;
         self.loaded_persistent = persistent;
+        self.install_program(source, program)
+    }
+
+    fn install_program(&mut self, source: String, program: Program) -> Result<bool> {
         self.state.define = program.labels.contains_key("define");
         self.state.pc = if self.state.define {
             program.label("define")?
@@ -365,7 +400,8 @@ impl NscripterVm {
         };
         self.program = Some(program);
         self.source = source;
-        self.loading = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.loading = None; }
         Ok(true)
     }
     fn submit(&self, host: &mut dyn HostServices, layers: Vec<Json>, ui: Vec<Json>) -> Result<()> {
@@ -1498,7 +1534,8 @@ impl VmAdapter for NscripterVm {
             Ok((data, program))
         })()
         .map_err(|e| Error::Io(format!("{e:#}")))?;
-        self.loading = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.loading = None; }
         self.pending_image = None;
         self.source = validate.0.source;
         self.state = validate.0.state;

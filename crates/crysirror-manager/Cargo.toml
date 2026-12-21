@@ -1,0 +1,15 @@
+[package]
+name = "crysirror-manager"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch="wasm32")'.dependencies]
+crysirror-web = { path = "../crysirror-web" }
+shinki-emu-abi = { path = "../../../CoreKit/Source/FamilyApi/shinki-emu-abi" }
+wasm-bindgen = "=0.2.129"
+js-sys = "=0.3.106"

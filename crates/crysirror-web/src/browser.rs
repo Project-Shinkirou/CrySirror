@@ -259,11 +259,13 @@ impl BrowserPlayer {
             BrowserStorage::open(project_storage.clone(), format!("{save_key}/host"))
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut registry = AdapterRegistry::default();
+        crysirror_nscripter::register(&mut registry)?;
         let mut runtime = Runtime::with_storage(
             project,
             project_storage,
             clients,
-            AdapterRegistry::default(),
+            registry,
         )?;
         runtime.assets.set_nonblocking(true);
         runtime.set_audio_nonblocking(true);

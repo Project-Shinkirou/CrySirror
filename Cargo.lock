@@ -2898,6 +2898,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-manager"
+version = "0.1.0"
+dependencies = [
+ "crysirror-web",
+ "js-sys",
+ "shinki-emu-abi",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "crysirror-minori"
 version = "0.2.0"
 dependencies = [
@@ -3953,6 +3963,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-engine",
  "crysirror-library",
+ "crysirror-nscripter",
  "crysirror-runtime",
  "crysirror-script-js",
  "crysirror-tasks",
@@ -10680,6 +10691,10 @@ checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
 ]
+
+[[package]]
+name = "shinki-emu-abi"
+version = "0.1.0"
 
 [[package]]
 name = "shlex"
