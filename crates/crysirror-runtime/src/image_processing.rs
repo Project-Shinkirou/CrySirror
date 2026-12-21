@@ -21,7 +21,7 @@ pub(crate) mod spectrum;
 const BUDGET: usize = 1024 * 1024 * 1024;
 /// Resource decoding/composition has a separate bounded budget from expensive
 /// image effects. Native sprite sheets routinely exceed a4MP effect target.
-const MAX_RESOURCE_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_RESOURCE_PIXELS: u64 = crysirror_image::MAX_SURFACE_BYTES as u64 / 4;
 // Bounded scanline maps need more than64KiB even for a native600-row canvas.
 // Rectangle counts and total pixel writes retain their independent limits.
 const MAX_EFFECT_SPEC_BYTES: usize = 256 * 1024;
@@ -166,11 +166,6 @@ pub(crate) fn begin(
     let input_extent = input_size(owner, &input, 0, &mut graph_nodes, &mut graph_bytes)?;
     let size = effect_output_size(input_extent, &effects)?;
     let scratch_bytes = effect_scratch_bytes(input_extent, &effects)?;
-    if !effects.is_empty()
-        && u64::from(size[0]) * u64::from(size[1]) > crysirror_image::effects::MAX_EFFECT_PIXELS
-    {
-        return Err(Error::Limit("image effect pixel budget"));
-    }
     validate_effect_context(&input, &effects)?;
     let bytes =
         crysirror_image::rgba_len(size[0], size[1]).map_err(|e| Error::Io(e.to_string()))?;
@@ -316,7 +311,7 @@ fn effect_output_size(mut size: [u32; 2], effects: &[ImageEffect]) -> Result<[u3
             _ => (),
         }
         crysirror_image::rgba_len(size[0], size[1]).map_err(|e| Error::Io(e.to_string()))?;
-        if u64::from(size[0]) * u64::from(size[1]) > crysirror_image::effects::MAX_EFFECT_PIXELS {
+        if u64::from(size[0]) * u64::from(size[1]) > effect.pixel_limit() {
             return Err(Error::Limit("image effect output pixel budget"));
         }
     }
@@ -806,11 +801,6 @@ pub(crate) fn input_size(
             let scratch = effect_scratch_bytes(size, &effects)?;
             let size = effect_output_size(size, &effects)?;
             if !effects.is_empty() {
-                if u64::from(size[0]) * u64::from(size[1])
-                    > crysirror_image::effects::MAX_EFFECT_PIXELS
-                {
-                    return Err(Error::Limit("nested image effect pixel budget"));
-                }
                 *bytes = bytes
                     .checked_add(scratch)
                     .filter(|n| *n <= 256 * 1024 * 1024)

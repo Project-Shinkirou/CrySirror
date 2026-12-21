@@ -35,7 +35,7 @@ pub(crate) fn begin(
             cancel.check()?;
             let hint = crysirror_image::encoded_dimensions_hint(&source)
                 .and_then(|size| crysirror_image::rgba_len(size[0], size[1]).ok())
-                .unwrap_or(crysirror_image::MAX_DECODED_BYTES);
+                .unwrap_or(crysirror_image::MAX_SURFACE_BYTES);
             cancel.check()?;
             Ok(hint)
         })

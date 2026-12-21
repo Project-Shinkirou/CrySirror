@@ -62,6 +62,15 @@ impl PcmBuilder {
             }));
         Ok(())
     }
+    pub fn capacity_frames(&self) -> usize {
+        self.frames.capacity()
+    }
+    pub fn reserve_frames(&mut self, capacity: usize) -> Result<()> {
+        ensure!(capacity <= self.limit, "PCM builder frame budget");
+        self.frames
+            .try_reserve_exact(capacity.saturating_sub(self.frames.len()))?;
+        Ok(())
+    }
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
@@ -91,7 +100,7 @@ impl PcmBuilder {
     pub fn byte_len(&self) -> usize {
         self.frames.len() * 8
     }
-    /// Validation and Arc conversion belong on a worker, not a device callback.
+    /// Validate samples before publishing the shared immutable buffer.
     pub fn finish(self) -> Result<PcmAudio> {
         PcmAudio::new(self.rate, self.frames).map_err(|e| anyhow::anyhow!("{e}"))
     }

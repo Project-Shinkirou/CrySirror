@@ -101,7 +101,7 @@ fn canvas(source: &crysirror_n2system::source::Source) -> Result<[u32; 2]> {
     }
     votes.into_iter().max_by_key(|(_,count)|*count).map(|(size,_)|size).context("N2System canvas unavailable in startup script; explicit project configuration required")
 }
-pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<Option<Plan>> {
+pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str, nls: Option<&str>) -> Result<Option<Plan>> {
     let Some(nss) = find(names, "nss.npa") else {
         return Ok(None);
     };
@@ -162,10 +162,14 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
         .context("N2System startup NSS missing")?;
     let bytes =
         crysirror_resource::read_all(scripts.open(entry.id, &context)?.as_ref(), 8 * 1024 * 1024)?;
-    let (text, _, errors) = encoding_rs::SHIFT_JIS.decode(&bytes);
-    ensure!(!errors, "N2System startup NSS encoding");
-    let source = crysirror_n2system::source::Source::parse(&text)?;
-    let size = canvas(&source)?;
+    let encoding = crate::nls::n2system_encoding(nls)?;
+    let text = crysirror_n2system::decode_script(&bytes, encoding)
+        .context("N2System startup NSS encoding")?;
+    let source = crysirror_n2system::source::Source::parse(&text)
+        .context("N2System startup NSS parse")?;
+    let size = canvas(&source).context("N2System startup NSS canvas")?;
+    // Keep the installed identity on the native default. Launch applies the
+    // session encoding after choosing the save directory.
     let mut project = project(
         name,
         size,

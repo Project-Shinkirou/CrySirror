@@ -1,0 +1,39 @@
+[package]
+name = "crysirror-shinkiemu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "shinki_emu_crysirror_nightly"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde_json.workspace = true
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-launch = { path = "../crysirror-launch", features = ["unity-player"] }
+crysirror-wgpu.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922", default-features = false, features = ["runtime"] }
+roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "4dcf89ad63e3fe5d851d56c9e072863fefc8def4" }
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+crysirror-audio = { workspace = true, features = ["cpal-output"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1.1"
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+crysirror-audio.workspace = true
+
+[build-dependencies]
+cc = "1"
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922" }
+
+[dev-dependencies]
+tempfile = "3.12"
