@@ -272,7 +272,7 @@ const QLIE_DISC_CHECK: abi::ConfigField = abi::ConfigField {
 const PATH_LIMIT: usize = 32_768;
 const INPUT_LIMIT: usize = 256;
 
-const RENDER_CAPS: u64 = abi::CAP_CPU_SURFACE | abi::CAP_RENDER_EXTENT;
+const RENDER_CAPS: abi::BehaviorQuery = abi::behaviors!(abi::CAP_CPU_SURFACE => 1, abi::CAP_RENDER_EXTENT => 1);
 const RENDER_EXTENT: abi::RenderExtentSupport = abi::RenderExtentSupport {
     min: abi::Extent {
         width: 1,
@@ -828,7 +828,7 @@ unsafe extern "C" fn describe<const INDEX: usize>(
                 family_id: family,
                 plugin_id: plugin,
                 version: abi::Bytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
-                capabilities: RENDER_CAPS,
+                behavior: Some(RENDER_CAPS),
                 formats: formats.as_ptr(),
                 format_count: formats.len(),
                 configuration: configuration::<INDEX>().as_ptr(),
@@ -955,7 +955,7 @@ unsafe extern "C" fn open<const INDEX: usize>(
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         RENDER_EXTENT
-            .validate_request(RENDER_CAPS, request.render_extent)
+            .validate_request(true, request.render_extent)
             .map_err(invalid)?;
         let entries = unsafe {
             abi::borrowed_array(
@@ -1196,7 +1196,7 @@ unsafe extern "C" fn request_render_extent(
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         RENDER_EXTENT
-            .validate_request(RENDER_CAPS, extent)
+            .validate_request(true, extent)
             .map_err(invalid)?;
         let session = unsafe { session_ref(handle) }?;
         let status = session.request_render_extent(extent);
@@ -1229,6 +1229,14 @@ impl<const INDEX: usize> Extensions<INDEX> {
 }
 
 unsafe extern "C" fn extension<const INDEX: usize>(
+    name: abi::Bytes,
+    version: u32,
+    output: *mut *const std::ffi::c_void,
+) -> abi::Status {
+    unsafe { abi::extensions_v1(resolve_v1::<INDEX>, name, version, output) }
+}
+
+unsafe extern "C" fn resolve_v1<const INDEX: usize>(
     name: abi::Bytes,
     version: u32,
     output: *mut *const c_void,
@@ -1343,7 +1351,7 @@ mod tests {
             let name = abi::Bytes::from_static(abi::CONFIG_PATHS_EXTENSION);
             assert_eq!(unsafe { extension(name, 1, &mut output) }, abi::OK);
             assert_eq!(output, (&raw const CONFIG_PATHS).cast());
-            assert_eq!(unsafe { extension(name, 2, &mut output) }, abi::UNSUPPORTED);
+            assert_eq!(unsafe { extension(name, 2, &mut output) }, abi::INCOMPATIBLE);
             assert!(output.is_null());
         }
         assert_eq!(CONFIG_PATHS.header.version, 1);
