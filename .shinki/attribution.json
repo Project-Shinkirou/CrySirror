@@ -1,6 +1,6 @@
 {
   "adapter_branch": "Shinki",
-  "release_sequence": 12,
+  "release_sequence": 13,
   "upstream_identity": {
     "repo": "https://github.com/xmoezzz/CrySirror",
     "ref_kind": "branch",
