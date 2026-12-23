@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use shinki_emu_abi as abi;
 use std::{
-    ffi::c_void,
     sync::{
-        Arc,
         Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -98,33 +96,4 @@ impl ServiceContext {
     }
 }
 
-struct FrameOwner {
-    _pixels: Arc<Vec<u8>>,
-    count: Arc<AtomicUsize>,
-}
-
-unsafe extern "C" fn release(owner: *mut c_void) {
-    let owner = unsafe { Box::from_raw(owner.cast::<FrameOwner>()) };
-    owner.count.fetch_sub(1, Ordering::AcqRel);
-}
-
-pub fn lease_cpu(
-    pixels: &Arc<Vec<u8>>,
-    count: &Arc<AtomicUsize>,
-    bytes: fn(&Arc<Vec<u8>>) -> &[u8],
-) -> Option<abi::CpuLease> {
-    count
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < 3).then_some(n + 1)
-        })
-        .ok()?;
-    let owner = Box::new(FrameOwner {
-        _pixels: pixels.clone(),
-        count: count.clone(),
-    });
-    Some(abi::CpuLease {
-        pixels: abi::Bytes::new(bytes(pixels)),
-        owner: Box::into_raw(owner).cast(),
-        release: Some(release),
-    })
-}
+pub use shinki_emu_sdk::native::lease_cpu;
