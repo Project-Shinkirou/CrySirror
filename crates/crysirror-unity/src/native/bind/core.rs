@@ -2,6 +2,26 @@
 //! Object, GameObject, Component, Behaviour, MonoBehaviour, ScriptableObject,
 //! Transform and RectTransform.
 mod config;
+mod historical_components;
+mod historical_tags;
+mod hierarchy;
+mod modern_add_component;
+mod modern_behaviour;
+mod modern_clone;
+pub(in crate::native) mod modern_component_messages;
+mod modern_component_refs;
+pub(in crate::native) mod modern_destruction607;
+pub(super) mod modern_gameobject_activation;
+mod modern_mono_transform;
+mod modern_names;
+mod modern_object_destroy;
+pub(in crate::native) mod modern_object_immediate;
+mod modern_object_layer;
+mod modern_scene_birth;
+mod modern_tag_queries;
+mod modern_tags;
+#[cfg(test)]
+mod modern_mono_rect_tests;
 mod primitive;
 mod remaining;
 use super::on;
@@ -168,6 +188,10 @@ pub(crate) fn add_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHand
             add_component(e, vm, go, &req)?;
         }
     }
+    create_attached_component(e, vm, go, ty)
+}
+
+fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHandle) -> R<i32> {
     let name = vm.type_name(ty)?;
     let is_script = e.derives(vm, ty, "UnityEngine.MonoBehaviour")?;
     if !is_script && (name == "UnityEngine.Transform" || name == "UnityEngine.RectTransform") {
@@ -176,14 +200,8 @@ pub(crate) fn add_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHand
         if name == "UnityEngine.RectTransform" && e.world()?.tr(tr)?.rect.is_none() {
             let wrapper = vm.new_object(ty)?;
             let mut w = e.world()?;
-            let old = w.obj(tr)?.wrapper.object();
-            w.by_wrapper.remove(&old);
-            let _ = vm.set_field(old, "m_CachedPtr", Value::NativeInt(0));
-            vm.set_field(wrapper, "m_CachedPtr", Value::NativeInt(tr as isize))?;
-            let rooted = vm.root(wrapper)?;
-            w.by_wrapper.insert(wrapper, tr);
+            w.replace_wrapper(vm, tr, wrapper)?;
             let o = w.obj_mut(tr)?;
-            o.wrapper = rooted;
             o.ty = ty.clone();
             o.class = world::CLASS_RECT_TRANSFORM;
             if let Kind::Transform(t) = &mut o.kind {
@@ -211,6 +229,9 @@ pub(crate) fn add_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHand
         };
         w.insert(vm, id, wrapper, class, ty.clone(), gname, kind)?;
         w.go_mut(go)?.components.push(id);
+        if class == world::legacy_views::CLASS {
+            w.refresh_legacy_view(id)?;
+        }
         id
     };
     if is_script {
@@ -218,6 +239,8 @@ pub(crate) fn add_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHand
             vm.invoke(ctor, &[Value::Object(wrapper)])?;
         }
         lifecycle::activate(e, vm, &[id])?;
+    } else if class == super::camera::CLASS_CAMERA {
+        super::camera::sorting_2017::refresh(e, id)?;
     } else if class == 212 {
         super::renderer::init_sprite_renderer_material(e, vm, id)?;
     } else if class == 61 {
@@ -247,12 +270,9 @@ fn components_matching(
     recursive: bool,
     include_inactive: bool,
 ) -> R<Vec<i32>> {
-    let gos = if recursive { e.world()?.hierarchy(go) } else { vec![go] };
+    let gos = if recursive { e.world()?.search_hierarchy(go, include_inactive) } else { vec![go] };
     let mut out = Vec::new();
     for g in gos {
-        if recursive && g != go && !include_inactive && !e.world()?.active_in_hierarchy(g) {
-            continue;
-        }
         let comps = e.world()?.go(g)?.components.clone();
         for c in comps {
             let cty = e.world()?.obj(c)?.ty.clone();
@@ -264,6 +284,26 @@ fn components_matching(
     Ok(out)
 }
 
+fn components_in_parents(
+    e: &Engine,
+    vm: &mut Runtime,
+    go: i32,
+    ty: &TypeHandle,
+    include_inactive: bool,
+) -> R<Vec<i32>> {
+    let mut found = Vec::new();
+    let mut current = Some(go);
+    while let Some(go) = current {
+        if include_inactive || e.world()?.active_in_hierarchy(go) {
+            found.extend(components_matching(e, vm, go, ty, false, true)?);
+        }
+        let world = e.world()?;
+        current = world.tr(world.transform_of(go)?)?.parent
+            .and_then(|parent| world.tr(parent).ok().map(|t| t.go));
+    }
+    Ok(found)
+}
+
 fn component_array(e: &Engine, vm: &mut Runtime, ids: &[i32], element: TypeHandle) -> R<Value> {
     let w = e.world()?;
     let values: Vec<Value> = ids.iter().filter_map(|&i| w.wrapper(i).ok()).collect();
@@ -271,17 +311,71 @@ fn component_array(e: &Engine, vm: &mut Runtime, ids: &[i32], element: TypeHandl
     Ok(Value::Object(vm.new_array(element, values)?))
 }
 
-pub(super) fn set_active(e: &Engine, vm: &mut Runtime, go: i32, active: bool) -> R<()> {
-    if e.world()?.go(go)?.active_self == active {
-        return Ok(());
-    }
-    e.world()?.go_mut(go)?.active_self = active;
-    let gos = e.world()?.hierarchy(go);
-    let scripts = lifecycle::scripts_of(e, &gos)?;
-    if e.world()?.go(go)?.scene != loader::ASSET_SCENE {
-        lifecycle::refresh(e, vm, &scripts)?;
+fn set_behaviour_enabled(
+    e: &Engine,
+    vm: &mut Runtime,
+    cid: i32,
+    enabled: bool,
+    retain_scene_field: bool,
+) -> R<()> {
+    let is_script = {
+        let mut w = e.world()?;
+        let obj = w.obj_mut(cid)?;
+        match &mut obj.kind {
+            Kind::Script(s) => {
+                s.enabled = enabled;
+                true
+            }
+            Kind::Component(c) => {
+                c.enabled = enabled;
+                if retain_scene_field {
+                    super::props::set_field(&mut c.fields, "m_Enabled", crate::managed::Value::Bool(enabled));
+                }
+                if obj.class == world::legacy_views::CLASS {
+                    w.refresh_legacy_view(cid)?;
+                }
+                false
+            }
+            _ => false,
+        }
+    };
+    if is_script {
+        lifecycle::refresh(e, vm, &[cid])?;
+    } else {
+        super::camera::sorting_2017::refresh(e, cid)?;
     }
     Ok(())
+}
+
+pub(in crate::native) fn set_active(e: &Engine, vm: &mut Runtime, go: i32, active: bool) -> R<()> {
+    let (gos, local_activation) = {
+        let mut world = e.world()?;
+        if world.go(go)?.active_self == active {
+            return Ok(());
+        }
+        world.go_mut(go)?.active_self = active;
+        world.refresh_legacy_view_hierarchy(go)?;
+        let local = world.uses_local_activation();
+        let gos = if local {
+            vec![go]
+        } else {
+            world.sync_historical_tag_subtree(go)?;
+            world.hierarchy(go)
+        };
+        (gos, local)
+    };
+    super::camera::sorting_2017::refresh_objects(e, &gos)?;
+    let scripts = lifecycle::scripts_of(e, &gos)?;
+    let result = if e.world()?.go(go)?.scene != loader::ASSET_SCENE {
+        lifecycle::refresh(e, vm, &scripts)
+    } else {
+        Ok(())
+    };
+    if local_activation {
+        // The pre-4.0 tagged list is updated after the owner's callbacks.
+        e.world()?.sync_historical_tag(go, false)?;
+    }
+    result
 }
 
 /// Clone for `Instantiate`: GameObjects/components clone their hierarchy,
@@ -300,6 +394,7 @@ pub(crate) fn clone_object(e: &Engine, vm: &mut Runtime, original: &Value, paren
         let gos = e.world()?.hierarchy(new_root);
         let scripts = lifecycle::scripts_of(e, &gos)?;
         lifecycle::activate(e, vm, &scripts)?;
+        if let Some(p) = parent { hierarchy::children_changed(e,vm,p)?; }
         let w = e.world()?;
         return w.wrapper(*map.get(&oid).unwrap_or(&new_root));
     }
@@ -321,6 +416,9 @@ pub(crate) fn clone_object(e: &Engine, vm: &mut Runtime, original: &Value, paren
         w.insert(vm, id, wrapper, class, ty.clone(), format!("{name}(Clone)"), kind)?;
         id
     };
+    if class == 185 {
+        super::substance::clone_material(e, vm, oid, new_id)?;
+    }
     if class == world::CLASS_MONO_BEHAVIOUR {
         let src = e.world()?.obj(oid)?.wrapper.object();
         if let Some(ctor) = e.message(vm, &ty, ".ctor")? {
@@ -349,7 +447,7 @@ fn place(e: &Engine, vm: &mut Runtime, clone: &Value, pos: &Value, rot: &Value) 
     Ok(())
 }
 
-fn send_message(e: &Engine, vm: &mut Runtime, go: i32, method: &str, arg: &Value, broadcast: bool, require: bool) -> R<()> {
+pub(crate) fn send_message(e: &Engine, vm: &mut Runtime, go: i32, method: &str, arg: &Value, broadcast: bool, require: bool) -> R<()> {
     let gos = if broadcast { e.world()?.hierarchy(go) } else { vec![go] };
     let mut delivered = false;
     for g in gos {
@@ -408,35 +506,53 @@ pub(crate) fn screen_size(e: &Engine) -> Vec2 {
     Vec2::new(s[0] as f32, s[1] as f32)
 }
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+fn name_target(w: &crate::native::world::World, id: i32) -> i32 {
+    w.owner(id)
+        .ok()
+        .filter(|g| w.objects.contains_key(g))
+        .unwrap_or(id)
+}
+fn object_name(w: &crate::native::world::World, id: i32) -> R<String> {
+    Ok(w.obj(name_target(w, id))?.name.clone())
+}
+fn set_object_name(w: &mut crate::native::world::World, id: i32, name: String) -> R<Option<Value>> {
+    let target = name_target(w, id);
+    w.obj_mut(target)?.name = name;
+    Ok(None)
+}
+
+pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super::binding_spans::Allocator>) {
+    historical_components::install(vm, e);
     config::install(vm, e);
     primitive::install(vm,e);
     remaining::install(vm, e);
-    // 2019+ reads the id from the native object at m_CachedPtr; the cached
-    // pointer is the instance id here.
-    vm.bind(
-        crysirror_dotnet::clr::runtime::MethodKey::new("UnityEngine.Object", "GetInstanceID", &[], false),
-        |vm, a| match vm.get_field(a[0].as_object()?, "m_CachedPtr")? {
-            Value::NativeInt(p) => Ok(Some(Value::I32(p as i32))),
-            _ => Ok(Some(Value::I32(0))),
-        },
-    );
     const O: &str = "UnityEngine.Object";
-    fn name_target(w: &crate::native::world::World, id: i32) -> i32 {
-        w.owner(id)
-            .ok()
-            .filter(|g| w.objects.contains_key(g))
-            .unwrap_or(id)
+    if !world::reference::install(vm, e) {
+        let serialized_id = super::assets::resources_2017::profile(e, vm).is_some();
+        let engine = std::sync::Arc::downgrade(e);
+        vm.bind(
+            crysirror_dotnet::clr::runtime::MethodKey::new("UnityEngine.Object", "GetInstanceID", &[], false),
+            move |vm, a| {
+                let Value::NativeInt(cache) = vm.get_field(a[0].as_object()?, "m_CachedPtr")? else {
+                    return Ok(Some(Value::I32(0)));
+                };
+                if serialized_id && cache > 0 && let Some(e) = engine.upgrade() {
+                    let world = e.world()?;
+                    if let Some(generation) = world.try_id(&a[0]) {
+                        return Ok(Some(Value::I32(world.instance_id(generation)?)));
+                    }
+                }
+                Ok(Some(Value::I32(cache as i32)))
+            },
+        );
+        on(vm, e, O, &["GetInstanceID"], 0, false, |e, _, a| {
+            let world = e.world()?;
+            Ok(Some(Value::I32(world.instance_id(world.id(&a[0])?)?)))
+        });
     }
-    fn object_name(w: &crate::native::world::World, id: i32) -> R<String> {
-        Ok(w.obj(name_target(w, id))?.name.clone())
+    if let Some(allocator) = binding_spans {
+        modern_names::install(vm, e, allocator.clone());
     }
-    fn set_object_name(w: &mut crate::native::world::World, id: i32, name: String) -> R<Option<Value>> {
-        let target = name_target(w, id);
-        w.obj_mut(target)?.name = name;
-        Ok(None)
-    }
-    on(vm, e, O, &["GetInstanceID"], 0, false, |e, _, a| Ok(Some(Value::I32(e.world()?.id(&a[0])?))));
     on(vm, e, O, &["get_name", "GetName"], 0, false, |e, vm, a| {
         let n = {
             let w = e.world()?;
@@ -480,27 +596,39 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, O, &["GetOffsetOfInstanceIDInCPlusPlusObject"], 0, true, |_, _, _| Ok(Some(Value::I32(8))));
     on(vm, e, O, &["EnsureRunningOnMainThread"], 0, false, |_, _, _| Ok(None));
     on(vm, e, O, &["DoesObjectWithInstanceIDExist"], 1, true, |e, _, a| {
-        Ok(boolean(e.world()?.objects.contains_key(&a[0].as_i32()?)))
+        Ok(boolean(e.world()?.generation_from_instance_id(a[0].as_i32()?).is_some()))
     });
     on(vm, e, O, &["FindObjectFromInstanceID"], 1, true, |e, _, a| {
-        Ok(Some(e.world()?.wrapper_opt(Some(a[0].as_i32()?))))
+        let world = e.world()?;
+        Ok(Some(world.wrapper_opt(world.generation_from_instance_id(a[0].as_i32()?))))
     });
-    on(vm, e, O, &["Destroy", "DestroyObject"], 2, true, |e, _, a| {
+    let destroy_names: &[&str] = if modern_object_destroy::install(vm, e) {
+        &["DestroyObject"]
+    } else {
+        &["Destroy", "DestroyObject"]
+    };
+    on(vm, e, O, destroy_names, 2, true, |e, _, a| {
         if a[0].is_null() {
             return Ok(None);
         }
         let Some(target) = e.world()?.try_id(&a[0]) else { return Ok(None) };
-        let at = e.clock()?.time + f64::from(f32_arg(&a[1])?.max(0.0));
+        let delay = f32_arg(&a[1])?.max(0.0);
+        let at = e.clock()?.time + f64::from(delay);
+        if delay == 0.0 {
+            e.world()?.retire_legacy_views(target);
+        }
         e.schedule()?.destroy.push((target, at));
         Ok(None)
     });
-    on(vm, e, O, &["DestroyImmediate"], 2, true, |e, vm, a| {
-        let target = e.world()?.try_id(&a[0]);
-        if let Some(target) = target {
-            lifecycle::destroy_now(e, vm, target)?;
-        }
-        Ok(None)
-    });
+    if !modern_object_immediate::install(vm, e) {
+        on(vm, e, O, &["DestroyImmediate"], 2, true, |e, vm, a| {
+            let target = e.world()?.try_id(&a[0]);
+            if let Some(target) = target {
+                lifecycle::destroy_now(e, vm, target)?;
+            }
+            Ok(None)
+        });
+    }
     on(vm, e, O, &["DontDestroyOnLoad"], 1, true, |e, _, a| {
         let mut w = e.world()?;
         let oid = w.id(&a[0])?;
@@ -545,6 +673,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         }
         component_array(e, vm, &found, ty).map(Some)
     });
+    modern_clone::install(vm, e);
     on(vm, e, O, &["Internal_CloneSingle"], 1, true, |e, vm, a| clone_object(e, vm, &a[0], None).map(Some));
     on(vm, e, O, &["Internal_CloneSingleWithParent"], 3, true, |e, vm, a| {
         let parent = e.world()?.id(&a[1])?;
@@ -567,35 +696,46 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     const GO: &str = "UnityEngine.GameObject";
-    on(vm, e, GO, &["Internal_CreateGameObject"], 2, true, |e, vm, a| {
-        let name = if a[1].is_null() { "New Game Object".to_owned() } else { text(vm, &a[1])? };
-        create_game_object(e, vm, Some(a[0].as_object()?), &name, false)?;
-        Ok(None)
-    });
+    let modern_birth = modern_scene_birth::install(vm, e);
+    if !modern_birth {
+        on(vm, e, GO, &["Internal_CreateGameObject"], 2, true, |e, vm, a| {
+            let name = if a[1].is_null() { "New Game Object".to_owned() } else { text(vm, &a[1])? };
+            create_game_object(e, vm, Some(a[0].as_object()?), &name, false)?;
+            Ok(None)
+        });
+    }
     on(vm, e, GO, &["get_transform"], 0, false, |e, _, a| {
         let w = e.world()?;
         let go = w.id(&a[0])?;
         w.wrapper(w.transform_of(go)?).map(Some)
     });
-    on(vm, e, GO, &["get_layer"], 0, false, |e, _, a| Ok(Some(Value::I32(e.at(&a[0])?.go()?.layer))));
-    on(vm, e, GO, &["set_layer"], 1, false, |e, _, a| {
-        let l = a[1].as_i32()?;
-        e.at(&a[0])?.go_mut()?.layer = l;
-        Ok(None)
-    });
-    on(vm, e, GO, &["get_tag"], 0, false, |e, vm, a| {
-        let t = e.at(&a[0])?.go()?.tag.clone();
-        e.string(vm, &t)
-    });
-    on(vm, e, GO, &["set_tag"], 1, false, |e, vm, a| {
-        let t = text(vm, &a[1])?;
-        e.at(&a[0])?.go_mut()?.tag = t;
-        Ok(None)
-    });
-    on(vm, e, GO, &["CompareTag"], 1, false, |e, vm, a| {
-        let t = text(vm, &a[1])?;
-        Ok(boolean(e.at(&a[0])?.go()?.tag == t))
-    });
+    if !modern_object_layer::install(vm, e) {
+        on(vm, e, GO, &["get_layer"], 0, false, |e, _, a| Ok(Some(Value::I32(e.at(&a[0])?.go()?.layer))));
+        on(vm, e, GO, &["set_layer"], 1, false, |e, _, a| {
+            let l = a[1].as_i32()?;
+            e.at(&a[0])?.go_mut()?.layer = l;
+            Ok(None)
+        });
+    }
+    if let Some(allocator) = binding_spans.filter(|_| modern_tags::uses_original_tag_reads(vm, e)) {
+        modern_tags::install(vm, e, allocator.clone());
+    } else {
+        on(vm, e, GO, &["get_tag"], 0, false, |e, vm, a| {
+            let tag = e.at(&a[0])?.go()?.tag.clone();
+            e.string(vm, &tag)
+        });
+        on(vm, e, GO, &["CompareTag"], 1, false, |e, vm, a| {
+            let tag = text(vm, &a[1])?;
+            Ok(boolean(e.at(&a[0])?.go()?.tag == tag))
+        });
+    }
+    if !modern_tags::install_original_tag_set(vm, e) {
+        on(vm, e, GO, &["set_tag"], 1, false, |e, vm, a| {
+            let tag = text(vm, &a[1])?;
+            e.at(&a[0])?.go_mut()?.tag = tag;
+            Ok(None)
+        });
+    }
     on(vm, e, GO, &["get_activeSelf"], 0, false, |e, _, a| Ok(boolean(e.at(&a[0])?.go()?.active_self)));
     on(vm, e, GO, &["get_activeInHierarchy"], 0, false, |e, _, a| {
         let w = e.world()?;
@@ -608,41 +748,50 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         set_active(e, vm, go, bool_arg(&a[1])?)?;
         Ok(None)
     });
+    modern_gameobject_activation::install(vm, e);
+    modern_component_refs::install(vm, e);
+    modern_component_messages::install(vm, e);
     on(vm, e, GO, &["get_scene_Injected"], 1, false, |e, vm, a| {
         let scene = e.at(&a[0])?.go()?.scene;
         let v = scene_value(e, vm, scene)?;
         crate::native::math::put(vm, &a[1], v)?;
         Ok(None)
     });
-    on(vm, e, GO, &["Find"], 1, true, |e, vm, a| {
-        let path = text(vm, &a[0])?;
-        Ok(Some(find_path(e, &path)?))
-    });
-    on(vm, e, GO, &["FindGameObjectWithTag", "FindWithTag"], 1, true, |e, vm, a| {
-        let tag = text(vm, &a[0])?;
-        let w = e.world()?;
-        let found = w.order.iter().copied().find(|&i| {
-            w.go(i).is_ok_and(|g| g.tag == tag && g.scene != loader::ASSET_SCENE) && w.active_in_hierarchy(i)
+    if !modern_birth {
+        on(vm, e, GO, &["Find"], 1, true, |e, vm, a| {
+            let path = text(vm, &a[0])?;
+            Ok(Some(find_path(e, &path)?))
         });
-        Ok(Some(w.wrapper_opt(found)))
-    });
-    on(vm, e, GO, &["FindGameObjectsWithTag"], 1, true, |e, vm, a| {
-        let tag = text(vm, &a[0])?;
-        let found: Vec<i32> = {
+    }
+    if !modern_tag_queries::install(vm, e) && !historical_tags::install(vm, e) {
+        on(vm, e, GO, &["FindGameObjectWithTag", "FindWithTag"], 1, true, |e, vm, a| {
+            let tag = text(vm, &a[0])?;
             let w = e.world()?;
-            w.order.iter().copied().filter(|&i| {
+            let found = w.order.iter().copied().find(|&i| {
                 w.go(i).is_ok_and(|g| g.tag == tag && g.scene != loader::ASSET_SCENE) && w.active_in_hierarchy(i)
-            }).collect()
-        };
-        let ty = e.managed_type(vm, "UnityEngine.GameObject")?;
-        component_array(e, vm, &found, ty).map(Some)
-    });
-    on(vm, e, GO, &["Internal_AddComponentWithType", "AddComponentInternal"], 1, false, |e, vm, a| {
-        let go = id(e, &a[0])?;
-        let ty = type_arg(vm, &a[1])?;
-        let c = add_component(e, vm, go, &ty)?;
-        e.world()?.wrapper(c).map(Some)
-    });
+            });
+            Ok(Some(w.wrapper_opt(found)))
+        });
+        on(vm, e, GO, &["FindGameObjectsWithTag"], 1, true, |e, vm, a| {
+            let tag = text(vm, &a[0])?;
+            let found: Vec<i32> = {
+                let w = e.world()?;
+                w.order.iter().copied().filter(|&i| {
+                    w.go(i).is_ok_and(|g| g.tag == tag && g.scene != loader::ASSET_SCENE) && w.active_in_hierarchy(i)
+                }).collect()
+            };
+            let ty = e.managed_type(vm, "UnityEngine.GameObject")?;
+            component_array(e, vm, &found, ty).map(Some)
+        });
+    }
+    if !modern_add_component::install(vm, e) {
+        on(vm, e, GO, &["Internal_AddComponentWithType", "AddComponentInternal"], 1, false, |e, vm, a| {
+            let go = id(e, &a[0])?;
+            let ty = type_arg(vm, &a[1])?;
+            let c = add_component(e, vm, go, &ty)?;
+            e.world()?.wrapper(c).map(Some)
+        });
+    }
     on(vm, e, GO, &["GetComponent"], 1, false, |e, vm, a| {
         let go = id(e, &a[0])?;
         let ty = type_arg(vm, &a[1])?;
@@ -693,17 +842,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let include_inactive = bool_arg(&a[4])?;
         let reverse = bool_arg(&a[5])?;
         let mut found = if reverse {
-            // Parents (GetComponentsInParent).
-            let mut out = Vec::new();
-            let mut g = Some(go);
-            while let Some(x) = g {
-                if include_inactive || e.world()?.active_in_hierarchy(x) {
-                    out.extend(components_matching(e, vm, x, &ty, false, true)?);
-                }
-                let w = e.world()?;
-                g = w.tr(w.transform_of(x)?)?.parent.and_then(|p| w.tr(p).ok().map(|t| t.go));
-            }
-            out
+            components_in_parents(e, vm, go, &ty, include_inactive)?
         } else {
             components_matching(e, vm, go, &ty, recursive, include_inactive)?
         };
@@ -742,12 +881,27 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     const C: &str = "UnityEngine.Component";
-    on(vm, e, C, &["get_transform"], 0, false, |e, _, a| {
+    if crate::player::legacy3::original_main_data_engine(vm, &e.unity_version).is_some() {
+        let engine = e.clone();
+        vm.bind(
+            crysirror_dotnet::clr::runtime::MethodKey::new(C, "GetComponent", &["System.Type"], false),
+            move |vm, args| {
+                let go = {
+                    let world = engine.world()?;
+                    world.owner(world.id(&args[0])?)?
+                };
+                let target = type_arg(vm, &args[1])?;
+                let found = find_component(&engine, vm, go, &target)?;
+                Ok(Some(engine.world()?.wrapper_opt(found)))
+            },
+        );
+    }
+    on(vm, e, C, &["get_transform", "InternalGetTransform"], 0, false, |e, _, a| {
         let w = e.world()?;
         let go = w.owner(w.id(&a[0])?)?;
         w.wrapper(w.transform_of(go)?).map(Some)
     });
-    on(vm, e, C, &["get_gameObject"], 0, false, |e, _, a| {
+    on(vm, e, C, &["get_gameObject", "InternalGetGameObject"], 0, false, |e, _, a| {
         let w = e.world()?;
         let go = w.owner(w.id(&a[0])?)?;
         w.wrapper(go).map(Some)
@@ -797,25 +951,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         }))
     });
     on(vm, e, B, &["set_enabled"], 1, false, |e, vm, a| {
-        let v = bool_arg(&a[1])?;
-        let cid = id(e, &a[0])?;
-        let is_script = {
-            let mut w = e.world()?;
-            match &mut w.obj_mut(cid)?.kind {
-                Kind::Script(s) => {
-                    s.enabled = v;
-                    true
-                }
-                Kind::Component(c) => {
-                    c.enabled = v;
-                    false
-                }
-                _ => false,
-            }
-        };
-        if is_script {
-            lifecycle::refresh(e, vm, &[cid])?;
-        }
+        let enabled = bool_arg(&a[1])?;
+        let component = id(e, &a[0])?;
+        set_behaviour_enabled(e, vm, component, enabled, false)?;
         Ok(None)
     });
     on(vm, e, B, &["get_isActiveAndEnabled"], 0, false, |e, _, a| {
@@ -828,6 +966,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         };
         Ok(boolean(enabled && w.owner(cid).is_ok_and(|g| w.active_in_hierarchy(g))))
     });
+
+    modern_behaviour::install(vm, e);
 
     const MB: &str = "UnityEngine.MonoBehaviour";
     let start = start_routine;
@@ -1014,7 +1154,18 @@ fn generic_components(vm: &mut Runtime, e: &Shared) {
     // CastHelper<T> holds a live managed reference immediately before
     // onePointerFurtherThanT. Never serialize an ObjectRef as a native int.
     for owner in ["UnityEngine.GameObject", "UnityEngine.Component"] {
-        on(vm,e,owner,&["GetComponentFastPath"],2,false,|e,vm,a|{
+        // KKS 2019.4.9f1's GameObject Try thunk (RVA 0x9368e0) invokes the
+        // same lookup and stores the same result one pointer before the
+        // supplied field as Get (RVA 0x935b50); only the missing-result
+        // diagnostic flag differs. The managed out ref must become null.
+        let names: &[&str] = if owner == "UnityEngine.GameObject"
+            && e.unity_version == "2019.4.9f1"
+        {
+            &["GetComponentFastPath", "TryGetComponentFastPath"]
+        } else {
+            &["GetComponentFastPath"]
+        };
+        on(vm,e,owner,names,2,false,|e,vm,a|{
             use crysirror_dotnet::clr::value::ManagedByRef;
             let Value::ByRef(ManagedByRef::StructField{parent,field})=&a[2] else{
                 return Err(host("GetComponentFastPath needs a managed CastHelper field address"))
@@ -1120,18 +1271,14 @@ fn find_path(e: &Engine, path: &str) -> R<Value> {
 /// `UnityEngine.SceneManagement.Scene` for a handle.
 pub(crate) fn scene_value(e: &Engine, vm: &mut Runtime, handle: i32) -> R<Value> {
     let layout = e.layouts.get(vm, "UnityEngine.SceneManagement.Scene")?;
-    let mut s = crysirror_dotnet::clr::value::StructValue::new(layout.ty.clone());
-    if let Some(f) = layout.fields.first() {
-        s.fields.insert(f.clone(), Value::I32(handle));
-    }
-    Ok(Value::Struct(Box::new(s)))
+    super::scenes::handle::scene_value(vm, layout.ty, handle)
 }
 
 fn transforms(vm: &mut Runtime, e: &Shared) {
     const T: &str = "UnityEngine.Transform";
     macro_rules! getter {
         ($names:expr, $f:expr) => {
-            on(vm, e, T, $names, 1, false, |e, vm, a| {
+            let run = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
                 let tr = id(e, &a[0])?;
                 let v: Vec3 = {
                     let w = e.world()?;
@@ -1140,7 +1287,12 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
                 };
                 e.layouts.put_vec3(vm, &a[1], v)?;
                 Ok(None)
-            });
+            };
+            let names: &[&str] = $names;
+            if let Some(name) = names.iter().find(|n| n.ends_with("_Injected")) {
+                modern_mono_transform::bind(vm, e, name, &["UnityEngine.Vector3"], run);
+            }
+            on(vm, e, T, names, 1, false, run);
         };
     }
     getter!(&["INTERNAL_get_position", "get_position_Injected"], |w: &world::World, t| w.world_position(t));
@@ -1148,31 +1300,41 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
     getter!(&["INTERNAL_get_localScale", "get_localScale_Injected"], |w: &world::World, t| -> R<Vec3> { Ok(w.tr(t)?.scale) });
     getter!(&["INTERNAL_get_lossyScale", "get_lossyScale_Injected"], |w: &world::World, t| w.lossy_scale(t));
     getter!(&["INTERNAL_get_eulerAngles"], |w: &world::World, t| -> R<Vec3> { Ok(euler(w.world_rotation(t)?)) });
-    on(vm, e, T, &["INTERNAL_set_position", "set_position_Injected"], 1, false, |e, vm, a| {
+    let run = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
         let tr = id(e, &a[0])?;
         let p = e.layouts.vec3(vm, &a[1])?;
         e.world()?.set_world_position(tr, p)?;
         Ok(None)
-    });
-    on(vm, e, T, &["INTERNAL_set_localPosition", "set_localPosition_Injected"], 1, false, |e, vm, a| {
+    };
+    modern_mono_transform::bind(vm, e, "set_position_Injected", &["UnityEngine.Vector3"], run);
+    on(vm, e, T, &["INTERNAL_set_position", "set_position_Injected"], 1, false, run);
+    let run = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
         let tr = id(e, &a[0])?;
         let p = e.layouts.vec3(vm, &a[1])?;
         e.world()?.set_local_position(tr, p)?;
         Ok(None)
-    });
-    on(vm, e, T, &["INTERNAL_set_localScale", "set_localScale_Injected"], 1, false, |e, vm, a| {
+    };
+    modern_mono_transform::bind(vm, e, "set_localPosition_Injected", &["UnityEngine.Vector3"], run);
+    on(vm, e, T, &["INTERNAL_set_localPosition", "set_localPosition_Injected"], 1, false, run);
+    let run = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
         let tr = id(e, &a[0])?;
         let s = e.layouts.vec3(vm, &a[1])?;
         let mut w = e.world()?;
+        if !s.is_finite() {
+            e.warn(format!("Transform {tr}: rejected non-finite scale {s:?}"));
+            return Ok(None);
+        }
         w.tr_mut(tr)?.scale = s;
         w.mark_changed(tr);
         Ok(None)
-    });
+    };
+    modern_mono_transform::bind(vm, e, "set_localScale_Injected", &["UnityEngine.Vector3"], run);
+    on(vm, e, T, &["INTERNAL_set_localScale", "set_localScale_Injected"], 1, false, run);
     for (names, world_space) in [
         (&["INTERNAL_get_rotation", "get_rotation_Injected"][..], true),
         (&["INTERNAL_get_localRotation", "get_localRotation_Injected"][..], false),
     ] {
-        on(vm, e, T, names, 1, false, move |e, vm, a| {
+        let run = move |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
             let tr = id(e, &a[0])?;
             let q = {
                 let w = e.world()?;
@@ -1180,32 +1342,39 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             };
             e.layouts.put_quat(vm, &a[1], q)?;
             Ok(None)
-        });
+        };
+        modern_mono_transform::bind(vm, e, names[1], &["UnityEngine.Quaternion"], run);
+        on(vm, e, T, names, 1, false, run);
     }
-    on(vm, e, T, &["INTERNAL_set_rotation", "set_rotation_Injected"], 1, false, |e, vm, a| {
+    let run = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
         let tr = id(e, &a[0])?;
         let q = e.layouts.quat(vm, &a[1])?;
         e.world()?.set_world_rotation(tr, q)?;
         Ok(None)
-    });
-    on(vm, e, T, &["INTERNAL_set_localRotation", "set_localRotation_Injected"], 1, false, |e, vm, a| {
+    };
+    modern_mono_transform::bind(vm, e, "set_rotation_Injected", &["UnityEngine.Quaternion"], run);
+    on(vm, e, T, &["INTERNAL_set_rotation", "set_rotation_Injected"], 1, false, run);
+    let run = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
         let tr = id(e, &a[0])?;
         let q = e.layouts.quat(vm, &a[1])?;
         let mut w = e.world()?;
-        w.tr_mut(tr)?.rotation = q.normalize();
-        w.mark_changed(tr);
+        w.set_local_rotation(tr, q)?;
         Ok(None)
-    });
+    };
+    modern_mono_transform::bind(vm, e, "set_localRotation_Injected", &["UnityEngine.Quaternion"], run);
+    on(vm, e, T, &["INTERNAL_set_localRotation", "set_localRotation_Injected"], 1, false, run);
     for (names, inverse) in [
         (&["INTERNAL_get_localToWorldMatrix", "get_localToWorldMatrix_Injected"][..], false),
         (&["INTERNAL_get_worldToLocalMatrix", "get_worldToLocalMatrix_Injected"][..], true),
     ] {
-        on(vm, e, T, names, 1, false, move |e, vm, a| {
+        let run = move |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
             let tr = id(e, &a[0])?;
             let m = e.world()?.world_matrix(tr)?;
             e.layouts.put_mat4(vm, &a[1], if inverse { m.inverse() } else { m })?;
             Ok(None)
-        });
+        };
+        modern_mono_transform::bind(vm, e, names[1], &["UnityEngine.Matrix4x4"], run);
+        on(vm, e, T, names, 1, false, run);
     }
     // Static INTERNAL_CALL_* (2017) take `self` first; instance _Injected forms take it as `this`.
     type Xf = fn(&world::World, i32, Vec3) -> R<Vec3>;
@@ -1228,6 +1397,10 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             e.layouts.put_vec3(vm, out, res)?;
             Ok(None)
         };
+        modern_mono_transform::bind(
+            vm, e, instances[0], &["UnityEngine.Vector3", "UnityEngine.Vector3"],
+            move |e, vm, a| run(e, vm, &a[0], &a[1], &a[2]),
+        );
         on(vm, e, T, statics, 3, true, move |e, vm, a| run(e, vm, &a[0], &a[1], &a[2]));
         on(vm, e, T, instances, 2, false, move |e, vm, a| run(e, vm, &a[0], &a[1], &a[2]));
     }
@@ -1240,6 +1413,10 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
         w.set_world_rotation(tr, q)?;
         Ok(None)
     };
+    modern_mono_transform::bind(
+        vm, e, "SetPositionAndRotation_Injected", &["UnityEngine.Vector3", "UnityEngine.Quaternion"],
+        move |e, vm, a| set_pr(e, vm, &a[0], &a[1], &a[2]),
+    );
     on(vm, e, T, &["INTERNAL_CALL_SetPositionAndRotation"], 3, true, move |e, vm, a| set_pr(e, vm, &a[0], &a[1], &a[2]));
     on(vm, e, T, &["SetPositionAndRotation_Injected"], 2, false, move |e, vm, a| set_pr(e, vm, &a[0], &a[1], &a[2]));
     let look = |e: &Engine, vm: &mut Runtime, this: &Value, target: &Value, up: &Value| -> R<Option<Value>> {
@@ -1287,20 +1464,14 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
         let w = e.world()?;
         Ok(Some(w.wrapper_opt(w.tr(w.id(&a[0])?)?.parent)))
     });
-    on(vm, e, T, &["set_parentInternal"], 1, false, |e, _, a| {
-        let mut w = e.world()?;
-        let tr = w.id(&a[0])?;
-        let p = if a[1].is_null() { None } else { Some(w.id(&a[1])?) };
-        w.set_parent(tr, p, true)?;
-        Ok(None)
-    });
-    on(vm, e, T, &["SetParent"], 2, false, |e, _, a| {
-        let mut w = e.world()?;
-        let tr = w.id(&a[0])?;
-        let p = if a[1].is_null() { None } else { Some(w.id(&a[1])?) };
-        w.set_parent(tr, p, bool_arg(&a[2])?)?;
-        Ok(None)
-    });
+    for (name, count) in [("set_parentInternal",1),("SetParent",2)] {
+        on(vm,e,T,&[name],count,false,move |e,vm,a| {
+            let tr=id(e,&a[0])?;
+            let parent=if a[1].is_null(){None}else{Some(id(e,&a[1])?)};
+            hierarchy::reparent(e,vm,tr,parent,count==1 || bool_arg(&a[2])?)?;
+            Ok(None)
+        });
+    }
     on(vm, e, T, &["get_root", "GetRoot"], 0, false, |e, _, a| {
         let w = e.world()?;
         let mut t = w.id(&a[0])?;
@@ -1327,11 +1498,12 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             }),
         }
     });
-    on(vm, e, T, &["DetachChildren"], 0, false, |e, _, a| {
-        let mut w = e.world()?;
-        let tr = w.id(&a[0])?;
-        for c in w.tr(tr)?.children.clone() {
-            w.set_parent(c, None, true)?;
+    on(vm, e, T, &["DetachChildren"], 0, false, |e, vm, a| {
+        let tr=id(e,&a[0])?;
+        let children=e.world()?.tr(tr)?.children.clone();
+        for c in children {
+            let still_attached=e.world()?.tr(c).is_ok_and(|t|t.parent==Some(tr));
+            if still_attached {hierarchy::reparent(e,vm,c,None,true)?;}
         }
         Ok(None)
     });
@@ -1432,19 +1604,27 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
     const RT: &str = "UnityEngine.RectTransform";
     type Get = fn(&RectData) -> Vec2;
     type Set = fn(&mut RectData, Vec2);
-    let fields: [(&str, &str, Get, Set); 5] = [
-        ("anchorMin", "INTERNAL_get_anchorMin", |r| r.anchor_min, |r, v| r.anchor_min = v),
-        ("anchorMax", "INTERNAL_get_anchorMax", |r| r.anchor_max, |r, v| r.anchor_max = v),
-        ("anchoredPosition", "INTERNAL_get_anchoredPosition", |r| r.anchored_position, |r, v| r.anchored_position = v),
-        ("sizeDelta", "INTERNAL_get_sizeDelta", |r| r.size_delta, |r, v| r.size_delta = v),
-        ("pivot", "INTERNAL_get_pivot", |r| r.pivot, |r, v| r.pivot = v),
+    type RectField = ([&'static str; 2], [&'static str; 2], Get, Set, bool);
+    macro_rules! rect_field {
+        ($name:literal, $field:ident, $notify:literal) => {
+            (
+                [concat!("INTERNAL_get_", $name), concat!("get_", $name, "_Injected")],
+                [concat!("INTERNAL_set_", $name), concat!("set_", $name, "_Injected")],
+                |r| r.$field,
+                |r, v| r.$field = v,
+                $notify,
+            )
+        };
+    }
+    let fields: [RectField; 5] = [
+        rect_field!("anchorMin", anchor_min, true),
+        rect_field!("anchorMax", anchor_max, true),
+        rect_field!("anchoredPosition", anchored_position, false),
+        rect_field!("sizeDelta", size_delta, true),
+        rect_field!("pivot", pivot, true),
     ];
-    for (name, legacy, get, set) in fields {
-        let getter = [legacy.to_owned(), format!("get_{name}_Injected")];
-        let setter = [legacy.replace("_get_", "_set_"), format!("set_{name}_Injected")];
-        let getter: Vec<&'static str> = getter.into_iter().map(|s| &*Box::leak(s.into_boxed_str())).collect();
-        let setter: Vec<&'static str> = setter.into_iter().map(|s| &*Box::leak(s.into_boxed_str())).collect();
-        on(vm, e, RT, &getter, 1, false, move |e, vm, a| {
+    for (getter, setter, get, set, notify) in fields {
+        let get_value = move |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
             let v = {
                 let w = e.world()?;
                 let t = w.tr(w.id(&a[0])?)?;
@@ -1452,29 +1632,35 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             };
             e.layouts.put_vec2(vm, &a[1], v)?;
             Ok(None)
-        });
-        on(vm, e, RT, &setter, 1, false, move |e, vm, a| {
+        };
+        let set_value = move |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
             let v = e.layouts.vec2(vm, &a[1])?;
             let mut w = e.world()?;
             let tr = w.id(&a[0])?;
             if w.tr(tr)?.rect.as_ref().is_none_or(|rect| get(rect) == v) { return Ok(None); }
             // Anchored position alone moves the rect in its parent's space.
-            let old_rect = (name != "anchoredPosition").then(|| w.rect(tr));
+            let old_rect = notify.then(|| w.rect(tr));
             if let Some(rect) = &mut w.tr_mut(tr)?.rect { set(rect, v); }
             w.mark_changed(tr);
             drop(w);
             if let Some(old) = old_rect { super::ui::rect_changed(e, vm, tr, old)?; }
             Ok(None)
-        });
+        };
+        modern_mono_transform::bind_rect(vm, e, getter[1], &["UnityEngine.Vector2"], get_value);
+        modern_mono_transform::bind_rect(vm, e, setter[1], &["UnityEngine.Vector2"], set_value);
+        on(vm, e, RT, &getter, 1, false, get_value);
+        on(vm, e, RT, &setter, 1, false, set_value);
     }
-    on(vm, e, RT, &["INTERNAL_get_rect", "get_rect_Injected"], 1, false, |e, vm, a| {
+    let get_rect = |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
         let r = {
             let w = e.world()?;
             w.rect(w.id(&a[0])?)
         };
         e.layouts.put_rect(vm, &a[1], r)?;
         Ok(None)
-    });
+    };
+    modern_mono_transform::bind_rect(vm, e, "get_rect_Injected", &["UnityEngine.Rect"], get_rect);
+    on(vm, e, RT, &["INTERNAL_get_rect", "get_rect_Injected"], 1, false, get_rect);
     on(vm, e, RT, &["ForceUpdateRectTransforms"], 0, false, |_, _, _| Ok(None));
 }
 
@@ -1494,4 +1680,107 @@ pub(crate) fn euler(q: Quat) -> Vec3 {
         if d < 0.0 { d + 360.0 } else { d }
     };
     Vec3::new(wrap(x), wrap(y), wrap(z))
+}
+
+#[test]
+#[ignore = "requires the original KKS 2019.4.9f1 modules in UNITY_MODULES_2019"]
+fn installed_kks_try_get_component_fast_path() -> anyhow::Result<()> {
+    use crysirror_dotnet::clr::value::ManagedByRef;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2019")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = crate::native::session::empty_engine("2019.4.9f1", [2, 1]);
+    super::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("TryGet", "TryGet.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = create_game_object(&e, &mut vm, None, "TryGet target", false)?;
+    let game_object = e.world()?.wrapper(go)?;
+    let h = vm.find_method(core, "UnityEngine.GameObject", "TryGetComponentFastPath", 2)?;
+    let donor = create_game_object(&e, &mut vm, None, "unrelated donor", false)?;
+    let absent = e.managed_type(&vm, "UnityEngine.Camera")?;
+    let camera = add_component(&e, &mut vm, donor, &absent)?;
+    let (transform, unrelated) = {
+        let world = e.world()?;
+        (world.wrapper(world.transform_of(go)?)?, world.wrapper(camera)?)
+    };
+    for (type_name, seed, expected) in [
+        ("UnityEngine.Transform", Value::Null, transform),
+        ("UnityEngine.Camera", unrelated, Value::Null),
+    ] {
+        let ty = e.managed_type(&vm, type_name)?;
+        let mut helper = vm.find_type(core, "UnityEngine.CastHelper`1")?;
+        helper.generic_args = vec![ty.clone()].into();
+        let fields = vm.instance_fields(&helper)?;
+        let field = |name| -> anyhow::Result<_> {
+            fields.iter().find(|f| {
+                vm.assembly(f.assembly).and_then(|m| m.field(f.token)).is_ok_and(|f| f.name == name)
+            }).cloned().ok_or_else(|| anyhow::anyhow!("CastHelper field {name} missing"))
+        };
+        let t = field("t")?;
+        let next = field("onePointerFurtherThanT")?;
+        let empty = vm.default_value(&helper)?;
+        let slot = vm.box_value(empty, &helper)?.as_object()?;
+        let _root = vm.root(slot)?;
+        let output = ManagedByRef::StructField {
+            parent: Box::new(ManagedByRef::Boxed(slot)), field: t,
+        };
+        let next = ManagedByRef::StructField {
+            parent: Box::new(ManagedByRef::Boxed(slot)), field: next,
+        };
+        vm.write_byref(&output, seed)?;
+        let type_value = Value::Object(vm.type_object(&ty)?);
+        assert!(vm.invoke(h.clone(), &[
+            game_object.clone(), type_value, Value::ByRef(next),
+        ])?.is_none());
+        assert_eq!(vm.read_byref(&output)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires UNITY_MODULES_2018 from an installed Mono player"]
+fn inactive_template_component_search_is_relative_and_ordered() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2018")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = crate::native::session::empty_engine("2018.2.21f1", [2, 1]);
+    super::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Template", "Template.unity", 0);
+    e.world()?.active_scene = scene;
+    let root = create_game_object(&e, &mut vm, None, "Template", false)?;
+    let off = create_game_object(&e, &mut vm, None, "Off", false)?;
+    let nested = create_game_object(&e, &mut vm, None, "Nested", true)?;
+    let live = create_game_object(&e, &mut vm, None, "Live", true)?;
+    {
+        let mut w = e.world()?;
+        for (child, parent) in [(off, root), (nested, off), (live, root)] {
+            let tr = w.transform_of(child)?;
+            let target = w.transform_of(parent)?;
+            w.set_parent(tr, Some(target), false)?;
+        }
+        w.go_mut(root)?.active_self = false;
+        w.go_mut(off)?.active_self = false;
+        assert!(!w.active_in_hierarchy(live));
+    }
+    let query = vm.find_method(core, "UnityEngine.GameObject", "GetComponentInChildren", 2)?;
+    let rect = vm.find_type(core, "UnityEngine.RectTransform")?;
+    let arg = vm.type_object(&rect)?;
+    let _keep = vm.root(arg)?;
+    let get = |vm: &mut Runtime, go, include| -> anyhow::Result<Option<i32>> {
+        let obj = e.world()?.wrapper(go)?;
+        let result = vm.invoke(query.clone(), &[obj, Value::Object(arg), Value::I32(include)])?.unwrap();
+        Ok(e.world()?.try_id(&result))
+    };
+    let child = e.world()?.transform_of(live)?;
+    let grandchild = e.world()?.transform_of(nested)?;
+    assert_eq!(get(&mut vm, root, 0)?, Some(child));
+    assert_eq!(get(&mut vm, root, 1)?, Some(grandchild));
+    assert_eq!(get(&mut vm, off, 0)?, Some(grandchild));
+    e.world()?.go_mut(live)?.active_self = false;
+    assert_eq!(get(&mut vm, root, 0)?, None);
+    assert_eq!(get(&mut vm, live, 0)?, Some(child));
+    assert!(!e.world()?.active_in_hierarchy(live));
+    Ok(())
 }

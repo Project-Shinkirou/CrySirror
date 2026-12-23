@@ -4,6 +4,7 @@
 use super::{Ctx, Wait};
 use crate::dc::{Dc, sid};
 use crate::script::{MAX_ARGS, Status};
+use crate::vox::SpeechStart;
 use anyhow::Result;
 
 type Reply = Option<(u32, Status)>;
@@ -26,38 +27,48 @@ impl Ctx<'_> {
                 if wait && self.proc.is_none() {
                     return ok(0);
                 }
-                let played = if n <= 1 {
+                let start = if n <= 1 {
                     self.inner.error("say: Expected at least two arguments (object-name vox-name).".into());
-                    false
+                    SpeechStart::Unavailable
                 } else if a[0] == 0 {
                     self.inner.error("say: NULL or empty object name.".into());
-                    false
+                    SpeechStart::Unavailable
                 } else if a[1] == 0 {
                     self.inner.error("say: NULL or empty vox name.".into());
-                    false
+                    SpeechStart::Unavailable
                 } else {
                     let who = self.speaker(a[0]);
                     if self.world.locator(who).is_none() {
                         self.inner.error(format!("say: Could not find object {who:#010x}."));
-                        false
+                        SpeechStart::Unavailable
                     } else if self.inner.game.muted.iter().any(|(o, until)| *o == who && *until > self.world.now()) {
                         // Muted by `shut-up`.
-                        false
+                        SpeechStart::Unavailable
                     } else {
-                        self.world.say(who, a[1])
+                        if wait {
+                            self.world.start_wait_speech(who, a[1])
+                        } else if self.world.say(who, a[1]) {
+                            SpeechStart::Legacy
+                        } else {
+                            SpeechStart::Unavailable
+                        }
                     }
                 };
                 if !wait {
-                    return ok(u32::from(played));
+                    return ok(u32::from(!matches!(start, SpeechStart::Unavailable)));
                 }
-                if !played {
-                    self.inner.error(format!("WARNING: Vox {:#010x} did not play -- waiting one second to simulate time passing...", if n > 1 { a[1] } else { 0 }));
-                    let until = self.world.now() + 1.;
-                    return Ok(Some(self.suspend(Wait::Until(until))));
-                }
-                let who = self.speaker(a[0]);
-                let (_, status) = self.suspend(Wait::Speech(who));
-                Ok(Some((1, status)))
+                let deadline = self.world.now() + 1.;
+                let did_submit = !matches!(start, SpeechStart::Unavailable);
+                let w = match start {
+                    SpeechStart::Unavailable => {
+                        self.inner.error(format!("WARNING: Vox {:#010x} did not play -- waiting one second to simulate time passing...", if n > 1 { a[1] } else { 0 }));
+                        Wait::Until(deadline)
+                    }
+                    SpeechStart::Legacy => Wait::Speech(self.speaker(a[0])),
+                    SpeechStart::Receipt(receipt) => Wait::SpeechReceipt(receipt, deadline),
+                };
+                let (_, status) = self.suspend(w);
+                Ok(Some((u32::from(did_submit), status)))
             }
             "stop-speaking" | "is-speaking" => {
                 if n == 0 {
@@ -74,7 +85,7 @@ impl Ctx<'_> {
                     return ok(0);
                 }
                 if name == "is-speaking" {
-                    return ok(u32::from(self.world.speaking(who)));
+                    return ok(u32::from(self.world.script_is_speaking(who)));
                 }
                 self.world.stop_speaking(who);
                 ok(1)
@@ -87,6 +98,43 @@ impl Ctx<'_> {
                     return ok(0);
                 }
                 self.world.preroll_speech(self.speaker(a[0]), a[1]);
+                ok(1)
+            }
+            // UC1 0x186538 -> 0x186030 reads argv[0] as a C string
+            // (0x1860b0..0x1860c8) and returns boolean 1 after dispatch
+            // (0x186280), not a sequels-style sound process handle.
+            // Mode zero passes its optional volume through the same
+            // 186180/1861b4 "vol" property as the positioned modes.
+            "play-sound" if dc.uc1 => {
+                if n == 0 || a[0] == 0 { return ok(0); }
+                let sample = dc.mem.cstr(a[0])?;
+                if sample.is_empty() { return ok(0); }
+                let db = if n > 1 { f32::from_bits(a[1]) } else { 0. };
+                let pitch = if n > 2 { f32::from_bits(a[2]) } else { 0. };
+                if db.is_finite() && pitch.is_finite() {
+                    self.world.play_uc1_sound(&sample, uc1_volume(db), pitch);
+                }
+                ok(1)
+            }
+            // BCUS98103 1864a8 -> 186030(mode 2) passes three
+            // literal strings. 186390/18639c add "joint" (not the
+            // attached-mode property), and a1e20..a1fe0 converts
+            // the optional "vol" from dB, not a signed linear gain.
+            "play-sound-at-joint" if dc.uc1 => {
+                if n < 3 || a[0] == 0 || a[1] == 0 { return ok(0); }
+                let sample = dc.mem.cstr(a[0])?;
+                let object = self.speaker(sid(&dc.mem.cstr(a[1])?));
+                if sample.is_empty() || !self.world.object_spawned(object) { return ok(0); }
+                let at = if a[2] == 0 { self.world.locator(object) } else {
+                    let joint = dc.mem.cstr(a[2])?;
+                    if joint.is_empty() { self.world.locator(object) }
+                    else { self.world.joint_locator(object, sid(&joint)) }
+                };
+                let Some((position, _)) = at else { return ok(0); };
+                let db = if n > 3 { f32::from_bits(a[3]) } else { 0. };
+                let pitch = if n > 4 { f32::from_bits(a[4]) } else { 0. };
+                if !db.is_finite() || !pitch.is_finite() { return ok(0); }
+                self.world.play_uc1_positioned_sound(&sample, position, uc1_volume(db), pitch);
                 ok(1)
             }
             // (play-sound name [volume 1] [pitch 0]),
@@ -147,6 +195,21 @@ impl Ctx<'_> {
             _ => Ok(None),
         }
     }
+}
+
+/// Native a1f84..a1fd0 emits silence at and below -120 dB and
+/// evaluates powf(10, min(dB, 0) * 0.05) above it.
+pub(crate) fn uc1_volume(db: f32) -> f32 {
+    if db <= -120. { 0. } else { 10_f32.powf(db.min(0.) * 0.05) }
+}
+
+#[test]
+fn uc1_sound_volume_distinguishes_signed_decibels_from_linear_gain() {
+    assert!((uc1_volume(-1.) - 0.891_250_9).abs() < 1e-7);
+    assert_eq!(uc1_volume(-120.), 0.);
+    assert_eq!(uc1_volume(-121.), 0.);
+    assert!(uc1_volume(-119.99) > 0.);
+    assert_eq!(uc1_volume(1.), 1.);
 }
 
 /// Where a sound plays.

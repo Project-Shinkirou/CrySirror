@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #[cfg(feature = "embedded-host")]
 pub mod embedded;
+mod frame_clock;
+use frame_clock::FrameClock;
 pub(crate) use crysirror_launch::core::{Core, load_fonts, materialize_canvases, settle_vm_preparations};
 use crate::audio::Audio;
 use anyhow::{Context, Result, bail, ensure};
@@ -214,10 +216,33 @@ struct WindowState {
     renderer: Renderer,
     config: wgpu::SurfaceConfiguration,
     minimized: bool,
+    repaint: bool,
     window_policy: Option<(bool, bool)>,
     applied_fullscreen_request: Option<(u32, bool)>,
     fps_sample: (Instant, u32),
 }
+impl WindowState {
+    fn configure_size(&mut self, size: PhysicalSize<u32>) -> Result<()> {
+        let limit = self.renderer.gpu.device.limits().max_texture_dimension_2d;
+        ensure!(
+            size.width <= limit && size.height <= limit,
+            "window exceeds GPU target dimensions"
+        );
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface
+            .configure(&self.renderer.gpu.device, &self.config);
+        self.repaint = true;
+        log::info!(
+            "window resized: {}x{} scale {}",
+            size.width,
+            size.height,
+            self.window.scale_factor()
+        );
+        Ok(())
+    }
+}
+
 pub struct App {
     core: Core,
     options: RunOptions,
@@ -233,9 +258,9 @@ pub struct App {
     focused: bool,
     ime_composing: bool,
     text_input: crate::text_input::Presenter,
-    last_tick: Instant,
-    remainder: Duration,
+    frame_clock: FrameClock,
     presented: u64,
+    native_monitor_frames: Vec<serde_json::Value>,
     replay_tick: u32,
     error: Option<anyhow::Error>,
     /// OS menu bar mirroring engine menu bars (default; opt out with
@@ -391,7 +416,7 @@ fn capture_ready_with_renderer(
     Ok(stats)
 }
 impl App {
-    pub fn run(core: Core, options: RunOptions) -> Result<()> {
+    pub fn run(mut core: Core, options: RunOptions) -> Result<()> {
         let audio = Audio::new(options.muted);
         #[cfg(feature = "gamepad")]
         let gamepad = match crate::gamepad::Backend::new() {
@@ -418,6 +443,10 @@ impl App {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let event_loop = EventLoop::new()?;
+        if options.frames.is_none() {
+            core.rt().enable_task_driven_presentation();
+        }
+        let frame_clock = FrameClock::new(Instant::now(), core.rt().now_ms());
         let mut app = Self {
             core,
             options,
@@ -434,9 +463,9 @@ impl App {
             focused: true,
             ime_composing: false,
             text_input: Default::default(),
-            last_tick: Instant::now(),
-            remainder: Duration::ZERO,
+            frame_clock,
             presented: 0,
+            native_monitor_frames: Vec::new(),
             replay_tick: 0,
             native_menu: None,
             #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
@@ -465,6 +494,19 @@ impl App {
                 .and_then(|m| m.remove("cpu_trace"))
                 .unwrap_or_else(|| app.core.rt().profiler.chrome_trace());
             trace["engine_profile"] = report;
+            if !app.native_monitor_frames.is_empty() {
+                trace["native_monitor_frames"] = serde_json::Value::Array(
+                    std::mem::take(&mut app.native_monitor_frames));
+                let rt = app.core.rt();
+                let state = rt.inspect();
+                trace["native_monitor_final"] = serde_json::json!({
+                    "presented": app.presented,
+                    "simulation_tick": app.replay_tick,
+                    "logical_canvas": rt.project.canvas,
+                    "sessions": state["sessions"],
+                    "layers": state["engine"]["layers"]["clients"],
+                });
+            }
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -495,7 +537,15 @@ impl App {
             .all(|client| client.adapter == "crysirror-script-v1");
         self.core.rt().assets.set_nonblocking(progressive);
         self.core.rt().set_audio_nonblocking(true);
-        let canvas = self.core.rt().project.canvas;
+        let canvas = if self.core.rt().native_monitor_boot_requested() {
+            let monitor = el.primary_monitor().context("native game requires a physical monitor")?;
+            let size = monitor.size();
+            ensure!((1..=8192).contains(&size.width) && (1..=8192).contains(&size.height),
+                "native monitor dimensions exceed the game canvas limit");
+            [size.width, size.height]
+        } else {
+            self.core.rt().project.canvas
+        };
         let window = Arc::new(
             el.create_window(
                 Window::default_attributes()
@@ -534,6 +584,8 @@ impl App {
                 });
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.core.rt().admit_native_game_window();
         // Engine menu bars are presented by the OS menu bar, outside the
         // game canvas. CRYSIRROR_ENGINE_MENU=1 keeps the engine-drawn bar
         // inside the window (debugging).
@@ -616,13 +668,13 @@ impl App {
             renderer,
             config,
             minimized: false,
+            repaint: true,
             fps_sample: (Instant::now(), 0),
             window_policy: None,
             applied_fullscreen_request: None,
         });
         self.core.rt().host.note_pointer_activity()?;
-        self.last_tick = Instant::now();
-        self.remainder = Duration::ZERO;
+        self.frame_clock.reanchor(Instant::now());
         self.audio.resume()?;
         Ok(())
     }
@@ -651,9 +703,9 @@ impl App {
         let dir = cap_dir(&self.options.state_dir)?;
         let bytes = vfs::read_limited(&dir, "quick.save").map_err(|e| anyhow::anyhow!("{e}"))?;
         self.core.rt().restore(&bytes)?;
+        if let Some(w) = &mut self.window { w.repaint = true; }
         self.input.buttons_pressed = 0;
-        self.last_tick = Instant::now();
-        self.remainder = Duration::ZERO;
+        self.frame_clock = FrameClock::new(Instant::now(), self.core.rt().now_ms());
         log::info!("restored quick.save; audio restarts at sample zero");
         Ok(())
     }
@@ -668,28 +720,16 @@ impl App {
         }
         self.audio.poll_device()?;
         if self.audio.device_opening() {
-            self.last_tick = Instant::now();
-            self.remainder = Duration::ZERO;
             w.window.request_redraw();
             return Ok(());
         }
         if !self.core.frame_pending(&self.audio) {
             let now = Instant::now();
-            let delta = now
-                .duration_since(self.last_tick)
-                .min(Duration::from_millis(250))
-                + self.remainder;
-            self.last_tick = now;
-            let ms = if self.options.frames.is_some() {
-                16
-            } else {
-                delta.as_millis() as u64
-            };
-            self.remainder = if self.options.frames.is_some() {
-                Duration::ZERO
-            } else {
-                delta - Duration::from_millis(ms)
-            };
+            let (ms, presentation_ms) = self.frame_clock.sample(
+                now,
+                self.options.frames.is_some(),
+                self.audio.device_opening_interval(now),
+            );
             if let Some(menu) = &mut self.native_menu {
                 let selection = menu.drain(&mut self.core.rt().host.engine.ui)?;
                 #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
@@ -749,9 +789,18 @@ impl App {
                 sources=replay.sources_at(self.replay_tick,frame_input);
             }
             self.core.rt().host.publish_input_sources(sources)?;
+            self.core.rt().host.presentation_clock_ms = presentation_ms;
+            // A monitor-sized native game can start its normal script
+            // cadence as soon as its real window exists, even when AppKit
+            // is still withholding the first drawable from a background run.
+            let first_tick = if self.core.rt().native_monitor_boot_requested() {
+                self.replay_tick == 0
+            } else {
+                self.presented == 0
+            };
             self.core.begin_tick(
                 &mut self.audio,
-                if self.presented == 0 { 0 } else { ms },
+                if first_tick { 0 } else { ms },
                 frame_input,
             )?;
             self.replay_tick=self.replay_tick.saturating_add(1);
@@ -809,6 +858,10 @@ impl App {
                 log::debug!("applied game fullscreen request {enabled}");
             }
         }
+        #[cfg(target_os = "windows")]
+        if let Some(menu) = &mut self.native_menu {
+            menu.sync_fullscreen(window_is_fullscreen(&w.window))?;
+        }
         if let Some((_, policy)) = self.core.rt().host.engine.ui.window_policy {
             let decorated = window_decorations(
                 policy.decorated,
@@ -828,6 +881,11 @@ impl App {
                 );
                 w.window_policy = Some(next);
             }
+        }
+        if let Some((_, topmost)) = self.core.rt().host.engine.ui.window_requests.topmost.take() {
+            use winit::window::WindowLevel;
+            w.window.set_window_level(if topmost { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+            log::debug!("applied native game window topmost={topmost}");
         }
         // The window owner applies shared logical requests after fullscreen and
         // decoration changes. Native VMs never own a winit window or DPI state.
@@ -858,7 +916,53 @@ impl App {
         if let Some((_, title)) = &self.core.rt().host.engine.ui.title {
             w.window.set_title(title);
         }
+        // On Windows, changing styles, the menu or fullscreen can resize the
+        // client synchronously. The queued Resized event arrives only after
+        // this redraw. Do not present the old swapchain stretched for one frame.
+        #[cfg(target_os = "windows")]
+        {
+            let size = w.window.inner_size();
+            if size.width == 0 || size.height == 0 {
+                return Ok(());
+            }
+            if (size.width, size.height) != (w.config.width, w.config.height) {
+                w.configure_size(size)?;
+            }
+        }
         let rt = self.core.rt();
+        // A profile with explicit finite replay is a simulation diagnostic.
+        // Some background WindowServer sessions create the physical window
+        // but never deliver a drawable (ordinary fixed-size games are also
+        // affected). Keep this monitor-only readback bounded by the requested
+        // input ticks and label presented frames independently.
+        if self.options.profile_path.is_some() && self.options.frames.is_some()
+            && self.options.window_track.is_some() && rt.native_monitor_boot_requested()
+        {
+            if (self.replay_tick % 15 == 0 || rt.vm_sessions_halted())
+                && self.native_monitor_frames.len() < 12
+                && self.native_monitor_frames.last().and_then(|f| f["simulation_tick"].as_u64())
+                    != Some(u64::from(self.replay_tick))
+            {
+                let state = rt.inspect();
+                self.native_monitor_frames.push(serde_json::json!({
+                    "presented": self.presented,
+                    "simulation_tick": self.replay_tick,
+                    "logical_canvas": rt.project.canvas,
+                    "surface": [w.config.width,w.config.height],
+                    "sessions": state["sessions"],
+                    "layers": state["engine"]["layers"]["clients"],
+                }));
+            }
+            if self.options.frames.is_some_and(|limit| u64::from(self.replay_tick) >= limit)
+                || rt.vm_sessions_halted()
+            {
+                if let Some(path) = &self.options.capture {
+                    capture_existing(&mut w.renderer, rt, self.options.font.as_deref(), path)?;
+                }
+                el.exit();
+                return Ok(());
+            }
+        }
         if w.snapshot_store != rt.assets.store_id() || w.snapshot_restored != rt.restored {
             w.pending_snapshot = None;
             w.render_snapshot = None;
@@ -883,15 +987,20 @@ impl App {
         };
         w.renderer.set_profiler(rt.profiler.clone(), snapshot.frame);
         let acquire_span = profiler.span(profiler.frame(), "desktop.acquire");
+        if !w.repaint && rt.frame_schedule().is_some_and(|hint| !hint.redraw) {
+            return Ok(());
+        }
         let (frame, reconfigure) = match w.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
             wgpu::CurrentSurfaceTexture::Lost => {
+                w.repaint = true;
                 w.surface = self.instance.create_surface(w.window.clone())?;
                 w.surface.configure(&w.renderer.gpu.device, &w.config);
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
+                w.repaint = true;
                 w.surface.configure(&w.renderer.gpu.device, &w.config);
                 return Ok(());
             }
@@ -934,6 +1043,7 @@ impl App {
         {
             let _present_span = profiler.span(profiler.frame(), "desktop.present");
             w.renderer.gpu.queue.present(frame);
+            w.repaint = false;
         }
         if reconfigure {
             w.surface.configure(&w.renderer.gpu.device, &w.config);
@@ -973,6 +1083,12 @@ impl App {
             el.exit();
             return Ok(());
         }
+        if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Occluded(false) | WindowEvent::Focused(true))
+            && let Some(window) = self.window.as_mut()
+        {
+            window.repaint = true;
+        }
         match event {
             // A running game may confirm or save first; it halts when done.
             WindowEvent::CloseRequested => {
@@ -982,28 +1098,30 @@ impl App {
             }
             WindowEvent::RedrawRequested => self.redraw(el)?,
             WindowEvent::Resized(size) => {
+                let now = Instant::now();
                 if let Some(w) = self.window.as_mut() {
+                    // Several intermediate non-client sizes may already be
+                    // queued behind the synchronous fullscreen change.
+                    #[cfg(target_os = "windows")]
+                    if size.width != 0 && size.height != 0 && size != w.window.inner_size() {
+                        return Ok(());
+                    }
+                    let restoring = w.minimized;
+                    if w.minimized {
+                        self.frame_clock.reanchor(now);
+                    } else {
+                        self.frame_clock
+                            .finish_active_interval(now, self.audio.device_opening_interval(now));
+                    }
                     w.minimized = size.width == 0 || size.height == 0;
-                    if !w.minimized {
-                        ensure!(
-                            size.width <= w.renderer.gpu.device.limits().max_texture_dimension_2d
-                                && size.height
-                                    <= w.renderer.gpu.device.limits().max_texture_dimension_2d,
-                            "window exceeds GPU target dimensions"
-                        );
-                        w.config.width = size.width;
-                        w.config.height = size.height;
-                        w.surface.configure(&w.renderer.gpu.device, &w.config);
-                        log::info!(
-                            "window resized: {}x{} scale {}",
-                            size.width,
-                            size.height,
-                            w.window.scale_factor()
-                        );
+                    if !w.minimized
+                        && (!cfg!(target_os = "windows")
+                            || restoring
+                            || (size.width, size.height) != (w.config.width, w.config.height))
+                    {
+                        w.configure_size(size)?;
                     }
                 }
-                self.last_tick = Instant::now();
-                self.remainder = Duration::ZERO;
             }
             WindowEvent::ThemeChanged(theme) => {
                 crysirror_scene::ui::theme::set_dark(theme == winit::window::Theme::Dark);
@@ -1277,6 +1395,11 @@ impl ApplicationHandler for App {
         }
     }
     fn suspended(&mut self, el: &ActiveEventLoop) {
+        if self.window.as_ref().is_some_and(|w| !w.minimized) {
+            let now = Instant::now();
+            self.frame_clock
+                .finish_active_interval(now, self.audio.device_opening_interval(now));
+        }
         self.core.rt().host.text_input.set_presenter_available(false);
         self.text_input.reset();
         self.window = None;
@@ -1343,6 +1466,22 @@ impl ApplicationHandler for App {
             self.fail(el, error);
             return;
         }
+        let now = Instant::now();
+        let can_wait = self.window.as_ref().is_some_and(|w| !w.minimized && !w.repaint)
+            && !self.core.frame_pending(&self.audio) && !self.audio.device_opening();
+        if can_wait && let Some(remaining) = {
+            let rt = self.core.rt();
+            rt.frame_schedule().map(|s| s.next_tick_ms.saturating_sub(rt.now_ms()))
+        } {
+            let wait = self.frame_clock.until_next_tick(now, remaining, self.audio.device_opening_interval(now));
+            // Native application tasks share a millisecond poll loop. Only a
+            // due task, an invalidated window or unfinished host work needs a redraw.
+            el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(1)));
+            if wait.is_zero() && let Some(w) = &self.window {
+                w.window.request_redraw();
+            }
+            return;
+        }
         el.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(16),
         ));
@@ -1361,6 +1500,22 @@ mod audio_frame_tests {
         service::{AudioParameters, AudioRequest, HostServices, PcmAudio},
         state::ClientId,
     };
+    #[test]
+    fn fit_pointer_keeps_button_centers_and_rejects_letterbox_edges() {
+        let canvas = [1280, 720];
+        for size in [[1280, 720], [1920, 1080], [2048, 1280], [2560, 1600], [1473, 971]] {
+            let viewport = Viewport::fit(canvas, size);
+            let scale = f64::from(size[0]) / 1280.;
+            let top = (f64::from(size[1]) - 720. * scale) / 2.;
+            for [x, y] in [[0, 0], [1279, 719], [1013, 332], [488, 202], [455, 549]] {
+                let physical = [(f64::from(x) + 0.5) * scale, top + (f64::from(y) + 0.5) * scale];
+                assert_eq!(viewport.pointer(physical[0], physical[1], canvas), [x, y]);
+            }
+            for outside in [top - 0.5, top + 720. * scale + 0.5] {
+                assert_eq!(viewport.pointer(500., outside, canvas), [-1, -1]);
+            }
+        }
+    }
     #[test]
     fn desktop_title_bar_policy_preserves_fullscreen_and_explicit_opt_out() {
         assert!(window_decorations(false, false, false));
@@ -1598,9 +1753,13 @@ mod audio_frame_tests {
         let mut audio = Audio::with_output(output);
         let (_dir, rt) = runtime();
         let mut core = Core::Plain(rt);
+        assert!(audio.device_opening_interval(Instant::now()).is_none());
         audio.sync_mixed(&[[0.25; 2]], false, 0).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(audio.device_opening());
+        let observed = Instant::now();
+        let pending = audio.device_opening_interval(observed).unwrap();
+        assert_eq!(pending.end, observed);
         assert!(
             core.begin_tick(&mut audio, 10, InputFrame::default())
                 .is_err()
@@ -1613,6 +1772,15 @@ mod audio_frame_tests {
             std::thread::yield_now();
         }
         audio.poll_device().unwrap();
+        let completed = audio.device_opening_interval(Instant::now()).unwrap();
+        assert_eq!(completed.start, pending.start);
+        assert!(completed.end >= observed);
+        let after = completed.end + Duration::from_millis(10);
+        let mut clock = FrameClock::new(completed.start, 0);
+        assert_eq!(
+            clock.sample(after, false, audio.device_opening_interval(after)),
+            (10, Some(10))
+        );
         core.begin_tick(&mut audio, 10, InputFrame::default())
             .unwrap();
         while !core.poll_tick(&mut audio).unwrap() {

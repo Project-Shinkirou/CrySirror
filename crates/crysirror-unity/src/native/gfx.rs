@@ -13,12 +13,48 @@ pub(crate) struct SubMesh {
     pub base_vertex: u32,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MeshChannelSite {
+    pub attribute: i32,
+    pub format: i32,
+    pub dimension: i32,
+    pub stream: i32,
+    pub offset: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MeshChannelLayout {
+    pub channels: Vec<MeshChannelSite>,
+    pub strides: [i32; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum MeshChannelSource {
+    #[default]
+    RuntimeOwned,
+    Serialized(MeshChannelLayout),
+    UnverifiedSerialized,
+}
+
+impl MeshChannelSource {
+    pub fn invalidate(&mut self) {
+        if matches!(self, Self::Serialized(_)) {
+            *self = Self::UnverifiedSerialized;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MeshData {
     pub revision: u64,
+    pub dynamic: bool,
+    pub script_access_disabled: bool,
+    /// The original procedural constructor creates one implicit base LOD.
+    pub verified_procedural_lod: bool,
     pub skin: Option<std::sync::Arc<MeshSkin>>,
     pub index_format: i32,
     pub index_starts: Vec<u32>,
+    pub channel_source: MeshChannelSource,
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub tangents: Vec<Vec4>,
@@ -63,6 +99,28 @@ pub(crate) struct TexEnv {
     pub offset: Vec2,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum LegacyBlockArrayKind {
+    Float,
+    Vector,
+    Matrix,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LegacyBlockArrays {
+    pub values: HashMap<LegacyBlockArrayKind, Vec<f32>>,
+    pub projected: Option<LegacyBlockArrayKind>,
+}
+
+/// Runtime-only .555 properties excluded from Material(Material).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LegacyMaterial55Transient {
+    pub lanes: HashMap<String, u8>,
+    pub arrays: HashMap<String, LegacyBlockArrays>,
+    pub named_texenv: HashMap<String, TexEnv>,
+    pub null_uv: Option<(Vec2, Vec2)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MaterialData {
     pub shader: Option<i32>,
@@ -72,6 +130,9 @@ pub(crate) struct MaterialData {
     pub matrices: HashMap<String, glam::Mat4>,
     /// Float/vector/matrix array properties as flat components.
     pub arrays: HashMap<String, Vec<f32>>,
+    /// Typed CPU property slots of a Unity 5.5.6f1 MaterialPropertyBlock.
+    pub legacy_block_arrays: HashMap<String, LegacyBlockArrays>,
+    pub legacy_material55_transient: Option<Box<LegacyMaterial55Transient>>,
     pub keywords: Vec<String>,
     pub render_queue: i32,
 }
@@ -82,7 +143,7 @@ pub(crate) struct Pixels {
     pub width: u32,
     pub height: u32,
     /// Shared between texture readers; writers copy on write (`Arc::make_mut`).
-    pub rgba: std::sync::Arc<Vec<u8>>,
+    pub rgba: std::sync::Arc<[u8]>,
     /// Revision bumped on every change (uploads are cached per revision).
     pub revision: u64,
 }
@@ -122,9 +183,16 @@ impl Default for CanvasRendererState {
 
 #[derive(Default)]
 pub(crate) struct Gfx {
+    // The last completed world and projected 2D passes. A frame with no
+    // submission replaces the corresponding set with an empty one.
+    pub visible_world: std::collections::HashSet<i32>,
+    pub visible_sprites: std::collections::HashSet<i32>,
+    pub substance: super::bind::substance::State,
+    pub cameras: super::bind::camera::pass::Cameras,
     pub indirect: super::bind::indirect::Indirect,
     pub sprites: super::bind::sprite_data::Storage,
     pub shapes: HashMap<i32,std::sync::Arc<super::bind::sprite_shape::Shape>>,
+    pub shape_buffers: HashMap<i32, super::bind::sprite_shape::Buffers>,
     pub registered_atlases: Vec<i32>,
     pub splash: super::bind::splash::Splash,
     pub srp: super::bind::srp::Pipeline,
@@ -155,8 +223,12 @@ pub(crate) struct Gfx {
     pub parsed_shaders: HashMap<i32, std::sync::Arc<crate::shader::ShaderInfo>>,
     /// Signature checks for encountered Enviro weather shader variants.
     pub weather_programs: HashMap<i32, bool>,
+    /// Inputs and resulting target revision of the last weather pass per
+    /// target; an identical pass over an untouched target is skipped.
+    pub weather_inputs: HashMap<i32, (Vec<u32>, u64)>,
     pub moon_programs: HashMap<i32, Option<crate::native::bind::graphics::offscreen::Program>>,
     pub offscreen_mips: Option<(i32, std::sync::Arc<Vec<crysirror_image::ImageSurface>>)>,
+    pub sky_samples: Option<super::render::static_world::programs::sky::ambient::SkySamples>,
     pub offscreen_depth: HashMap<i32, Vec<f32>>,
     pub global_floats: HashMap<String, f32>,
     pub global_vectors: HashMap<String, Vec4>,
@@ -164,7 +236,11 @@ pub(crate) struct Gfx {
     pub global_matrices: HashMap<String, glam::Mat4>,
     /// Global float/vector/matrix arrays as flat components.
     pub global_arrays: HashMap<String, Vec<f32>>,
+    pub(crate) legacy55_shader_projected_array: HashMap<String, usize>,
+    pub(crate) legacy55_shader_extra_arrays: [HashMap<String, Vec<f32>>; 3],
     pub global_keywords: Vec<String>,
+    pub local_keywords_2019: HashMap<i32, std::sync::Arc<Vec<String>>>,
+    pub keyword_registry_2019: super::bind::shader_variants::keywords2019::Registry,
     pub next_revision: u64,
     /// Uploaded image paths by (texture id, revision).
     pub uploads: HashMap<i32, (u64, String)>,
@@ -176,20 +252,122 @@ pub(crate) struct Gfx {
     /// Property blocks by (renderer, material index or -1); each
     /// `SetPropertyBlock` stores a new instance.
     pub property_blocks: HashMap<(i32, i32), std::sync::Arc<MaterialData>>,
+    /// Live overrides are independent of serialized prefab bounds.
+    pub renderer_bounds: HashMap<i32, super::bind::renderer::BoundsOverrides>,
+    pub property_block_owners: super::bind::renderer::PropertyBlockOwnership,
     /// Meshes created by `MeshFilter.mesh` (already instances).
     pub mesh_instances: std::collections::HashSet<i32>,
     pub active_render_texture: Option<i32>,
+    pub srp_2017_explicit_projection: Option<glam::Mat4>,
     /// Graphics.DrawMesh* submissions of the current frame.
     pub draw_queue: Vec<crate::native::bind::graphics::DrawCall>,
+    pub brg: crate::native::bind::batch_renderer_group::Groups,
     pub gl: crate::native::bind::graphics::Gl,
 }
 
 impl Gfx {
+    /// New large surfaces can share a live transparent image. Do not keep
+    /// even a Weak<[u8]> after release: that would retain its allocation.
+    /// Never reuse mutable edits or assume that an old revision is blank.
+    pub(super) fn transparent(&self, len: usize) -> super::R<std::sync::Arc<[u8]>> {
+        if len >= 1 << 20 {
+            const ZERO: [u8; 4096] = [0; 4096];
+            for p in self.textures.values().filter(|p| p.rgba.len() == len) {
+                if p.rgba.chunks(ZERO.len()).all(|chunk| chunk == &ZERO[..chunk.len()]) {
+                    return Ok(p.rgba.clone());
+                }
+            }
+        }
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len).map_err(|_| super::host("texture pixel allocation failed"))?;
+        rgba.resize(len, 0);
+        Ok(rgba.into())
+    }
+
+    /// A source binding, a render target and its copy may refer to the
+    /// same bytes. Keep per-object revisions, mip chains and uploads.
+    pub(super) fn share_image(&self, pixels: &mut Pixels) {
+        let n = pixels.rgba.len();
+        if n < 1 << 20 { return; }
+        for other in self.textures.values() {
+            if other.rgba.len() != n { continue; }
+            if std::sync::Arc::ptr_eq(&pixels.rgba, &other.rgba) { return; }
+            // Quick rejects are only a filter. Require exact byte equality.
+            if [0, n / 4, n / 2, n - 64].into_iter().all(|i|
+                other.rgba[i..i + 64] == pixels.rgba[i..i + 64])
+                && other.rgba == pixels.rgba
+            {
+                pixels.rgba = other.rgba.clone();
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn set_active_render_texture(&mut self, target: Option<i32>) {
+        self.active_render_texture = target;
+        if self.srp_2017_explicit_projection.is_some() {
+            self.refresh_projection_2017();
+        }
+    }
+
+    pub(crate) fn refresh_projection_2017(&mut self) {
+        if let Some(projection) = self.srp_2017_explicit_projection {
+            let y = if self.active_render_texture.is_some() {
+                -1.
+            } else {
+                1.
+            };
+            let clip = glam::Mat4::from_cols(
+                Vec4::X,
+                Vec4::Y * y,
+                Vec4::Z * 0.5,
+                Vec4::W + Vec4::Z * 0.5,
+            );
+            self.gl.projection = clip * projection;
+        }
+        let vp = self.gl.projection * self.gl.model_view;
+        self.global_matrices.insert("unity_MatrixVP".into(), vp);
+    }
+
     pub(crate) fn texture_updated(&mut self, id: i32) {
         let count = self.texture_updates.entry(id).or_default();
         *count = count.wrapping_add(1);
     }
+    /// Object.Destroy and AssetBundle.Unload(true) retire the same backing.
+    pub(crate) fn forget_asset(&mut self, id: i32, class: i32) {
+        self.renderer_bounds.remove(&id);
+        self.property_block_owners.forget_renderer(&mut self.property_blocks, id);
+        use super::bind::{material, mesh, rendertexture};
+        match class {
+            185 => {
+                self.substance.forget(id);
+                self.materials.remove(&id);
+            }
+            186 => {
+                self.substance.forget(id);
+                self.forget_texture(id);
+            }
+            152 | 171 | material::CLASS_TEXTURE_2D | material::volume::CLASS
+            | material::volume::ARRAY_CLASS | material::volume::CUBE_CLASS
+            | material::volume::CUBE_ARRAY_CLASS | rendertexture::CLASS_RENDER_TEXTURE
+            | rendertexture::CLASS_CUSTOM_RENDER_TEXTURE => self.forget_texture(id),
+            material::CLASS_SHADER => {
+                self.parsed_shaders.remove(&id);
+                self.local_keywords_2019.remove(&id);
+                self.shader_names.remove(&id);
+                self.moon_programs.remove(&id);
+                self.weather_programs.remove(&id);
+            }
+            material::CLASS_MATERIAL => { self.materials.remove(&id); }
+            mesh::CLASS_MESH => self.forget_mesh(id),
+            _ => {}
+        }
+    }
+
     pub(crate) fn forget_texture(&mut self, id: i32) {
+        if self.sky_samples.as_ref().is_some_and(|s| s.references(id)) {
+            self.sky_samples = None;
+        }
         self.movies.remove(&id);
         self.offscreen_depth.remove(&id);
         if self.offscreen_mips.as_ref().is_some_and(|(tex, _)| *tex == id) {
@@ -203,7 +381,7 @@ impl Gfx {
         self.textures.remove(&id);
         self.temporary_textures.remove(&id);
         if self.active_render_texture == Some(id) {
-            self.active_render_texture = None;
+            self.set_active_render_texture(None);
         }
         if let Some((_, path)) = self.uploads.remove(&id) {
             self.retired_uploads.insert(path);
@@ -216,7 +394,15 @@ impl Gfx {
     }
     pub(crate) fn store_mesh(&mut self, id: i32, mesh: impl Into<std::sync::Arc<MeshData>>) {
         let mut mesh = mesh.into();
-        std::sync::Arc::make_mut(&mut mesh).revision = self.revision();
+        let next = std::sync::Arc::make_mut(&mut mesh);
+        next.revision = self.revision();
+        if let Some(previous) = self.meshes.get(&id) {
+            next.dynamic |= previous.dynamic;
+            next.script_access_disabled |= previous.script_access_disabled;
+            // Replacement geometry may have been baked or combined, so its
+            // original file offsets no longer describe the live buffer.
+            next.channel_source.invalidate();
+        }
         self.meshes.insert(id, mesh);
     }
 
@@ -228,6 +414,9 @@ impl Gfx {
         self.property_names.push(name.to_owned());
         self.property_ids.insert(name.to_owned(), id);
         id
+    }
+    pub(crate) fn registered_property_name(&self, id: i32) -> Option<&str> {
+        self.property_names.get(id as usize).map(String::as_str)
     }
     pub fn property_name(&self, id: i32) -> String {
         self.property_names.get(id as usize).cloned().unwrap_or_default()
@@ -283,4 +472,45 @@ pub(crate) fn material_from_fields(f: &Fields, resolve: &mut dyn FnMut(crate::PP
         }
     }
     m
+}
+
+#[test]
+fn retiring_textures_unlinks_only_their_own_storage() {
+    use super::bind::material::volume;
+    let mut g = Gfx::default();
+    let live = std::sync::Arc::<[u8]>::from([255; 16]);
+    for (id, class) in [(1, volume::ARRAY_CLASS), (2, volume::CUBE_CLASS), (3, volume::CUBE_ARRAY_CLASS)] {
+        g.textures.insert(id, Pixels { width: 2, height: 2, rgba: live.clone(), revision: 1 });
+        g.uploads.insert(id, (1, format!("image{id}")));
+        g.texture_updated(id);
+        g.forget_asset(id, class);
+        assert!(!g.textures.contains_key(&id));
+        assert!(!g.texture_updates.contains_key(&id));
+        assert!(g.retired_uploads.contains(&format!("image{id}")));
+    }
+    assert_eq!(std::sync::Arc::strong_count(&live),1);
+}
+
+#[test]
+fn live_large_surfaces_share_only_identical_pixels_and_detach_on_write() -> super::R<()> {
+    use std::sync::Arc;
+    let mut gfx = Gfx::default();
+    let size = 1024 * 1024;
+    let mut first = Pixels { width: 512, height: 512, revision: 1, rgba: gfx.transparent(size)? };
+    gfx.textures.insert(1, first.clone());
+    let mut other = Pixels { width: 512, height: 512, revision: 2, rgba: gfx.transparent(size)? };
+    assert!(Arc::ptr_eq(&first.rgba, &other.rgba));
+    Arc::make_mut(&mut first.rgba)[777] = 123;
+    assert_eq!(other.rgba[777], 0);
+    gfx.textures.insert(1, first.clone());
+    gfx.share_image(&mut other);
+    assert!(!Arc::ptr_eq(&first.rgba, &other.rgba));
+    Arc::make_mut(&mut other.rgba)[777] = 123;
+    gfx.share_image(&mut other);
+    assert!(Arc::ptr_eq(&first.rgba, &other.rgba));
+    assert_eq!(other.revision, 2);
+    assert_eq!(gfx.transparent(size)?[777], 0);
+    gfx.forget_texture(1);
+    assert_eq!(Arc::strong_count(&first.rgba), 2);
+    Ok(())
 }

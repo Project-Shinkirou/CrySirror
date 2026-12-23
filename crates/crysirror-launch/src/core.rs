@@ -53,6 +53,7 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     crysirror_krkr::register(&mut registry)?;
     crysirror_rfvp_integrated::register_with_font_override(&mut registry, font)?;
     crysirror_nscripter::register(&mut registry)?;
+    crysirror_yuris::register(&mut registry)?;
     crysirror_bgi_integrated::register(&mut registry)?;
     #[cfg(not(any(target_os = "vita", target_os = "horizon")))]
     crysirror_bgi_integrated::flash::register(&mut registry)?;
@@ -61,6 +62,7 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     crysirror_cmvs_integrated::register(&mut registry)?;
     crysirror_catsystem2::register(&mut registry)?;
     crysirror_majiro::adapter::register(&mut registry)?;
+    crysirror_silky::register(&mut registry)?;
     crysirror_qlie::adapter::register(&mut registry)?;
     crysirror_minori::register(&mut registry)?;
     crysirror_sugarpot::register(&mut registry)?;
@@ -119,6 +121,9 @@ pub fn load_project(path: &Path) -> Result<Project> {
     }
     for c in project.clients.iter().filter(|c| c.adapter == "reallive") {
         serde_json::from_value::<crysirror_reallive::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_yuris::ENGINE_ID) {
+        serde_json::from_value::<crysirror_yuris::Config>(c.config.clone())?.validate()?;
     }
     for c in project.clients.iter().filter(|c| c.adapter == "nscripter") {
         serde_json::from_value::<crysirror_nscripter::Config>(c.config.clone())?.validate()?;
@@ -377,6 +382,17 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
             release?;
             if mounted {
                 log::info!("mounted {} at {}", mount.source, mount.target);
+            }
+        }
+        if plan.engine == "QLIE" {
+            let runtime = engine.runtime_mut()?;
+            if let Some(files) = runtime.project.clients.first()
+                .and_then(|client| client.config.get("loose_overrides"))
+            {
+                let files: Vec<String> = serde_json::from_value(files.clone())?;
+                if !files.is_empty() {
+                    runtime.mount_loose_files(crysirror_core::state::ClientId(1), files)?;
+                }
             }
         }
         ensure!(!cancelled(), "native launch cancelled");

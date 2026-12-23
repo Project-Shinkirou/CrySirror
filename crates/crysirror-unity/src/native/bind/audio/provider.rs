@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! AudioModule 2018.2/2019.4. All sizes in the binding are *frames*.
+//! AudioModule 2018 and 2019. All sizes in the binding are *frames*.
 //! The queue stores interleaved samples and never retains a guest pointer.
 use super::{Engine, R, Runtime, Shared, Value, bool_arg, boolean, host, on};
 use crysirror_dotnet::clr::heap::RootedObject;
@@ -84,6 +84,28 @@ pub(crate) fn flush(e: &Engine, id: i32) -> R<()> {
         p.samples.clear();
         Ok(())
     })
+}
+/// Free frames of a live provider's queue.
+pub(crate) fn free_frames(e: &Engine, id: i32) -> R<Option<usize>> {
+    Ok(e.audio()?.providers.entries.get(&id).map(Provider::free))
+}
+/// Queue interleaved `samples` (whole frames) as a producer would,
+/// signalling availability and overflow; returns the frames accepted.
+pub(crate) fn feed(e: &Engine, vm: &mut Runtime, id: i32, samples: &[f32]) -> R<usize> {
+    let channels = with(e, id, |p| Ok(p.channels))?;
+    push(e, vm, id, samples.len() / channels, samples.iter().copied())
+}
+/// Channel count and rate of a live provider (None when the id is not one).
+pub(crate) fn format(e: &Engine, id: i32) -> R<Option<(usize, u32)>> {
+    Ok(e.audio()?.providers.entries.get(&id).map(|p| (p.channels, p.rate)))
+}
+/// Dequeue up to `samples` interleaved samples (whole frames) for a
+/// DSPGraph reader. None when the id is not a live provider.
+pub(crate) fn take_samples(e: &Engine, id: i32, samples: usize) -> R<Option<Vec<f32>>> {
+    let mut audio = e.audio()?;
+    let Some(p) = audio.providers.entries.get_mut(&id) else { return Ok(None) };
+    let n = (samples / p.channels).min(p.available()) * p.channels;
+    Ok(Some(p.samples.drain(..n).collect()))
 }
 fn with<T>(e: &Engine, id: i32, f: impl FnOnce(&mut Provider) -> R<T>) -> R<T> {
     let mut audio = e.audio()?;
@@ -241,8 +263,23 @@ fn queue(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     Ok(Some(Value::I32(push(e, vm, id, frames, samples)? as i32)))
 }
 
+// Standalone Mono signature sets: the original 18 calls, then three
+// queue/ownership calls in 2019.1. DSPGraph's format getters appear later.
+pub(in crate::native::bind) fn supported(version: &str) -> bool {
+    matches!(
+        version,
+        "2018.1.9f2"
+            | "2018.3.14f1"
+            | "2018.4.36f1"
+            | "2019.1.15f1"
+            | "2019.2.23f1"
+            | "2019.3.17f1"
+    ) || version.starts_with("2018.2.")
+        || version.starts_with("2019.4.")
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !(e.unity_version.starts_with("2018.2.") || e.unity_version.starts_with("2019.4.")) {
+    if !supported(&e.unity_version) {
         return;
     }
     let engine = Arc::downgrade(e);
@@ -272,7 +309,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::NativeInt(handle)))
         },
     );
-    if e.unity_version.starts_with("2019.4.") {
+    if e.unity_version.starts_with("2019.") && e.unity_version != "2019.1.15f1" {
         for (name, rate) in [
             ("Internal_GetChannelCountById", false),
             ("Internal_GetSampleRateById", true),
@@ -295,6 +332,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 },
             );
         }
+    }
+    if e.unity_version.starts_with("2019.") {
         on(
             vm,
             e,
@@ -485,6 +524,42 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 mod tests {
     use super::*;
     use crate::native::session::empty_engine;
+
+    #[test]
+    fn provider_api_epoch_and_dsp_are_independent() {
+        for (version, reader, queue, dsp) in [
+            ("2017.4.24f1", false, false, false),
+            ("2018.1.9f2", true, false, false),
+            ("2018.4.36f1", true, false, false),
+            ("2019.1.15f1", true, true, false),
+            ("2019.2.23f1", true, true, true),
+            ("2019.4.41f2", true, true, true),
+        ] {
+            let e = empty_engine(version, [16, 16]);
+            let mut vm = Runtime::new();
+            install(&mut vm, &e);
+            assert_eq!(
+                vm.has_named_binding(PROVIDER, "InternalGetFormatInfo", 3, true),
+                reader,
+                "{version}"
+            );
+            assert_eq!(
+                vm.has_named_binding(PROVIDER, "InternalQueueSampleFrames", 3, true),
+                queue,
+                "{version}"
+            );
+            assert_eq!(
+                vm.has_named_binding(
+                    "Unity.Audio.DSPSampleProviderInternal",
+                    "Internal_GetSampleRateById",
+                    1,
+                    true
+                ),
+                dsp,
+                "{version}"
+            );
+        }
+    }
 
     #[test]
     fn provider_transfer_is_atomic_and_frame_aligned() -> R<()> {

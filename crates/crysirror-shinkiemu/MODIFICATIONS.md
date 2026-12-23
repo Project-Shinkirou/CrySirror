@@ -3,7 +3,12 @@
 This crate connects the CrySirror player to ShinkiEMU's C ABI v4. The upstream
 repository is [xmoezzz/CrySirror](https://github.com/xmoezzz/CrySirror). The
 adapter is based on upstream commit
-`f838310b3951eebe49a072a7fe4813c2a8dcacec`.
+`b234056f3b9777c3437fcf8754c36b6d9270124f`.
+
+The YU-RIS entry shares a single ABI table across ERIS source, standalone
+YST, compiled ysbin and script version 119. Launch plans preserve the
+dialect-specific adapter. The Naughty Dog entry also accepts the first and
+third Uncharted disc profiles through the existing title detector.
 
 One shared library exposes the CrySirror package descriptor and selects a
 logical engine from the game's installed resources. Sessions use the CrySirror

@@ -79,6 +79,7 @@ members = [
     "crates/crysirror-vnm",
     "crates/crysirror-effekseer",
     "crates/crysirror-amanatsu",
+    "crates/crysirror-substance",
     "crates/crysirror-unity",
     "crates/crysirror-dotnet",
     "crates/crysirror-il2cpp",
@@ -88,6 +89,7 @@ members = [
     "crates/crysirror-krkr",
     "crates/crysirror-rfvp",
     "crates/crysirror-nscripter",
+    "crates/crysirror-yuris",
     "crates/crysirror-bgi-vm",
     "crates/crysirror-bgi",
     "crates/crysirror-bgi-integrated",
@@ -100,6 +102,7 @@ members = [
     "crates/crysirror-system4",
     "crates/crysirror-system-nnn",
     "crates/crysirror-majiro",
+    "crates/crysirror-silky",
     "crates/crysirror-qlie",
     "crates/crysirror-minori",
     "crates/crysirror-sugarpot",
@@ -202,6 +205,7 @@ crysirror-script-js = { path = "crates/crysirror-script-js" }
 crysirror-reallive = { path = "crates/crysirror-reallive" }
 crysirror-rfvp = { path = "crates/crysirror-rfvp" }
 crysirror-nscripter = { path = "crates/crysirror-nscripter" }
+crysirror-yuris = { path = "crates/crysirror-yuris" }
 crysirror-bgi-vm = { path = "crates/crysirror-bgi-vm" }
 crysirror-library = { path = "crates/crysirror-library" }
 crysirror-bgi = { path = "crates/crysirror-bgi" }
@@ -210,6 +214,7 @@ crysirror-softpal = { path = "crates/crysirror-softpal" }
 crysirror-circus = { path = "crates/crysirror-circus" }
 crysirror-catsystem2 = { path = "crates/crysirror-catsystem2" }
 crysirror-majiro = { path = "crates/crysirror-majiro" }
+crysirror-silky = { path = "crates/crysirror-silky" }
 crysirror-reallive-dll = { path = "crates/crysirror-reallive-dll" }
 crysirror-avg32 = { path = "crates/crysirror-avg32" }
 crysirror-krkr = { path = "crates/crysirror-krkr" }
@@ -229,6 +234,7 @@ crysirror-vnm = { path = "crates/crysirror-vnm" }
 crysirror-effekseer = { path = "crates/crysirror-effekseer" }
 crysirror-amanatsu = { path = "crates/crysirror-amanatsu" }
 crysirror-naughty-dog = { path = "crates/crysirror-naughty-dog" }
+crysirror-substance = { path = "crates/crysirror-substance" }
 crysirror-unity = { path = "crates/crysirror-unity" }
 crysirror-dotnet = { path = "crates/crysirror-dotnet" }
 crysirror-il2cpp = { path = "crates/crysirror-il2cpp", default-features = false }

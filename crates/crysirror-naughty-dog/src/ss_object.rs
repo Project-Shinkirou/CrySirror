@@ -106,7 +106,7 @@ impl Ctx<'_> {
                 let index = if n > 1 { a[1] as i32 } else { 0 };
                 ok(candidates[index.rem_euclid(candidates.len() as i32) as usize])
             }
-            // (look-at-object character target attach-point [blend]).
+            // 222EF8: (look-at-object character target attach-point [slot=1]).
             "look-at-object" => {
                 if n <= 2 {
                     self.inner.error("look-at: Expected three arguments (character-name target-name attach-point-name)".into());
@@ -125,8 +125,9 @@ impl Ctx<'_> {
                     self.inner.error(format!("look-at-object: Cannot find target object {target:#010x}"));
                     return ok(0);
                 }
-                let blend = if n > 3 { a[3] } else { 1 };
-                self.world.look_at(who, Some((target, a[2], blend)));
+                let slot = if n > 3 { a[3] } else { 1 };
+                if slot > 1 { return ok(0); }
+                self.world.look_at(who, slot, Some(super::LookTarget::Object { name: target, joint: a[2] }));
                 ok(1)
             }
             "clear-look-at" => {
@@ -143,7 +144,10 @@ impl Ctx<'_> {
                     self.inner.error(format!("clear-look-at: Unable to find object {who:#010x}"));
                     return ok(0);
                 }
-                self.world.look_at(who, None);
+                // 2218FC -> 1A2BB4 clears just the requested slot.
+                let slot = if n > 1 { a[1] } else { 1 };
+                if slot > 1 { return ok(0); }
+                self.world.look_at(who, slot, None);
                 ok(1)
             }
             // (set-mesh-visible object mesh on?).
@@ -157,6 +161,15 @@ impl Ctx<'_> {
                     self.inner.error(format!("set-mesh-visible: Cannot make {who:#010x} {}visible - no such spawner, or not a ProcessGameObject", if a[2] != 0 { "" } else { "in" }));
                 }
                 ok(0)
+            }
+            // BCUS98103 190208 hashes the literal C string, then
+            // 190458 dispatches the stock unnamed grenade variant at
+            // 50cb08. Do not reuse the sequel's grenade camera clip.
+            "camera-shake" if dc.uc1 => {
+                if n != 2 || a[0] == 0 { return ok(0); }
+                let name = dc.mem.cstr(a[0])?;
+                if name != "grenade-shake" { return ok(0); }
+                ok(u32::from(self.world.uc1_grenade_camera_shake(f32::from_bits(a[1]))))
             }
             // (camera-shake type amount [name]).
             "camera-shake" => {
@@ -231,20 +244,24 @@ impl Ctx<'_> {
                     return ok(0);
                 }
                 let who = self.object(a[0]);
-                if !self.world.set_animation_speed(who, f32::from_bits(a[1])) {
+                let selector = if n > 2 { a[2] } else { 6 };
+                if !self.world.set_track_animation_speed(who, f32::from_bits(a[1]), selector) {
                     self.inner.error(format!("set-animation-speed: Unable to find object {who:#010x}."));
                 }
                 ok(0)
             }
             // (stop-animating object [layer 6] [blend]): event 0xD9CB0C6D
-            // ends the object's script animation.
+            // ends script ownership; the receiver may retain a retiring node.
             "stop-animating" => {
                 if n == 0 || a[0] == 0 {
                     self.inner.error("stop-animating: NULL or empty object name.".into());
                     return ok(0);
                 }
                 let who = self.object(a[0]);
-                self.world.stop_animation(who, if n>1 {a[1]} else {6});
+                // 2DB36C..2DB38C: all tracks and zero fade if omitted.
+                let selector = if n > 1 { a[1] } else { 6 };
+                let fade = if n > 2 { f32::from_bits(a[2]) } else { 0. };
+                self.world.stop_animation(who, selector, fade);
                 ok(0)
             }
             // (spline-activate spline on?): bit 61 of the spline's flags
@@ -260,15 +277,26 @@ impl Ctx<'_> {
                 }
                 ok(1)
             }
-            // Nav blockers (`sub_F44D0`) and the polygon under an object
-            // (`sub_F4348`).
-            "enable-nav-blocker-object" | "disable-nav-blocker-object" | "block-nav-poly-under-object" | "unblock-nav-poly-under-object" => {
+            // 13A4F0/13A5C8 → F44D0. A live owner's raised request
+            // requires the independent collision-piece refresh (FB298).
+            "enable-nav-blocker-object" | "disable-nav-blocker-object" => {
                 if n == 0 {
                     return ok(0);
                 }
                 let who = self.object(a[0]);
-                let block = matches!(name, "enable-nav-blocker-object" | "block-nav-poly-under-object");
-                if !self.world.nav_block(who, block) {
+                if !self.world.request_nav_blocker_shape(who, name == "enable-nav-blocker-object") {
+                    self.inner.error(format!("{name}: Object {who:#010x} was not found"));
+                }
+                ok(0)
+            }
+            // 13A6A0/13A778 → F4348. The object holds a separate
+            // polygon pointer, not its collision shape row.
+            "block-nav-poly-under-object" | "unblock-nav-poly-under-object" => {
+                if n == 0 {
+                    return ok(0);
+                }
+                let who = self.object(a[0]);
+                if !self.world.mark_nav_polygon_under_object(who, name == "block-nav-poly-under-object") {
                     self.inner.error(format!("{name}: Object {who:#010x} was not found"));
                 }
                 ok(0)

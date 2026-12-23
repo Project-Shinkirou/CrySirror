@@ -512,7 +512,8 @@ fn fill_buffer(vm: &mut Runtime, out: &Value, items: Vec<Value>) -> R<Option<Val
 
 struct Body2 {
     handle: BodyHandle,
-    transform: i32,
+    // Runtime-created Transform IDs can be negative.
+    transform: Option<i32>,
     desc: BodyDesc,
     shapes: Vec<ColliderDesc>,
     published: (Vec2, f32),
@@ -531,15 +532,14 @@ struct Pending {
     sleep: Option<bool>,
 }
 
-struct Sim {
+pub(crate) struct Sim {
     world: PhysicsWorld,
     bodies: BTreeMap<i32, Body2>,
     pending: BTreeMap<i32, Pending>,
 }
 
-fn sim() -> R<MutexGuard<'static, Option<Sim>>> {
-    static S: std::sync::OnceLock<Mutex<Option<Sim>>> = std::sync::OnceLock::new();
-    S.get_or_init(Default::default).try_lock().map_err(|_| host("reentrant Physics2D world"))
+fn sim(e: &Engine) -> R<MutexGuard<'_, Option<Sim>>> {
+    e.physics_2d.try_lock().map_err(|_| host("reentrant Physics2D world"))
 }
 
 fn key(id: i32) -> BodyKey {
@@ -589,7 +589,7 @@ fn layer_filter(settings: &managed::Fields, layer: u32) -> u32 {
 fn sync(e: &Engine, s: &mut Sim, settings: &managed::Fields) -> R<()> {
     let cols = colliders(e)?;
     let w = e.world()?;
-    let mut actors: BTreeMap<i32, (i32, BodyDesc, Vec<ColliderDesc>, f32)> = BTreeMap::new();
+    let mut actors: BTreeMap<i32, (Option<i32>, BodyDesc, Vec<ColliderDesc>, f32)> = BTreeMap::new();
     for &id in &w.physics_2d {
         let o = w.obj(id)?;
         if o.class != CLASS_RIGIDBODY_2D {
@@ -618,13 +618,13 @@ fn sync(e: &Engine, s: &mut Sim, settings: &managed::Fields) -> R<()> {
             locked_rotation: [true, true, bits & 4 != 0],
             ..Default::default()
         };
-        actors.insert(id, (tr, desc, Vec::new(), angle));
+        actors.insert(id, (Some(tr), desc, Vec::new(), angle));
     }
     for c in &cols {
         let groups = CollisionGroups { memberships: 1 << c.layer, filter: layer_filter(settings, c.layer) };
         let owner = c.body.filter(|b| actors.contains_key(b)).unwrap_or(c.id);
         if owner == c.id && !actors.contains_key(&c.id) {
-            actors.insert(c.id, (-1, BodyDesc::default(), Vec::new(), 0.0));
+            actors.insert(c.id, (None, BodyDesc::default(), Vec::new(), 0.0));
         }
         let (_, desc, shapes, angle) = actors.get_mut(&owner).expect("actor");
         let origin = desc.pose.translation.truncate();
@@ -641,14 +641,14 @@ fn sync(e: &Engine, s: &mut Sim, settings: &managed::Fields) -> R<()> {
         match s.bodies.get_mut(&id) {
             Some(b) => {
                 let moved = observed.0.distance_squared(b.published.0) > 1e-12 || (observed.1 - b.published.1).abs() > 1e-6;
-                if moved && tr >= 0 {
+                if moved && tr.is_some() {
                     s.world.set_pose(b.handle, desc.pose, true).map_err(anyhow_err)?;
                     b.published = observed;
                 }
                 desc.pose = s.world.state(b.handle).map_err(anyhow_err)?.pose;
                 let same_desc = BodyDesc { pose: b.desc.pose, linear_velocity: b.desc.linear_velocity, angular_velocity: b.desc.angular_velocity, ..desc.clone() } == b.desc;
-                if !same_desc || b.shapes != shapes || tr < 0 && moved {
-                    if tr < 0 {
+                if !same_desc || b.shapes != shapes || tr.is_none() && moved {
+                    if tr.is_none() {
                         desc.pose = Pose::default();
                     }
                     s.world.upsert(key(id), &desc, &shapes).map_err(anyhow_err)?;
@@ -658,7 +658,7 @@ fn sync(e: &Engine, s: &mut Sim, settings: &managed::Fields) -> R<()> {
             }
             None => {
                 // Static colliders are baked in world space on a fixed body at the origin.
-                if tr < 0 {
+                if tr.is_none() {
                     desc.pose = Pose::default();
                 }
                 let handle = s.world.upsert(key(id), &desc, &shapes).map_err(anyhow_err)?;
@@ -693,7 +693,7 @@ pub(crate) fn fixed(e: &Engine) -> R<()> {
 }
 
 fn simulate(e: &Engine, dt: f32) -> R<()> {
-    let mut slot = sim()?;
+    let mut slot = sim(e)?;
     let has_bodies = { let w = e.world()?; w.physics_2d.iter().any(|id| w.obj(*id).is_ok_and(|o| o.class == CLASS_RIGIDBODY_2D)) };
     if !has_bodies && slot.is_none() {
         return Ok(());
@@ -745,16 +745,17 @@ fn simulate(e: &Engine, dt: f32) -> R<()> {
     s.world.step_fixed(dt).map_err(anyhow_err)?;
     s.world.drain_events();
     let mut w = e.world()?;
-    for b in s.bodies.values_mut().filter(|b| b.transform >= 0 && b.desc.kind != BodyKind::Fixed) {
+    for b in s.bodies.values_mut().filter(|b| b.desc.kind != BodyKind::Fixed) {
+        let Some(transform) = b.transform else { continue };
         let pose = s.world.state(b.handle).map_err(anyhow_err)?.pose;
         let now = (pose.translation.truncate(), angle_of(pose.rotation));
         if now.0.distance_squared(b.published.0) <= 1e-14 && (now.1 - b.published.1).abs() <= 1e-7 {
             continue;
         }
-        let old = w.world_position(b.transform)?;
-        let rot = w.world_rotation(b.transform)?;
-        w.set_world_position(b.transform, now.0.extend(old.z))?;
-        w.set_world_rotation(b.transform, Quat::from_rotation_z(now.1 - angle_of(rot)) * rot)?;
+        let old = w.world_position(transform)?;
+        let rot = w.world_rotation(transform)?;
+        w.set_world_position(transform, now.0.extend(old.z))?;
+        w.set_world_rotation(transform, Quat::from_rotation_z(now.1 - angle_of(rot)) * rot)?;
         b.published = now;
         b.angle = now.1;
     }
@@ -762,7 +763,7 @@ fn simulate(e: &Engine, dt: f32) -> R<()> {
 }
 
 fn with_body<T>(e: &Engine, id: i32, f: impl FnOnce(&mut Sim, Option<BodyHandle>) -> R<T>) -> R<T> {
-    let mut slot = sim()?;
+    let mut slot = sim(e)?;
     let dt = e.clock()?.fixed_delta;
     let s = prepare(&mut slot, e, dt)?;
     let h = s.bodies.get(&id).map(|b| b.handle);
@@ -770,7 +771,7 @@ fn with_body<T>(e: &Engine, id: i32, f: impl FnOnce(&mut Sim, Option<BodyHandle>
 }
 
 fn pend(e: &Engine, id: i32, f: impl FnOnce(&mut Pending)) -> R<()> {
-    let mut slot = sim()?;
+    let mut slot = sim(e)?;
     if slot.is_none() {
         prepare(&mut slot, e, e.clock()?.fixed_delta)?;
     }
@@ -782,10 +783,18 @@ fn pend(e: &Engine, id: i32, f: impl FnOnce(&mut Pending)) -> R<()> {
 
 #[path = "physics2d/queries.rs"]
 mod queries;
+mod legacy_overlaps;
+mod legacy_rays;
+mod legacy_collider_ray55;
+mod legacy_shape_casts;
 #[path = "physics2d/joints.rs"]
 mod joints;
+#[path = "physics2d/contact_normal.rs"]
+mod contact_normal;
+mod mesh;
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+    contact_normal::install(vm, e);
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
     // Static queries; the first argument of *_Injected scene variants is the scene.
     for (name, arity, skip) in [("Raycast_Internal_Injected", 5usize, 0usize), ("INTERNAL_CALL_Internal_Raycast", 5, 0)] {
@@ -925,25 +934,81 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         array(e, vm, "UnityEngine.ContactPoint2D", items)
     });
     // Collider geometry edits.
-    on(vm,e,"UnityEngine.PolygonCollider2D",&["CreatePrimitive_Internal_Injected"],4,false,|e,vm,a|{
-        let id=me(e,a)?;
-        let n=a[1].as_i32()?;
-        if !(3..=65535).contains(&n){return Err(host("invalid PolygonCollider2D side count"))}
-        let scale=e.layouts.vec2(vm,&a[2])?;
-        let offset=e.layouts.vec2(vm,&a[3])?;
-        let refresh=a[4].as_i32()?!=0;
-        if !scale.is_finite() || !offset.is_finite(){return Err(host("invalid polygon coordinates"))}
-        let points=(0..n).map(|i|{
-            let angle=std::f32::consts::TAU * i as f32 / n as f32;
-            let p=offset+Vec2::new(angle.sin(),angle.cos())*scale;
+    const POLYGON: &str = "UnityEngine.PolygonCollider2D";
+    let create = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
+        let legacy = e.unity_version == "2017.4.24f1";
+        let current_id = if legacy { None } else { Some(me(e, a)?) };
+        let n = a[1].as_i32()?;
+        if !legacy && !(3..=65535).contains(&n) { return Err(host("invalid PolygonCollider2D side count")); }
+        let scale = e.layouts.vec2(vm, &a[2])?;
+        let offset = e.layouts.vec2(vm, &a[3])?;
+        if legacy {
+            // EC Windows RVA 0x9ac120: reject without changing the old
+            // path, then invoke the generator with refresh=true.
+            if n < 3 {
+                e.warn("Cannot create a 2D polygon primitive collider with less than two sides.");
+                return Ok(None);
+            }
+            if scale.x <= 0. || scale.y <= 0. {
+                e.warn("Cannot create a 2D polygon primitive collider with an axis scale less than or equal to zero.");
+                return Ok(None);
+            }
+        }
+        if !(3..=65535).contains(&n) { return Err(host("invalid PolygonCollider2D side count")); }
+        if !scale.is_finite() || !offset.is_finite() { return Err(host("invalid polygon coordinates")); }
+        let id = match current_id { Some(id) => id, None => me(e, a)? };
+        let refresh = legacy || a[4].as_i32()? != 0;
+        let step = std::f32::consts::TAU / n as f32;
+        let mut old_angle = 0.0f32;
+        let points = (0..n).map(|i| {
+            let p = if legacy {
+                // In EC RVA 0x3a22c0, x subtracts sine, y adds cosine,
+                // and every vertex advances one float angle accumulator.
+                let xy = Vec2::new(-old_angle.sin(), old_angle.cos());
+                old_angle += step;
+                offset + xy * scale
+            } else {
+                let angle = std::f32::consts::TAU * i as f32 / n as f32;
+                offset + Vec2::new(angle.sin(), angle.cos()) * scale
+            };
             managed::Value::Floats(p.to_array().to_vec())
         }).collect();
-        super::props::update_fields(e,id,|f|{
-            super::props::set_field(f,"m_Points.m_Paths",managed::Value::Array(vec![managed::Value::Array(points)]));
-            super::props::set_field(f,"m_AutoRefresh",managed::Value::Bool(refresh));
+        super::props::update_fields(e, id, |f| {
+            super::props::set_field(f, "m_Points.m_Paths", managed::Value::Array(vec![managed::Value::Array(points)]));
+            super::props::set_field(f, "m_AutoRefresh", managed::Value::Bool(refresh));
         })?;
         Ok(None)
-    });
+    };
+    on(vm, e, POLYGON, &["CreatePrimitive_Internal_Injected"], 4, false, create);
+    if e.unity_version == "2017.4.24f1" {
+        on(vm, e, POLYGON, &["INTERNAL_CALL_CreatePrimitive"], 4, true, create);
+    }
+    if e.unity_version == "2019.4.9f1" {
+        on(vm, e, "UnityEngine.Collider2D", &["CreateMesh"], 2, false, |e, vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            let (use_position, use_rotation) = (bool_arg(&a[1])?, bool_arg(&a[2])?);
+            let Some(c) = colliders(e)?.into_iter().find(|c| c.id == id) else { return Ok(None) };
+            // Body pose: shapes live in the body frame (static colliders: world).
+            let (pos, angle) = match c.body {
+                Some(b) => {
+                    let w = e.world()?;
+                    let m = w.world_matrix(w.transform_of(w.owner(b)?)?)?;
+                    (m.w_axis.truncate().truncate(), m.x_axis.y.atan2(m.x_axis.x))
+                }
+                None => (Vec2::ZERO, 0.),
+            };
+            let (inv, rot) = (Vec2::from_angle(-angle), Vec2::from_angle(angle));
+            let to = |p: Vec2| {
+                let local = inv.rotate(p - pos);
+                (if use_rotation { rot.rotate(local) } else { local }) + if use_position { pos } else { Vec2::ZERO }
+            };
+            let Some((name, data)) = mesh::build(&c, to).map_err(anyhow_err)? else { return Ok(None) };
+            let mo = vm.new_object(&e.managed_type(vm, "UnityEngine.Mesh")?)?;
+            let mid = super::material::new_asset(e, vm, mo, 43, &name, Default::default())?;
+            e.gfx()?.store_mesh(mid, data);
+            Ok(Some(Value::Object(mo)))
+        });
+    }
     on(vm, e, "UnityEngine.EdgeCollider2D", &["set_points"], 1, false, |e, vm, a| {
         let id = me(e, a)?;
         let pts = vec2_array(e, vm, &a[1])?;
@@ -1047,6 +1112,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(Some(Value::F32(r)))
     });
     queries::install(vm, e);
+    legacy_rays::install(vm, e);
+    legacy_collider_ray55::install(vm, e);
+    legacy_overlaps::install(vm, e);
+    legacy_shape_casts::install(vm, e);
     joints::install(vm, e);
 }
 
@@ -1099,4 +1168,46 @@ mod tests {
 pub(crate) fn first_hit(e: &Engine, origin: Vec3, direction: Vec3, distance: f32, mask: i32) -> R<Option<i32>> {
     let hits = queries::ray_intersection(e, &colliders(e)?, origin, direction, distance, mask)?;
     Ok(hits.first().map(|h| h.collider))
+}
+
+#[test]
+#[ignore = "requires original EC 2017.4.24f1 modules in UNITY_MODULES_2017"]
+fn installed_ec_polygon_create_primitive_preserves_original_path_winding() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2017")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in ["mscorlib", "UnityEngine.CoreModule"] {
+        vm.load_assembly(&std::fs::read(dir.join(format!("{name}.dll")))?)?;
+    }
+    let physics = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.Physics2DModule.dll"))?)?;
+    let e = crate::native::session::empty_engine("2017.4.24f1", [640, 480]);
+    super::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Polygon", "Polygon.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = super::core::create_game_object(&e, &mut vm, None, "legacy polygon", false)?;
+    let ty = e.managed_type(&vm, "UnityEngine.PolygonCollider2D")?;
+    let id = super::core::add_component(&e, &mut vm, go, &ty)?;
+    let collider = e.world()?.wrapper(id)?;
+    let call = vm.find_method(physics, "UnityEngine.PolygonCollider2D", "CreatePrimitive", 3)?;
+    let scale = e.layouts.new_vec2(&mut vm, Vec2::new(2., 3.))?;
+    let offset = e.layouts.new_vec2(&mut vm, Vec2::new(10., 20.))?;
+    vm.invoke(call.clone(), &[collider.clone(), Value::I32(4), scale.clone(), offset.clone()])?;
+    let paths = || -> anyhow::Result<_> {
+        let (fields, _) = super::props::component_fields(&e, id)?;
+        let value = super::props::field(&fields, "m_Points.m_Paths").expect("new path");
+        let managed::Value::Array(list) = value else { anyhow::bail!("expected list of paths") };
+        let [managed::Value::Array(points)] = list.as_slice() else { anyhow::bail!("expected one path") };
+        Ok(points.iter().map(|p| {
+            let managed::Value::Floats(pair) = p else { panic!("expected point") };
+            Vec2::from_slice(pair)
+        }).collect::<Vec<_>>())
+    };
+    let points = paths()?;
+    let expected = [Vec2::new(10., 23.), Vec2::new(8., 20.), Vec2::new(10., 17.), Vec2::new(12., 20.)];
+    assert!(points.iter().zip(expected).all(|(a,b)| a.abs_diff_eq(b, 1e-4)));
+    assert_eq!(points.len(), 4);
+    vm.invoke(call.clone(), &[collider.clone(), Value::I32(2), scale, offset.clone()])?;
+    let bad = e.layouts.new_vec2(&mut vm, Vec2::new(0., 3.))?;
+    vm.invoke(call, &[collider, Value::I32(4), bad, offset])?;
+    assert_eq!(paths()?, points);
+    Ok(())
 }

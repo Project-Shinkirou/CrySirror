@@ -34,6 +34,7 @@
     {"plugin_id": "crysirror-system4", "family_id": "system4"},
     {"plugin_id": "crysirror-tyranoscript", "family_id": "tyranoscript"},
     {"plugin_id": "crysirror-unity", "family_id": "unity"},
-    {"plugin_id": "crysirror-willplus", "family_id": "willplus"}
+    {"plugin_id": "crysirror-willplus", "family_id": "willplus"},
+    {"plugin_id": "crysirror-yu-ris", "family_id": "yu-ris"}
   ]
 }

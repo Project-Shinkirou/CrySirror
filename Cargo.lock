@@ -752,6 +752,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 
 [[package]]
+name = "bit_field"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2038,6 +2044,7 @@ dependencies = [
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
+ "encoding_rs",
  "flate2",
  "log",
  "serde",
@@ -2144,6 +2151,7 @@ version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "async-channel",
  "bytemuck",
  "byteorder",
  "core-foundation 0.10.1",
@@ -2153,9 +2161,12 @@ dependencies = [
  "crysirror-core",
  "crysirror-network",
  "crysirror-runtime",
+ "crysirror-video",
  "encoding_rs",
+ "flate2",
  "getrandom 0.3.4",
  "image 0.25.10",
+ "indexmap",
  "kira 0.8.7",
  "libc",
  "objc2-core-graphics",
@@ -2167,18 +2178,22 @@ dependencies = [
  "rff-format",
  "rff-format-mp4",
  "ruffle_core",
+ "ruffle_render",
  "ruffle_render_wgpu",
+ "ruffle_video",
  "rust_h264",
  "rusty_av1d",
  "rusty_vp9",
  "serde",
  "serde_json",
+ "slotmap",
  "symphonia",
  "thiserror 1.0.69",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
  "ttf-parser",
+ "url",
  "vitasdk-sys",
  "wgpu",
  "winit 0.31.0-beta.3",
@@ -2843,6 +2858,7 @@ dependencies = [
  "crysirror-script-js",
  "crysirror-siglus",
  "crysirror-siglus-integrated",
+ "crysirror-silky",
  "crysirror-softpal",
  "crysirror-srpgstudio",
  "crysirror-sugarpot",
@@ -2850,6 +2866,7 @@ dependencies = [
  "crysirror-system4",
  "crysirror-tasks",
  "crysirror-tjs2",
+ "crysirror-translation",
  "crysirror-tyrano",
  "crysirror-unity",
  "crysirror-vita-io",
@@ -2857,6 +2874,7 @@ dependencies = [
  "crysirror-wgpu",
  "crysirror-willplus",
  "crysirror-wolf",
+ "crysirror-yuris",
  "encoding_rs",
  "image 0.24.9",
  "log",
@@ -2973,8 +2991,10 @@ name = "crysirror-mobile"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "crysirror-core",
  "crysirror-desktop",
  "crysirror-input-settings",
+ "crysirror-network",
  "jni 0.21.1",
  "ndk-context",
  "ndk-sys 0.6.0+11769913",
@@ -3495,6 +3515,7 @@ dependencies = [
  "getrandom 0.3.4",
  "glam 0.27.0",
  "log",
+ "nix 0.31.4",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -3514,6 +3535,7 @@ dependencies = [
  "crysirror-puppet",
  "crysirror-vfx",
  "glam 0.27.0",
+ "lz4_flex",
  "serde",
  "serde_json",
  "unicode-segmentation",
@@ -3610,6 +3632,7 @@ dependencies = [
  "crysirror-resource",
  "crysirror-runtime",
  "crysirror-tasks",
+ "crysirror-translation",
  "egui",
  "egui-wgpu",
  "encoding_rs",
@@ -3627,6 +3650,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "tempfile",
  "ttf-parser",
  "unicode-normalization",
  "unicode-segmentation",
@@ -3659,6 +3683,26 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "crysirror-silky"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-puppet",
+ "crysirror-puppet-eluna",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "crysirror-vfx",
+ "encoding_rs",
+ "fastrand",
+ "quick-xml 0.41.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3723,6 +3767,17 @@ dependencies = [
  "rc4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "crysirror-substance"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "image 0.25.10",
+ "lzma-rust2",
+ "rayon",
+ "roxmltree",
 ]
 
 [[package]]
@@ -3852,6 +3907,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-resource",
  "encoding_rs",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
@@ -3907,6 +3963,7 @@ dependencies = [
  "crysirror-resource",
  "crysirror-runtime",
  "crysirror-scene",
+ "crysirror-substance",
  "crysirror-tasks",
  "crysirror-text",
  "crysirror-vfx",
@@ -3915,13 +3972,17 @@ dependencies = [
  "half",
  "http",
  "log",
+ "lyon_tessellation",
  "lz4_flex",
  "lzma-rs",
  "naga",
  "percent-encoding",
+ "rayon",
+ "roxmltree",
  "serde",
  "serde_json",
  "url",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3945,6 +4006,8 @@ dependencies = [
  "crysirror-codec-omv",
  "crysirror-codec-wmv",
  "crysirror-image",
+ "crysirror-io",
+ "h263-rs",
  "oxideav-av1",
  "oxideav-cinepak",
  "oxideav-core",
@@ -4141,6 +4204,23 @@ dependencies = [
 [[package]]
 name = "crysirror-x86"
 version = "0.2.0"
+
+[[package]]
+name = "crysirror-yuris"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-bgi-integrated",
+ "crysirror-core",
+ "crysirror-puppet",
+ "crysirror-puppet-eluna",
+ "crysirror-runtime",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
 
 [[package]]
 name = "csv"
@@ -4934,6 +5014,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "exr"
+version = "1.74.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6"
+dependencies = [
+ "bit_field",
+ "half",
+ "lebe",
+ "miniz_oxide 0.8.9",
+ "multiversion",
+ "smallvec",
+ "zune-inflate",
+]
+
+[[package]]
 name = "extended"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5544,7 +5639,7 @@ dependencies = [
  "libc",
  "libudev-sys",
  "log",
- "nix 0.31.3",
+ "nix 0.31.4",
  "objc2-core-foundation",
  "objc2-io-kit",
  "uuid",
@@ -5755,6 +5850,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b17e70c989c36bad147b27a58d148c0741c51448aa5653436547323e524d0ab"
 dependencies = [
  "euclid",
+]
+
+[[package]]
+name = "h263-rs"
+version = "0.1.0"
+source = "git+https://github.com/ruffle-rs/h263-rs?rev=b3f905511acc7b80861dac45fdc5ca913b6029e5#b3f905511acc7b80861dac45fdc5ca913b6029e5"
+dependencies = [
+ "bitflags 2.13.2",
+ "lazy_static",
+ "num-traits",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -6219,6 +6325,7 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "exr",
  "moxcms",
  "num-traits",
  "png 0.18.1",
@@ -6665,6 +6772,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lebe"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
+
+[[package]]
 name = "lewton"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6871,6 +6984,12 @@ dependencies = [
  "byteorder",
  "crc",
 ]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 
 [[package]]
 name = "lzxd"
@@ -7145,6 +7264,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiversion"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb8a68be21d0755f83bfe47e79b896cc732687cf1903f0e50585e8d6ecc53076"
+dependencies = [
+ "multiversion-macros",
+ "target-features",
+]
+
+[[package]]
+name = "multiversion-macros"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a05e0c3c3e4edaa21d87c645852ed0b0c3663752bcc6ec43353bd6189dce35e1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "target-features",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7343,9 +7484,21 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -10070,6 +10223,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11838,6 +12000,12 @@ dependencies = [
  "libc",
  "xattr",
 ]
+
+[[package]]
+name = "target-features"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
 name = "tempfile"
@@ -14035,9 +14203,9 @@ checksum = "0637d3a5566a82fa5214bae89087bc8c9fb94cd8e8a3c07feb691bb8d9c632db"
 
 [[package]]
 name = "xxhash-rust"
-version = "0.8.19"
+version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"
@@ -14192,7 +14360,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix 0.31.3",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
@@ -14228,6 +14396,15 @@ name = "zune-core"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+
+[[package]]
+name = "zune-inflate"
+version = "0.2.56"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f41c20b71bae2b388b396e3316503f6f3a02174633e33fa0f8bda9d8ecd3e7e1"
+dependencies = [
+ "simd-adler32",
+]
 
 [[package]]
 name = "zune-jpeg"

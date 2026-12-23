@@ -3,6 +3,7 @@
 //! the presentation when that camera renders), and the profiling API:
 //! samples, markers and recorders are accepted without a profiler attached;
 //! memory queries report the managed heap.
+mod modern_marker;
 use super::on;
 use crate::native::{Engine, R, Shared, host, math::bool_arg};
 use crysirror_dotnet::clr::{Runtime, Value, heap::RootedObject};
@@ -19,7 +20,7 @@ impl Engine {
     }
 }
 
-fn add(e: &Engine, vm: &mut Runtime, owner: &Value, event: &Value, buffer: &Value) -> R<Option<Value>> {
+pub(super) fn add(e: &Engine, vm: &mut Runtime, owner: &Value, event: &Value, buffer: &Value) -> R<Option<Value>> {
     let id = e.world()?.id(owner)?;
     let ev = event.as_i32()?;
     let root = vm.root(buffer.as_object()?)?;
@@ -27,7 +28,7 @@ fn add(e: &Engine, vm: &mut Runtime, owner: &Value, event: &Value, buffer: &Valu
     Ok(None)
 }
 
-fn remove(e: &Engine, owner: &Value, event: Option<i32>, buffer: Option<&Value>) -> R<Option<Value>> {
+pub(super) fn remove(e: &Engine, owner: &Value, event: Option<i32>, buffer: Option<&Value>) -> R<Option<Value>> {
     let id = e.world()?.id(owner)?;
     let target = buffer.and_then(|b| b.object_ref());
     let mut a = e.attachments()?;
@@ -43,20 +44,21 @@ fn remove(e: &Engine, owner: &Value, event: Option<i32>, buffer: Option<&Value>)
     Ok(None)
 }
 
-fn get(e: &Engine, vm: &mut Runtime, owner: &Value, event: i32) -> R<Option<Value>> {
+pub(super) fn get(e: &Engine, vm: &mut Runtime, owner: &Value, event: i32) -> R<Option<Value>> {
     let id = e.world()?.id(owner)?;
     let objects: Vec<Value> = e.attachments()?.buffers.get(&(id, event)).map(|l| l.iter().map(|r| Value::Object(r.object())).collect()).unwrap_or_default();
     let ty = e.managed_type(vm, "UnityEngine.Rendering.CommandBuffer")?;
     Ok(Some(Value::Object(vm.new_array(ty, objects)?)))
 }
 
-fn count(e: &Engine, owner: &Value) -> R<Option<Value>> {
+pub(super) fn count(e: &Engine, owner: &Value) -> R<Option<Value>> {
     let id = e.world()?.id(owner)?;
     let n: usize = e.attachments()?.buffers.iter().filter(|((o, _), _)| *o == id).map(|(_, l)| l.len()).sum();
     Ok(Some(Value::I32(n as i32)))
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+    modern_marker::install(vm, e);
     for owner in ["UnityEngine.Camera", "UnityEngine.Light"] {
         on(vm, e, owner, &["AddCommandBufferImpl", "AddCommandBuffer"], 2, false, |e, vm, a| add(e, vm, &a[0], &a[1], &a[2]));
         on(vm, e, owner, &["AddCommandBuffer", "AddCommandBufferAsyncImpl"], 3, false, |e, vm, a| add(e, vm, &a[0], &a[1], &a[2]));

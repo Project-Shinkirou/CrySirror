@@ -460,6 +460,9 @@ pub struct AudioAsset {
 pub enum AudioResourceTransform {
     /// Pinned mono PCM16 splice profile; 100..400 percent, 100 exact identity.
     SiglusJitan { percent: u16 },
+    /// Max 20111129 voice PCM16 splice, preserving the decoded sample rate
+    /// and layout; short and stereo clips are not compressed.
+    RealLiveMaxVoice { percent: u16, control_gain: u8 },
     /// Ordered integer stereo filter chain applied to the decoded PCM16
     /// (at most 16 stages); see [`PcmFilter`].
     PcmFilters(alloc::sync::Arc<[PcmFilter]>),
@@ -502,6 +505,7 @@ impl AudioResourceTransform {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::SiglusJitan { percent } if (100..=400).contains(percent) => Ok(()),
+            Self::RealLiveMaxVoice { percent, .. } if (100..=300).contains(percent) => Ok(()),
             Self::PcmFilters(chain) if !chain.is_empty() && chain.len() <= 16 => {
                 chain.iter().try_for_each(PcmFilter::validate)
             }
@@ -1358,6 +1362,9 @@ pub enum EngineQuery {
         canvas: [u32; 2],
         root: Option<u32>,
     },
+    /// Sample an owned root entity's accepted transform and animation
+    /// controller, at the host simulation clock (no renderer readback).
+    EntityPoseSeed(u32),
     /// Query completed worker state for this owner's VFX entity/revision.
     /// A declaration or admitted task is not a completion receipt. Results are
     /// pending until the requested tick and RNG exchange have completed.
@@ -2331,6 +2338,16 @@ pub trait HostServices: FileSystem {
     fn request_canvas_size(&mut self, _client: ClientId, _size: [u32; 2]) -> Result<()> {
         Err(crate::Error::Unsupported("logical canvas resizing"))
     }
+    /// Resize a sole native client's logical canvas and physical game window
+    /// to the actual monitor's pixels. Virtual/headless dimensions do not
+    /// meet this contract; only the active desktop owner may grant it.
+    fn request_monitor_sized_canvas(&mut self, _client: ClientId) -> Result<[u32; 2]> {
+        Err(crate::Error::Unsupported("native monitor-sized game window"))
+    }
+    /// Request game-local window stacking without changing system settings.
+    fn request_game_window_topmost(&mut self, _client: ClientId, _topmost: bool) -> Result<()> {
+        Err(crate::Error::Unsupported("native game window stacking"))
+    }
     /// Publish decoded straight RGBA pixels for a presenting host's window icon.
     /// Virtual hosts accept the same bounded logical request.
     fn request_window_icon(
@@ -2463,6 +2480,15 @@ pub trait HostServices: FileSystem {
     }
     fn submit(&mut self, client: ClientId, commands: &[Command]) -> Result<()>;
     fn now_ms(&self) -> u64;
+    /// A live host can poll native timer tasks independently of surface refresh.
+    fn task_driven_presentation(&self) -> bool {
+        false
+    }
+    /// Session presentation time for visuals driven by active elapsed time.
+    /// Hosts without a separate display clock use the logical VM clock.
+    fn presentation_time_ms(&self) -> u64 {
+        self.now_ms()
+    }
     /// Begin resource preparation. A successful return admits work; adapters
     /// must retain their native event until audio_preparation reports Ready.
     fn begin_audio(&mut self, _client: ClientId, _request: AudioRequest) -> Result<u64> {
@@ -2574,6 +2600,14 @@ pub trait HostServices: FileSystem {
         _rgba: &[u8],
     ) -> Result<VfsPath> {
         Err(crate::Error::Unsupported("decoded image upload"))
+    }
+    /// Register an immutable RGBA8 snapshot with the same identity, lifetime
+    /// and limits as `upload_rgba`. A supporting host can share its backing
+    /// allocation; other implementations may use the borrowed upload route.
+    fn upload_rgba_lease(
+        &mut self, client: ClientId, id: u32, width: u32, height: u32, rgba: Arc<[u8]>,
+    ) -> Result<VfsPath> {
+        self.upload_rgba(client, id, width, height, &rgba)
     }
     /// Register an adapter-built glTF binary (GLB) model under a host-minted,
     /// immutable client-scoped asset path, for world `scene`/`model` geometry.
@@ -2867,9 +2901,45 @@ pub mod buttons {
             0x56 => KEY_V,
             0x57 => KEY_W,
             0x5a => KEY_Z,
+            // The side-specific modifier VKs are the same logical key: this
+            // profile has one SHIFT/CTRL/ALT bit and the QLIE key table's
+            // modifier exemption (0x10..=0x12 | 0xA0..=0xA5) treats them alike.
+            // Leaving them unmapped failed the reader on a bound 0xA0.
+            0xa0 | 0xa1 => SHIFT,
+            0xa2 | 0xa3 => CTRL,
+            0xa4 | 0xa5 => ALT,
             0x70..=0x7b => F1 << (code - 0x70),
             _ => return None,
         })
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A QLIE key table may bind either side's modifier VK (《雪女》 binds
+        /// 0xA0). This profile has one bit per logical modifier, so both sides
+        /// resolve instead of failing the reader on a legal binding.
+        #[test]
+        fn both_sides_of_a_modifier_resolve_to_its_bit() {
+            for code in [0x10, 0xa0, 0xa1] {
+                assert_eq!(windows_virtual_key(code), Some(SHIFT));
+            }
+            for code in [0x11, 0xa2, 0xa3] {
+                assert_eq!(windows_virtual_key(code), Some(CTRL));
+            }
+            for code in [0x12, 0xa4, 0xa5] {
+                assert_eq!(windows_virtual_key(code), Some(ALT));
+            }
+        }
+
+        /// Ordinary keys keep their plain VK codes and unmapped ones still fail.
+        #[test]
+        fn plain_keys_and_unknown_codes_are_unchanged() {
+            assert_eq!(windows_virtual_key(13), Some(ENTER));
+            assert_eq!(windows_virtual_key(0x70), Some(F1));
+            assert_eq!(windows_virtual_key(0x7b), Some(F1 << 11));
+            assert_eq!(windows_virtual_key(0xa6), None);
+        }
     }
 }
 

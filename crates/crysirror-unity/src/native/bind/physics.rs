@@ -6,6 +6,25 @@ mod bounds;
 pub(crate) mod body;
 mod planes;
 mod geometry;
+mod primitive_mono;
+
+/// A local post-processing volume uses the closest enabled 3D collider
+/// on its owner, including trigger shapes. Distances are in world units.
+pub(crate) fn volume_distance_squared(e: &Engine, vm: &mut Runtime, go: i32, point: Vec3) -> R<f32> {
+    let colliders = {
+        let w = e.world()?;
+        w.go(go)?.components.iter().copied().filter(|&id| {
+            w.objects.get(&id).is_some_and(|o| geometry::collider_class(o.class))
+        }).collect::<Vec<_>>()
+    };
+    let mut nearest = f32::INFINITY;
+    for id in colliders {
+        if let Some(shape) = geometry::at_pose(e, vm, id, None)? {
+            nearest = nearest.min(point.distance_squared(shape.closest_point(point)));
+        }
+    }
+    Ok(nearest)
+}
 pub(crate) use cooked::MeshCache;
 mod queries;
 mod character;
@@ -164,6 +183,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     bounds::install(vm, e);
+    primitive_mono::install(vm, e);
     body::install(vm, e);
     planes::install(vm, e);
     batch::install(vm,e);
@@ -364,6 +384,20 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 /// triggers per `Physics.queriesHitTriggers` (OnMouse event picking).
 pub(crate) fn first_hit(e: &Engine, vm: &mut Runtime, origin: Vec3, direction: Vec3, distance: f32, mask: i32) -> R<Option<i32>> {
     let triggers = auto::physics_flag(e, vm, "m_QueriesHitTriggers", true)?;
+    first_hit_filtered(e, vm, origin, direction, distance, mask, triggers)
+}
+
+/// The same scene query with an explicit trigger filter. Some old Camera
+/// methods pass a per-call policy instead of using the global default.
+pub(super) fn first_hit_filtered(
+    e: &Engine,
+    vm: &mut Runtime,
+    origin: Vec3,
+    direction: Vec3,
+    distance: f32,
+    mask: i32,
+    triggers: bool,
+) -> R<Option<i32>> {
     let backfaces = auto::physics_flag(e, vm, "m_QueriesHitBackfaces", false)?;
     let mut best: Option<(i32, f32)> = None;
     for id in geometry::eligible(e, mask, triggers)? {

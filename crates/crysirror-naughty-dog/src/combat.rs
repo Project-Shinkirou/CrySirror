@@ -92,14 +92,50 @@ impl BulletDef {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Archetype {
+    /// ai-archetype +14. Used independently by the Soldier constructor
+    /// for navigation and for animation sets (200A88, 202488, 202060).
+    pub class: u32,
     pub vision: f32,
     pub damage_class: u32,
     pub health: u32,
+    /// ai-archetype +44: points per second in 1CF7A8 → A2594.
+    pub health_recovery_rate: f32,
     pub weapon_skill: u32,
+    /// Optional native laser controller profile (ai-archetype +0x38).
+    /// It is not the turret skill at +0x58, nor a general shooting delay.
+    pub laser_aim: Option<LaserAimProfile>,
+    /// 234504 copies both words from the archetype's +A0 record into
+    /// the melee controller. This is NOT contact knowledge (actor +2664).
+    pub melee_profile: Option<[u32; 2]>,
     /// Original archetype gate at +0xac, consulted by Npc::CanThrowGrenade.
     pub grenade_skill: u32,
     /// At spawn 0x1cf7a8 copies the original archetype +0x20 to configuration +0x20.
     pub granted_skills: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaserAimProfile {
+    pub id: u32,
+    /// Stock 24C680, 24CCB0 and 24B2A0 use the first three intervals.
+    /// Keep the other authored values without assigning them a meaning.
+    pub parameters: [f32; 7],
+}
+
+impl LaserAimProfile {
+    fn read(dc: &Dc, id: u32) -> Option<Self> {
+        // 240B98 -> 1E2FD0: resolve the named record before installing
+        // it at actor+6224. A missing one does not activate LaserAim.
+        let &p = dc.symbols.get(&id)?;
+        if dc.mem.type_of(p).ok()? != 0x5862_167c {
+            return None;
+        }
+        let mut parameters = [0.; 7];
+        for (i, value) in parameters.iter_mut().enumerate() {
+            *value = dc.mem.f32(p + 4 * i as u32).ok()?;
+        }
+        parameters.iter().all(|x| x.is_finite() && *x >= 0.)
+            .then_some(Self { id, parameters })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,9 +143,20 @@ pub struct WeaponSkill {
     pub weapon: u32,
     pub burst_pause: [f32; 2],
     pub burst_shots: [u32; 2],
+    /// Pair read by 24C3A4 → 1EDAEC. Negative values are legal.
+    pub laser_shot_hold: Option<[f32; 2]>,
     /// 1C59D0, skill +8, only for the single-event branch (+16 <= 1).
     /// Some(0) is an authored zero, not a missing value.
     pub single_event_points: Option<u32>,
+}
+
+impl WeaponSkill {
+    pub(crate) fn fixed_laser_shot_hold(&self)->Option<f32> {
+        // This shoulder/perch path has the authored [-1,-1] pair; do
+        // not invent an RNG value for the distinct non-constant branch.
+        let [a,b]=self.laser_shot_hold?;
+        (a.is_finite() && a==b).then_some(a)
+    }
 }
 
 /// BCAS20097 57598 without a per-player progression sample (E12CA0).
@@ -209,6 +256,8 @@ const AIM_HEIGHT: f32 = 0.75;
 /// Authored TraversalActionPack definition from the ai.bin linked list.
 #[derive(Clone, Copy, Debug)]
 pub struct TraversalDef {
+    pub class: u32,
+    pub cost: f32,
     pub entry: glam::Vec3,
     pub exit: glam::Vec3,
     pub clip: u32,
@@ -223,12 +272,28 @@ pub struct CombatBehaviorDef {
 #[derive(Clone, Debug, Default)]
 pub struct CombatData {
     pub weapons: HashMap<u32, WeaponDef>,
+    /// HUD eligibility threshold (retail weapon-def +F0) for the ordinary
+    /// primary firearm. A nonpositive value selects the displayed capacity.
+    pub(crate) hud_ammo_limits: HashMap<u32, i32>,
+    /// Definition -> drawn prop art key, not the pickup-to-inventory table.
+    pub(crate) carried_art: HashMap<u32, u32>,
+    /// Preserve the definition's section name for F57C0's direct lookup
+    /// when that key has no explicit looks.bin entry.
+    pub(crate) carried_sections: HashMap<u32, String>,
+    /// Subset with an empty visual alias selector and identity
+    /// local rotation (872FC0); other rigs need their own offsets.
+    pub(crate) carried_root_axis: std::collections::HashSet<u32>,
     /// Retail weapons.bin art-group to pickup weapon map (0x4077a4a4).
     pub pickup_models: HashMap<u32,u32>,
     /// SP player-weapon-settings.bin inclusive default collectible ranges, not magazine capacities.
     pub pickup_amounts: HashMap<u32,[i32;2]>,
+    /// BCAS20097 ordinary single-player maximum of magazine + reserve.
+    /// Adaptive/unknown table rows are not representable by this receipt.
+    uc2_stock_pickup_caps: HashMap<u32, i32>,
     pub bullets: HashMap<u32, BulletDef>,
     pub traversal: HashMap<u32, TraversalDef>,
+    /// 195298: AI cinematic-action-pack definitions, not traversal links.
+    pub(crate) cine_aps: std::collections::HashSet<u32>,
     /// Original 0x240c9c: the behaviour dictionary is settings+8, not the
     /// archetype/weapon-skill maps. Keep both the +0xa8 distance input to
     /// SlaChargeSkill::CanActivate and the +0xac SlaStalkSkill branch flag.
@@ -293,6 +358,18 @@ impl CombatData {
                 });
             }
         }
+        // 195298 → 158180. +04 is the type SID queried by 6E5CA26B;
+        // +3C (not +30 as on traversal packs) links the next definition.
+        if let Some(&var) = dc.symbols.get(&0xf1ee_0cbe) {
+            let mut p = dc.mem.u32(var)?;
+            let mut seen = std::collections::HashSet::new();
+            while p != 0 {
+                ensure!(seen.len() < 4096 && seen.insert(p) && dc.mem.type_of(p)? == 0x12e3_41b1,
+                    "invalid cinematic action pack list");
+                data.cine_aps.insert(dc.mem.u32(p + 4)?);
+                p = dc.mem.u32(p + 0x3c)?;
+            }
+        }
         // 0x195298 -> 0x158180, 0x19d144: the symbol is a pointer
         // variable. Each typed record links to the next at +0x30.
         if let Some(&var) = dc.symbols.get(&0x80d51242) {
@@ -302,7 +379,7 @@ impl CombatData {
                 ensure!(seen.len() < 4096 && seen.insert(p) && dc.mem.type_of(p)? == 0x4c645d9e,
                     "invalid traversal definition list");
                 let triple = |a| -> Result<glam::Vec3> {Ok(glam::Vec3::new(dc.mem.f32(a)?,dc.mem.f32(a+4)?,dc.mem.f32(a+8)?))};
-                let def = TraversalDef { entry:triple(p+0x10)?, exit:triple(p+0x1c)?, clip:dc.mem.u32(p+0x28)? };
+                let def = TraversalDef { class:dc.mem.u32(p+8)?, cost:dc.mem.f32(p+12)?, entry:triple(p+0x10)?, exit:triple(p+0x1c)?, clip:dc.mem.u32(p+0x28)? };
                 if def.entry.is_finite() && def.exit.is_finite() && def.clip!=0 {
                     data.traversal.insert(dc.mem.u32(p+4)?,def);
                 }
@@ -329,9 +406,18 @@ impl CombatData {
                 if limits[0] >= 0 && limits[1] >= limits[0] {
                     data.pickup_amounts.insert(weapon, limits);
                 }
+                // 873EB4..EE8 counts both magazine and reserve. It passes
+                // the row's +298 mode to 460A30; mode 0 returns +8C unchanged,
+                // even in the DDA branch. Keep narrower than other modes or
+                // a co-op settings row (when the distinct weapon class is 4).
+                if !dc.uc1 && !dc.uc3 && dc.mem.type_of(v).ok()==Some(0x05dc_f870)
+                    && dc.mem.u32(v+0x298).ok()==Some(0)
+                    && let Ok(cap) = dc.mem.u32(v+0x8c).map(|w| w as i32) && cap>=0
+                {
+                    data.uc2_stock_pickup_caps.insert(weapon, cap);
+                }
             }
         }
-        let mut soldier_classes = HashMap::new();
         let mut soldier_skills = HashMap::new();
         for module in ["weapons", "ai"] {
             for map in maps(&dc, sid(module))? {
@@ -341,6 +427,37 @@ impl CombatData {
                     let w = |o: u32| dc.mem.u32(v + o);
                     if kind == def {
                         let name = |o: u32| -> u32 { w(o).ok().filter(|p| *p != 0).and_then(|p| dc.mem.cstr(p).ok()).filter(|s| !s.is_empty()).map_or(0, |s| sid(&s)) };
+                        // 873F68 -> 8741C8: the process id is +F8; 874204
+                        // uses +34 for its model. A nonempty +38 selects
+                        // a different path. Only the primary class-0
+                        // right-hand branch is verified here.
+                        if w(0x0c)? == 0 && w(0xf8).ok() == Some(0x9df9_7f47)
+                            && w(0x38).is_ok_and(|p| p == 0 || dc.mem.cstr(p).is_ok_and(|s| s.is_empty()))
+                        {
+                            let art = name(0x34);
+                            if art != 0 {
+                                data.carried_art.insert(key, art);
+                                let section = dc.mem.cstr(w(0x34)?)?;
+                                if section.len() <= 256 && section.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+                                    data.carried_sections.insert(art, section.to_owned());
+                                }
+                                // F83E8: empty selector misses, falling back to
+                                // joint zero. A null/malformed string is unknown.
+                                if w(0x88).is_ok_and(|p| p != 0 && dc.mem.cstr(p).is_ok_and(|s| s.is_empty()))
+                                    && w(0xb8).ok() == Some(0) {
+                                    data.carried_root_axis.insert(key);
+                                } else {
+                                    data.carried_root_axis.remove(&key);
+                                }
+                            }
+                        }
+                        if w(0x0c)? == 0 {
+                            if let Ok(limit) = w(0xf0) {
+                                data.hud_ammo_limits.insert(key, limit as i32);
+                            }
+                        } else {
+                            data.hud_ammo_limits.remove(&key);
+                        }
                         data.weapons.insert(key, WeaponDef {
                             automatic: w(0x8)? != 0,
                             class: w(0xc)?,
@@ -357,8 +474,10 @@ impl CombatData {
                             muzzle_effect: name(0x8c),
                         });
                     } else if kind == arch {
-                        soldier_classes.insert(key, w(0x14)?);
-                        data.archetypes.insert(key, Archetype { vision: f(0x10)?, damage_class: w(0x18)?, health: w(0x3c)?, weapon_skill: w(0x50)?, grenade_skill: w(0xac)?, granted_skills: ((w(0x20)? as u64) << 32) | w(0x24)? as u64 });
+                        let melee_profile = w(0xa0).ok().filter(|&p| p != 0).and_then(|p| {
+                            Some([dc.mem.u32(p).ok()?, dc.mem.u32(p.checked_add(4)?).ok()?])
+                        });
+                        data.archetypes.insert(key, Archetype { melee_profile, laser_aim: w(0x38).ok().filter(|&id| id != 0).and_then(|id| LaserAimProfile::read(&dc, id)), class: w(0x14)?, vision: f(0x10)?, damage_class: w(0x18)?, health: w(0x3c)?, health_recovery_rate: f(0x44)?, weapon_skill: w(0x50)?, grenade_skill: w(0xac)?, granted_skills: ((w(0x20)? as u64) << 32) | w(0x24)? as u64 });
                     } else if kind == skill {
                         // 25EC44: archetype +50 selects the primary skill at
                         // actor +2118. The animation selectors are in that
@@ -366,19 +485,25 @@ impl CombatData {
                         soldier_skills.insert(key, (w(4)?, w(0x10)? as i32, w(0x44)? as i32, w(0x8c)? != 0));
                         data.skills.insert(key, WeaponSkill {
                             weapon: w(0)?, burst_pause: [f(0x28)?, f(0x2c)?], burst_shots: [w(0x30)?, w(0x34)?],
+                            laser_shot_hold: f(0x4c).ok().zip(f(0x50).ok()).map(|(a,b)|[a,b]),
                             single_event_points: (w(0x10)? as i32 <= 1).then_some(w(8)?),
                         });
                     }
                 }
             }
         }
-        for (id, class) in soldier_classes {
+        for (&id, archetype) in &data.archetypes {
+            let class = archetype.class;
             let Some(&(mode, primary, alternate, alternate_enabled)) =
-                soldier_skills.get(&data.archetypes[&id].weapon_skill) else { continue };
+                soldier_skills.get(&archetype.weapon_skill) else { continue };
             // BCAS20097 200A88 classifies actor+2114 -> +2770.
             // 202060 then installs base, override, cyclic list, and finally
             // the skill overlay. Restrict this to verified modular bodies.
             let (base, extra, list) = match class {
+                // 200A88 maps 2AE7D6DB to 0. 202328 selects two
+                // different Light overrides and cyclic lists by skill mode.
+                c if c == sid("light") && mode == 0 => (0x95fe_bf6d, 0x4c13_b402, 0x304a_e41c),
+                c if c == sid("light") => (0x6dc7_43b6, 0x843c_a5d5, 0xa2e2_c5a8),
                 c if c == sid("medium") && mode == 0 => (0x95fe_bf6d, 0, 0x1517_1cc1),
                 c if c == sid("medium") => (0x6dc7_43b6, 0, 0xd1ab_7af3),
                 c if c == sid("armored") || c == sid("armor") => (0x6dc7_43b6, 0x7afe_a512, 0x8afe_d500),
@@ -447,6 +572,25 @@ impl CombatData {
             }
         }
         Ok(data)
+    }
+
+    fn uc2_stock_pickup_remaining_capacity(&self, weapon: u32, total: Option<i32>) -> Option<i32> {
+        // 89F524 lets a weapon not yet in the inventory be considered.
+        // Negative host inventory sentinels and unknown rows aren't a
+        // verified ordinary native ammo store; do not infer a cap for them.
+        let total = total.filter(|&n| n >= 0)?;
+        self.uc2_stock_pickup_caps.get(&weapon).map(|&cap| cap.saturating_sub(total).max(0))
+    }
+
+    pub(crate) fn uc2_stock_pickup_has_room(&self, weapon: u32, total: Option<i32>) -> bool {
+        self.uc2_stock_pickup_remaining_capacity(weapon, total).is_none_or(|room| room > 0)
+    }
+
+    pub(crate) fn uc2_stock_pickup_amount(&self, weapon: u32, total: Option<i32>, quantity: i32) -> i32 {
+        // 6BFB4C -> virtual +7C (6BEC98) -> 872B48 transfers same-weapon
+        // ammunition only into reserve, capped to stock maximum minus
+        // loaded rounds (872C08..40). The host already stores both together.
+        self.uc2_stock_pickup_remaining_capacity(weapon, total).map_or(quantity, |room| quantity.min(room))
     }
 
     /// 0x86f840, standard SP with no bonus modifier: choose from min..=max.
@@ -536,6 +680,9 @@ pub struct Health {
     pub since_damage: f32,
     pub dead: bool,
     profile: PlayerRecovery,
+    // 221410 replaces the live delay and rate. The next player Attack
+    // reinstalls player-settings values (5B6C14); NPC writes persist.
+    script_recovery: Option<(f32, f32)>,
     now: f64,
     // The initial rate is zero (57CA48). The first Attack configures
     // recovery. A later script write resets the timestamp, not the rate.
@@ -551,7 +698,35 @@ impl Default for Health {
 impl Health {
     pub(crate) fn new(profile: PlayerRecovery) -> Self {
         Self { value: profile.maximum, since_damage: f32::INFINITY, dead: false,
-            profile, now: 0., recovering_from: None }
+            profile, script_recovery: None, now: 0., recovering_from: None }
+    }
+    /// Stock NPC 1CF7A8 calls A2594 in mode 0. Its initial
+    /// delay is one second even when the archetype's +48 value
+    /// differs. Reuse A2468's timestamped sampling, not a
+    /// separate per-frame NPC regeneration shortcut.
+    pub(crate) fn ordinary_npc(now: f64, maximum: f32, rate: f32) -> Self {
+        let mut health = Self::new(PlayerRecovery { maximum, delay: 1., rate });
+        health.now = now;
+        // A2374 sets the initial +32 anchor to zero. A2594 starts
+        // at full points, and A297C sets the real damage anchor.
+        health.recovering_from = Some((0, maximum));
+        health
+    }
+
+    /// Shared +15C component, single-player script native 221410. The
+    /// +14 setter writes maximum, +10 current (not the other way round).
+    /// The latter is not capped at maximum: ss-dig +14650 sets 1000/10000.
+    pub(crate) fn apply_script(&mut self, delay: f32, rate: f32, maximum: i32, current: i32) {
+        let (old_delay, old_rate) = self.script_recovery.unwrap_or_else(|| {
+            if self.recovering_from.is_some() { (self.profile.delay, self.profile.rate) }
+            else { (0., 0.) }
+        });
+        // 221508 FCTIWZ → A2430; convert seconds through integer game ticks.
+        let delay = if delay >= 0. { (delay * 300.).trunc() * (1. / 300.) } else { old_delay };
+        self.script_recovery = Some((delay, if rate >= 0. { rate } else { old_rate }));
+        self.profile.maximum = maximum as f32;
+        self.value = current as f32;
+        self.recovering_from = Some((self.tick(), self.value));
     }
     fn tick(&self) -> i64 {
         (self.now * 300.).round() as i64
@@ -575,6 +750,7 @@ impl Health {
         // those until their respective conversions are established.
         self.value = (self.value - amount).max(0.);
         self.since_damage = 0.;
+        self.script_recovery = None;
         self.recovering_from = Some((self.tick(), self.value));
         self.dead = self.value == 0.;
         self.dead
@@ -587,11 +763,12 @@ impl Health {
         self.since_damage += (seconds - self.now).max(0.) as f32;
         self.now = seconds;
         let Some((at, base)) = self.recovering_from else { return };
-        if base <= 0. || base >= self.profile.maximum || self.profile.rate <= 0. { return; }
+        let (delay, rate) = self.script_recovery.unwrap_or((self.profile.delay, self.profile.rate));
+        if base <= 0. || base >= self.profile.maximum || rate <= 0. { return; }
         // A2468 computes from +32 (last write), +36 (delay), +40 (rate),
         // +44 (stored points); it does not integrate the whole crossing frame.
-        let elapsed = (self.tick() - at) as f32 * (1. / 300.) - self.profile.delay;
-        let gain = (elapsed.max(0.) * self.profile.rate).trunc();
+        let elapsed = (self.tick() - at) as f32 * (1. / 300.) - delay;
+        let gain = (elapsed.max(0.) * rate).trunc();
         self.value = (base + gain).min(self.profile.maximum);
     }
 }
@@ -761,7 +938,7 @@ mod tests {
     #[test]
     fn gun_fires_bursts_then_reloads() {
         let w = WeaponDef { automatic: true, class: 1, interval: 0.1, clip: 4, pellets: 1, ..Default::default() };
-        let s = WeaponSkill { weapon: 0, burst_pause: [0.5, 0.5], burst_shots: [2, 2], single_event_points: None };
+        let s = WeaponSkill { weapon: 0, burst_pause: [0.5, 0.5], burst_shots: [2, 2], laser_shot_hold: None, single_event_points: None };
         let mut g = Gun { ammo: 4, ..Default::default() };
         let mut r = || 0.;
         let shots: Vec<bool> = (0..40).map(|_| g.step(0.05, Some(&w), Some(&s), &mut r)).collect();

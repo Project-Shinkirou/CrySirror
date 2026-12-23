@@ -20,6 +20,7 @@ use wgpu::util::DeviceExt;
 #[path = "hdr_probe.rs"]
 mod hdr_probe;
 mod model_images;
+mod smaa;
 pub(crate) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CASCADES: usize = 4;
@@ -823,7 +824,7 @@ struct Targets {
     resolved: wgpu::TextureView,
     composite: wgpu::TextureView,
     pre_depth: wgpu::TextureView,
-    dof_targets: Option<[wgpu::TextureView; 2]>,
+    dof_targets: Option<Vec<wgpu::TextureView>>,
     transparency_depth: Option<wgpu::TextureView>,
     normal: wgpu::TextureView,
     rt_ao: Option<wgpu::TextureView>,
@@ -892,9 +893,11 @@ pub struct PbrRenderer {
     local_shadows: LocalShadows,
     pipelines: SurfacePipelines,
     screen_surface_pipe: wgpu::RenderPipeline,
+    native_scene_fog_pipe:Option<wgpu::RenderPipeline>,
     reduced_pipes:Option<(wgpu::RenderPipeline,crate::vfx_reduced::HalfParticleDepth,crate::vfx_reduced::ReducedParticleComposite)>,
     custom_pipelines: HashMap<String, SurfacePipelines>,
     programs: crate::program::ProgramRenderer,
+    native_sun: Option<crate::program::native_sun::Targets>,
     program_errors: std::collections::HashSet<String>,
     gpu: Arc<Gpu>,
     frame_bgl: wgpu::BindGroupLayout,
@@ -923,6 +926,7 @@ pub struct PbrRenderer {
     fog_pattern_bgl:wgpu::BindGroupLayout,
     fog_pattern_pipe:wgpu::RenderPipeline,
     fog_pattern_image:Option<(u32,String,wgpu::TextureView)> ,
+    color_lut: Option<(u32, String, wgpu::TextureView)>,
     blur_bgl: wgpu::BindGroupLayout,
     taa_bgl: wgpu::BindGroupLayout,
     dof_bgl: wgpu::BindGroupLayout,
@@ -944,8 +948,12 @@ pub struct PbrRenderer {
     prefilter: wgpu::RenderPipeline,
     probes: crate::probes::ProbeResources,
     bloom_down: wgpu::RenderPipeline,
+    nd_title_glow: Option<crate::nd_title_glow::Passes>,
+    nd_title_sdr_lut: Option<wgpu::TextureView>,
     bloom_up: wgpu::RenderPipeline,
     tonemap: wgpu::RenderPipeline,
+    output_format: wgpu::TextureFormat,
+    smaa: Option<smaa::Smaa>,
     linear: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
     material_sampler: wgpu::Sampler,
@@ -1214,6 +1222,9 @@ struct SurfacePipelines {
     prepass_skin_double: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     shadow_skin: wgpu::RenderPipeline,
+    shadow_module: wgpu::ShaderModule,
+    shadow_layout: wgpu::PipelineLayout,
+    native_sun: Option<([wgpu::RenderPipeline; 2], crate::pipeline::Validation)>,
     /// Toon outline (front faces culled, extruded hull): static, skinned.
     outline: wgpu::RenderPipeline,
     outline_skin: wgpu::RenderPipeline,
@@ -1302,6 +1313,66 @@ impl SurfacePipelines {
             self.validation = crate::pipeline::Validation::new(error_scope.pop())?;
         }
         if !self.validation.ready()? { return Err(crate::pipeline::PreparationPending.into()); }
+        Ok(())
+    }
+
+    fn shadow_pipeline(
+        d: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        skinned: bool,
+        format: wgpu::TextureFormat,
+        bias: wgpu::DepthBiasState,
+        label: &'static str,
+    ) -> wgpu::RenderPipeline {
+        let buffers = [Some(vertex_layout()), Some(skin_layout())];
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            cache: None,
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(if skinned { "vs_skinned" } else { "vs_main" }),
+                buffers: &buffers[..if skinned { 2 } else { 1 }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_main"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias,
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+        })
+    }
+
+    fn prepare_native_sun(&mut self, device: &wgpu::Device) -> Result<()> {
+        if self.native_sun.is_none() {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pipelines = [false, true].map(|skin| Self::shadow_pipeline(
+                device, &self.shadow_module, &self.shadow_layout, skin,
+                crate::program::native_sun::DEPTH_FORMAT,
+                // Comparison bias is in the native receiver's parameter rows.
+                // Never apply the generic PBR 32-bit bias to this 16-bit atlas.
+                Default::default(), "native sun caster",
+            ));
+            self.native_sun = Some((pipelines, crate::pipeline::Validation::new(scope.pop())?));
+        }
+        if !self.native_sun.as_mut().unwrap().1.ready()? {
+            return Err(crate::pipeline::PreparationPending.into());
+        }
         Ok(())
     }
 
@@ -1436,42 +1507,11 @@ impl SurfacePipelines {
             bind_group_layouts: &[Some(shadow_bgl), Some(object_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
-        let shadow_pipeline = |skinned: bool| {
-            let buffers = [Some(vertex_layout()), Some(skin_layout())];
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                cache: None,
-                label: Some("shadow"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shadow_sh,
-                    entry_point: Some(if skinned { "vs_skinned" } else { "vs_main" }),
-                    buffers: &buffers[..if skinned { 2 } else { 1 }],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shadow_sh,
-                    entry_point: Some("fs_main"),
-                    targets: &[],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 2.0,
-                        clamp: 0.0,
-                    },
-                    ..depth_state(true, wgpu::CompareFunction::Less)
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-            })
-        };
-        let shadow = shadow_pipeline(false);
-        let shadow_skin = shadow_pipeline(true);
+        let [shadow, shadow_skin] = [false, true].map(|skin| Self::shadow_pipeline(
+            d, &shadow_sh, &shadow_layout, skin, DEPTH,
+            wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+            "shadow",
+        ));
         let validation = crate::pipeline::Validation::new(error_scope.pop())?;
         Ok(Self {
             samples,
@@ -1490,6 +1530,9 @@ impl SurfacePipelines {
             prepass_skin_double,
             shadow,
             shadow_skin,
+            shadow_module: shadow_sh,
+            shadow_layout,
+            native_sun: None,
             outline,
             outline_skin,
             transparent,
@@ -1518,8 +1561,9 @@ struct AutoExposureState {
 /// Local-light shadow atlas, per-tile light uniforms and the tile matrices
 /// the PBR shader samples (ADR 0018).
 struct LocalShadows {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
+    lazy_atlas: bool,
     tile_bufs: Vec<wgpu::Buffer>,
     tile_binds: Vec<wgpu::BindGroup>,
     matrices: wgpu::Buffer,
@@ -1528,13 +1572,12 @@ struct LocalShadows {
     granted: usize,
 }
 impl LocalShadows {
-    fn new(d: &wgpu::Device, shadow_bgl: &wgpu::BindGroupLayout) -> Self {
-        use crate::lights::{MAX_SHADOW_TILES, SHADOW_ATLAS};
+    fn atlas(d: &wgpu::Device, resident: bool) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = d.create_texture(&wgpu::TextureDescriptor {
-            label: Some("local shadow atlas"),
+            label: Some(if resident { "local shadow atlas" } else { "idle local shadow binding" }),
             size: wgpu::Extent3d {
-                width: crate::lights::SHADOW_ATLAS_WIDTH,
-                height: SHADOW_ATLAS,
+                width: if resident { crate::lights::SHADOW_ATLAS_WIDTH } else { 1 },
+                height: if resident { crate::lights::SHADOW_ATLAS } else { 1 },
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1545,6 +1588,21 @@ impl LocalShadows {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        (texture, view)
+    }
+
+    fn require_atlas(&mut self, d: &wgpu::Device, needed: bool) {
+        if needed && self.texture.width() == 1 {
+            // All bindings for this frame are constructed after this switch.
+            // Keep the allocated texture once used; cached virtual shadow
+            // page contents cannot be recreated by computing the page table.
+            (self.texture, self.view) = Self::atlas(d, true);
+        }
+    }
+
+    fn new(d: &wgpu::Device, shadow_bgl: &wgpu::BindGroupLayout, lazy_atlas: bool) -> Self {
+        use crate::lights::MAX_SHADOW_TILES;
+        let (texture, view) = Self::atlas(d, !lazy_atlas);
         let tile_bufs: Vec<_> = (0..MAX_SHADOW_TILES)
             .map(|_| {
                 d.create_buffer(&wgpu::BufferDescriptor {
@@ -1578,8 +1636,9 @@ impl LocalShadows {
             mapped_at_creation: false,
         });
         Self {
-            _texture: texture,
+            texture,
             view,
+            lazy_atlas,
             tile_bufs,
             tile_binds,
             matrices,
@@ -1593,6 +1652,14 @@ impl LocalShadows {
 impl PbrRenderer {
     pub fn new(
         gpu: Arc<Gpu>, output: wgpu::TextureFormat, quality: crysirror_scene::view::RasterQuality,
+    ) -> Result<Self> {
+        let lazy_atlas = std::env::var_os("CRYSIRROR_WGPU_LAZY_SHADOW_ATLAS").is_some_and(|v| v == "1");
+        Self::new_with_shadow_policy(gpu, output, quality, lazy_atlas)
+    }
+
+    fn new_with_shadow_policy(
+        gpu: Arc<Gpu>, output: wgpu::TextureFormat, quality: crysirror_scene::view::RasterQuality,
+        lazy_atlas: bool,
     ) -> Result<Self> {
         let samples = quality.samples;
         let d = &gpu.device;
@@ -1713,6 +1780,7 @@ impl PbrRenderer {
                 sampler_entry(2, wgpu::SamplerBindingType::Filtering),
                 float_tex(3),
                 unfiltered(4),
+                float_tex(5),
             ],
         });
         let exposure_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2030,7 +2098,7 @@ impl PbrRenderer {
         let cascade_bufs: Vec<wgpu::Buffer> = (0..CASCADES)
             .map(|_| uniform("cascade light", std::mem::size_of::<ShadowUniform>() as u64))
             .collect();
-        let post_buf = uniform("post", 112);
+        let post_buf = uniform("post", 176);
         let object_capacity = 256;
         let object_buf = uniform("pbr objects", OBJECT_STRIDE * object_capacity);
         let particles = crate::particles::Particles::new(d, HDR, samples)?;
@@ -2193,10 +2261,11 @@ impl PbrRenderer {
                     format!("{fs}\n{}", crysirror_shaders::wgsl::PROBE),
                 ),
             ),
-            local_shadows: LocalShadows::new(d, &shadow_bgl),
+            local_shadows: LocalShadows::new(d, &shadow_bgl, lazy_atlas),
             pipelines,
             custom_pipelines: HashMap::new(),
             programs: Default::default(),
+            native_sun: None,
             program_errors: Default::default(),
             gpu,
             line_pipelines: lines_pipe,
@@ -2215,10 +2284,10 @@ impl PbrRenderer {
             bound_clips: HashMap::new(),
             spring_states: HashMap::new(),
             morph_buffers: HashMap::new(),
-            ssao_bgl, fog_pattern_bgl, fog_pattern_pipe, fog_pattern_image:None,
+            ssao_bgl, fog_pattern_bgl, fog_pattern_pipe, fog_pattern_image:None, color_lut:None,
             blur_bgl,
             taa_bgl, dof_bgl, dof_pipes,
-            ssao_pipe, screen_surface_pipe, reduced_pipes:None,
+            ssao_pipe, screen_surface_pipe, native_scene_fog_pipe:None, reduced_pipes:None,
             ssr_bgl,
             ssr_pipe,
             blur_pipe,
@@ -2234,8 +2303,12 @@ impl PbrRenderer {
             sky,
             prefilter,
             bloom_down,
+            nd_title_glow: None,
+            nd_title_sdr_lut: None,
             bloom_up,
             tonemap,
+            output_format: output,
+            smaa: None,
             linear,
             env_sampler,
             material_sampler,
@@ -2364,6 +2437,7 @@ impl PbrRenderer {
         if scene.is_none() {
             self.gpu_particles.clear();
             self.fog_pattern_image=None;
+            self.color_lut=None;
             self.models.clear();
             self.model_textures.clear();
             self.overrides.clear();
@@ -2681,8 +2755,8 @@ impl PbrRenderer {
             },
             toon: m.toon.as_ref().map_or([0.; 4], |t| t.shadow_rim),
             toon_light: m.toon.as_ref().map_or([0.; 4], |t| t.shadow_light),
-            indirect: [m.indirect_light_scale,if m.uv_mask_diffuse.is_some(){1.}else{0.},m.uv_mask_diffuse.unwrap_or(1.),0.],
-            liquid_tiling: m.toon.as_ref().map_or([1., 1., 0., 0.], |t| t.liquid_tiling),
+            indirect: [m.indirect_light_scale,if m.uv_mask_diffuse.is_some(){1.}else{0.},m.uv_mask_diffuse.unwrap_or(1.),m.temple_stone_normal.map_or(0.,|v|v[0])],
+            liquid_tiling: m.toon.as_ref().map_or([1., 1., m.temple_stone_normal.map_or(0.,|v|v[1]), 0.], |t| t.liquid_tiling),
             liquid_color: m.toon.as_ref().map_or([0.; 4], |t| [t.liquid_color[0], t.liquid_color[1], t.liquid_color[2], if t.liquid_blobs.is_some() && t.liquid_regions.is_some() { 1. } else { 0. }]),
             raster: [m.raster_queue.map_or(0., |q| if q.cull_front { 1. } else if !m.double_sided { 2. } else { 0. }), if m.toon.as_ref().is_some_and(|t| t.outline_texture.is_some()) { 1. } else { 0. }, if m.alpha_mode.transparent() { m.blend_alpha_test } else { 0. }, if m.tone_mapped { 0. } else { 1. }],
             line_params: m.toon.as_ref().map_or([[0.; 4]; 2], |t| t.line_model.uniforms()),
@@ -3322,6 +3396,12 @@ impl PbrRenderer {
             .create_view(&Default::default())
         };
         let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        // Only these opaque-pass attachments are cleared, never sampled or loaded by a
+        // later pass. Their distinct resolve targets retain all scene data.
+        let transient = std::env::var_os("CRYSIRROR_WGPU_TRANSIENT_RASTER_TARGETS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && self.gpu.adapter.get_info().transient_saves_memory == Some(true);
+        let temporary = if transient { ra | wgpu::TextureUsages::TRANSIENT_ATTACHMENT } else { ra };
         let rs = ra | wgpu::TextureUsages::TEXTURE_BINDING | hdr_probe::copy_usage();
         let mut bloom = Vec::new();
         let mut s = size;
@@ -3364,8 +3444,8 @@ impl PbrRenderer {
         };
         self.targets = Some(Targets {
             size,
-            msaa_color: (self.quality.samples > 1).then(|| mk("hdr msaa", size, HDR, self.quality.samples, ra)),
-            msaa_depth: mk("depth msaa", size, DEPTH, self.quality.samples, ra),
+            msaa_color: (self.quality.samples > 1).then(|| mk("hdr msaa", size, HDR, self.quality.samples, temporary)),
+            msaa_depth: mk("depth msaa", size, DEPTH, self.quality.samples, temporary),
             resolved: mk("hdr resolved", size, HDR, 1, rs),
             composite: mk("HDR transparency composite", size, HDR, 1, rs),
             dof_targets: None, reduced_particles:None,
@@ -3535,6 +3615,8 @@ impl PbrRenderer {
         let mut pose_keys = Vec::new();
         let mut pose_requests: Vec<crysirror_asset::anim::LocalPoseRequest> = Vec::new();
         let mut joint_deltas = Vec::new();
+        let mut joint_delta_mixes = Vec::new();
+        let mut ordered_crossfades = Vec::new();
         let mut pose_links: Vec<(Option<u64>, Option<&str>, &[(String, crysirror_scene::components::NodePose)])> =
             Vec::new();
         let mut live_clips = std::collections::HashSet::new();
@@ -3554,6 +3636,8 @@ impl PbrRenderer {
                 let model = self.models[&key].cpu.clone();
                 let mut layers = Vec::with_capacity(animation.len());
                 let mut offsets = Vec::new();
+                let mut mixes = Vec::new();
+                let mut fades = Vec::new();
                 for l in animation {
                     let (source_key, source) = match &l.source {
                         None => (key.clone(), model.clone()),
@@ -3586,7 +3670,11 @@ impl PbrRenderer {
                     // library is still importing both entries are skipped.
                     if l.joint_delta {
                         offsets.push(layers.len());
+                        if let Some(mix) = l.joint_delta_mix { mixes.push((layers.len(), mix)); }
                     }
+                    // Validated fold inputs share a source; while not ready
+                    // none of its poses, offsets or fold entries are emitted.
+                    if let Some(fraction) = l.crossfade_to { fades.push((layers.len(), fraction)); }
                     layers.push(crysirror_asset::anim::PoseLayer {
                         clip,
                         time: l.time,
@@ -3600,12 +3688,15 @@ impl PbrRenderer {
                 pose_matrices.push(Mat4::from_cols_array_2d(&instance.matrix));
                 pose_requests.push((model, layers));
                 joint_deltas.push(offsets);
+                joint_delta_mixes.push(mixes);
+                ordered_crossfades.push(fades);
                 pose_links.push((*follow, attach.as_deref(), nodes.as_slice()));
             }
         }
         self.bound_clips.retain(|id, _| live_clips.contains(id));
         let mut locals =
-            crysirror_asset::anim::local_poses_parallel_with_joint_deltas(&assets.cpu_tasks(), &pose_requests, &joint_deltas)?;
+            crysirror_asset::anim::local_poses_parallel_with_ordered_crossfades(
+                &assets.cpu_tasks(), &pose_requests, &joint_deltas, &joint_delta_mixes, &ordered_crossfades)?;
         // Followers take their leader's final local pose, then their own
         // procedural nodes; chains resolve leader-first, cycles are cut.
         let slot: HashMap<u64, usize> = pose_keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
@@ -3701,6 +3792,19 @@ impl PbrRenderer {
         for pipelines in self.custom_pipelines.values_mut() {
             if !pipelines.validation.ready()? { return Err(crate::pipeline::PreparationPending.into()); }
         }
+        if let Some(lut) = env.color_lut.as_ref().filter(|x| x.contribution > 0.) {
+            if !self.color_lut.as_ref().is_some_and(|(client,path,_)|
+                *client == scene.environment_client && path == &lut.texture) {
+                let bytes = assets.read_for(ClientId(scene.environment_client), &lut.texture)?;
+                let image = crysirror_image::decode_standard(&bytes)?;
+                anyhow::ensure!((2..=64).contains(&image.height) && image.width == image.height * image.height,
+                    "color LUT requires an N² × N strip (2..64)");
+                let (_,view) = Self::upload_rgba(&self.gpu,image.width,image.height,&[image.rgba],false);
+                self.color_lut = Some((scene.environment_client,lut.texture.clone(),view));
+            }
+        } else {
+            self.color_lut = None;
+        }
         let pattern=env.fog.as_ref().and_then(|f|f.texture_modulation.as_ref()).filter(|n|n.strength>0.);
         if let Some(n)=pattern {
             if !self.fog_pattern_image.as_ref().is_some_and(|(c,p,_)|*c==scene.environment_client && p==&n.texture) {
@@ -3721,6 +3825,7 @@ impl PbrRenderer {
             raster: RasterPolicy,
             /// Camera and shadow-map participation of the instance.
             casting: crysirror_scene::components::ShadowCasting,
+            owner: u32,
             /// Stable identity across frames (instance and primitive).
             key: u64,
             override_key: Option<String>,
@@ -3812,6 +3917,7 @@ impl PbrRenderer {
                     for (pi, p) in prims.iter().enumerate() {
                         grow(p.bounds, &mut lo, &mut hi);
                         draws.push(DrawRef {
+                            owner: (inst.key >> 32) as u32,
                             raster: RasterPolicy::default(),
                             casting: inst.shadow_casting,
                             key: draw_key(inst.key, pi as u64),
@@ -3834,6 +3940,7 @@ impl PbrRenderer {
                     let p = &self.models[&key].meshes[0][0];
                     grow(p.bounds, &mut lo, &mut hi);
                     draws.push(DrawRef {
+                        owner: (inst.key >> 32) as u32,
                         raster: RasterPolicy::default(),
                         casting: inst.shadow_casting,
                         key: inst.key,
@@ -4027,6 +4134,7 @@ impl PbrRenderer {
                                 hi = hi.max(w);
                             }
                             draws.push(DrawRef {
+                                owner: (inst.key >> 32) as u32,
                                 raster: RasterPolicy::default(),
                                 casting,
                                 key: dk,
@@ -4094,6 +4202,7 @@ impl PbrRenderer {
                         },
                     ));
                     draws.push(DrawRef {
+                        owner: (inst.key >> 32) as u32,
                         raster: RasterPolicy::default(),
                         casting: inst.shadow_casting,
                         key: inst.key,
@@ -4589,6 +4698,9 @@ impl PbrRenderer {
         // Keep ordinary MSAA for world geometry. Reduced particles and the post-
         // resolve foreground use independent single-sample raster pipelines.
         let reduced_edge=env.reduced_particle_edge.filter(|x|x.is_finite() && *x>=0. && !self.photo_alpha && hdr_probe::surface_channel(scene.time)==0. && !hdr_probe::geometry_only(scene.time));
+        let native_scene_fog=env.native_scene_fog && env.post_fog_layers.is_some()
+            && reduced_edge.is_none() && !self.photo_alpha
+            && hdr_probe::surface_channel(scene.time)==0. && !hdr_probe::geometry_only(scene.time);
         let mut fu = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -4624,7 +4736,9 @@ impl PbrRenderer {
                 scene.time,
                 0.,
             ],
-            sh: match env.ambient {
+            sh: if let Some(sh) = env.diffuse_sh {
+                sh.map(|[r,g,b]| [r,g,b,0.])
+            } else { match env.ambient {
                 // Irradiance of uniform radiance L is πL.
                 Some(a) => {
                     let mut sh = [[0.; 4]; 9];
@@ -4633,7 +4747,7 @@ impl PbrRenderer {
                     sh
                 }
                 None => e.sh,
-            },
+            } },
             clusters: [cam.near, cam.far, 0., 1. / (cam.far / cam.near).ln()],
             fog_color: env
                 .fog
@@ -4688,7 +4802,7 @@ impl PbrRenderer {
             snow_rim:env.snow_sheen.map_or([0.;4],|s|[s.rim[0],s.rim[1],s.rim[2],0.]),
             snow_scatter:env.snow_sheen.map_or([0.;4],|s|[s.scatter[0],s.scatter[1],s.scatter[2],0.]),
             raster_inverse:view_proj.inverse().to_cols_array_2d(),
-            reduced_fog:[f32::from(reduced_edge.is_some()),f32::from(reduced_edge.is_some() && env.post_fog_layers.is_some()),0.,0.],
+            reduced_fog:[f32::from(reduced_edge.is_some()),f32::from(native_scene_fog || reduced_edge.is_some() && env.post_fog_layers.is_some()),0.,0.],
             post_fog_bank:env.post_fog_layers.map_or([[0.;4];6],|p|[
                 p.range,p.density,[p.color[0],p.color[1],p.color[2],0.],
                 [p.floor_height[0],p.floor_height[1],0.,0.],p.remote_range,
@@ -5033,6 +5147,13 @@ impl PbrRenderer {
         let alloc = crate::lights::allocate_shadows(&scene.lights, Vec3::from_array(cam.eye));
         {
             let ls = &mut self.local_shadows;
+            // An inactive light has a negative local slot; inactive VSM
+            // zeros the shader gate. Programmable custom materials may
+            // reference the frame atlas directly, so keep their old policy.
+            ls.require_atlas(
+                &self.gpu.device,
+                !alloc.tiles.is_empty() || vsm_cfg.is_some() || !self.custom_pipelines.is_empty(),
+            );
             let mats: Vec<[[f32; 4]; 4]> = alloc
                 .tiles
                 .iter()
@@ -5127,7 +5248,18 @@ impl PbrRenderer {
             ],
             screen: fu.screen,
         };
+        let nd_exposure = 2f32.powf(env.exposure);
+        let nd_glow = crate::nd_title_glow::eligible(env.nd_title_glow, canvas, self.photo_alpha)
+            .filter(|_| env.auto_exposure.is_none() && env.glow.is_none()
+                && nd_exposure.is_finite() && nd_exposure > 0.);
+        let nd_title_sdr = crate::nd_title_transfer::eligible(
+            &env, &scene.camera, canvas, self.output_format, self.photo_alpha,
+        );
         let grading = env.grading.clone().unwrap_or_default();
+        let gain = env.glow.map_or([0.; 3], |g| g.gain);
+        let v = env.vignette;
+        let center = v.map_or([0.5; 2], |v| v.center);
+        let edge = v.map_or([1.; 3], |v| v.color);
         let curve = env.filmic_curve.unwrap_or_default().uniforms();
         let tonemap = match env.tonemap {
             Tonemap::PbrNeutral => 0.,
@@ -5144,7 +5276,7 @@ impl PbrRenderer {
             bytemuck::cast_slice(&[
                 2f32.powf(env.exposure),
                 tonemap,
-                env.bloom,
+                if nd_glow.is_some() { 0. } else { env.bloom },
                 if self.photo_alpha { 1. } else { 0. },
                 if env.auto_exposure.is_some() { 1. } else { 0. },
                 env.auto_exposure.as_ref().map_or(0., |a| a.compensation),
@@ -5170,11 +5302,31 @@ impl PbrRenderer {
                 grading.color_offset[1],
                 grading.color_offset[2],
                 0.,
+                gain[0], gain[1], gain[2], if env.glow.is_some() { 1. } else { 0. },
+                center[0], center[1], v.map_or(0., |v| v.scale), v.map_or(1., |v| v.exponent),
+                edge[0], edge[1], edge[2], v.map_or(1., |v| v.power),
+                if v.is_some_and(|v| v.circular) { 1. } else { 0. },
+                env.color_lut.as_ref().map_or(0., |lut| lut.contribution),
+                if nd_title_sdr { 1. } else { 0. }, 0.,
             ]),
         );
 
         let d = &self.gpu.device;
         let late_writer = draws.iter().any(|r| r.raster.queue.is_some_and(|q| q.order > 2500 && q.depth_write));
+        if native_scene_fog && self.native_scene_fog_pipe.is_none() {
+            let layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label:Some("native scene fog resolve"),bind_group_layouts:&[Some(&self.frame_bgl)],immediate_size:0,
+            });
+            self.native_scene_fog_pipe=Some(d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label:Some("premultiplied scene atmosphere"),layout:Some(&layout),cache:None,
+                vertex:wgpu::VertexState{module:&self.pipelines.forward_module,entry_point:Some("vs_screen_light"),buffers:&[],compilation_options:Default::default()},
+                fragment:Some(wgpu::FragmentState{module:&self.pipelines.forward_module,entry_point:Some("fs_reduced_scene_fog"),
+                    targets:&[Some(wgpu::ColorTargetState{format:HDR,blend:Some(wgpu::BlendState{color:wgpu::BlendComponent::OVER,
+                        alpha:wgpu::BlendComponent{src_factor:wgpu::BlendFactor::Zero,dst_factor:wgpu::BlendFactor::One,operation:wgpu::BlendOperation::Add}}),
+                        write_mask:wgpu::ColorWrites::ALL})],compilation_options:Default::default()}),
+                primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview_mask:None,
+            }));
+        }
         if reduced_edge.is_some() && self.reduced_pipes.is_none(){
             let screen_layout=d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("reduced particle fog"),bind_group_layouts:&[Some(&self.frame_bgl)],immediate_size:0});
         let reduced_fog_pipe=d.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
@@ -5195,13 +5347,15 @@ impl PbrRenderer {
         } else if reduced_edge.is_none() {targets.reduced_particles=None;}
         self.particles.configure_reduced(d,targets.reduced_particles.as_ref().map(|(_,z)|z));
         let dof=env.depth_of_field.filter(|opt|opt.active());
-        if dof.is_some() && targets.dof_targets.is_none() {
-            targets.dof_targets=Some(["depth of field horizontal","depth of field resolved"].map(|name|d.create_texture(&wgpu::TextureDescriptor{
+        let focus_active=dof.is_some() || env.thin_lens.is_some();
+        let passes = if env.thin_lens.is_some() { 1 } else { 2 };
+        if focus_active && targets.dof_targets.as_ref().is_none_or(|v| v.len()!=passes) {
+            targets.dof_targets=Some(["depth of field gather","depth of field resolved"].into_iter().take(passes).map(|name|d.create_texture(&wgpu::TextureDescriptor{
                 label:Some(name),size:targets.pre_depth.texture().size(),mip_level_count:1,sample_count:1,
                 dimension:wgpu::TextureDimension::D2,format:HDR,
                 usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::RENDER_ATTACHMENT,view_formats:&[],
-            }).create_view(&Default::default())));
-        } else if dof.is_none() { targets.dof_targets=None; }
+            }).create_view(&Default::default())).collect());
+        } else if !focus_active { targets.dof_targets=None; }
         if late_writer && targets.transparency_depth.is_none() {
             let texture = d.create_texture(&wgpu::TextureDescriptor {
                 label: Some("transparent forward depth"),
@@ -5237,7 +5391,7 @@ impl PbrRenderer {
                 fog_color: fog.map_or([0.; 3], |f| f.color),
                 fog: fog.map_or([0.; 4], |f| match f.model {
                     // Smoothstep: active flag, end distance, unused, start.
-                    crysirror_scene::view::FogModel::Smoothstep => [1., f.end_distance, 0., f.start_distance],
+                    crysirror_scene::view::FogModel::Smoothstep | crysirror_scene::view::FogModel::LinearViewDepth => [1., f.end_distance, 0., f.start_distance],
                     _ => [f.density, f.height_falloff, f.base_height, f.start_distance],
                 }),
                 fog_max_opacity: fog.map_or(1., |f| f.max_opacity),
@@ -5352,6 +5506,21 @@ impl PbrRenderer {
         self.morph_buffers.retain(|k, _| morph_live.contains(k));
         // Do not bind the writable prepass attachment as a sampled texture.
         let pre_frame_bind = frame_bind_with(&self.cascade_layers[0],&self.frame_buf,&self.light_bufs,&t.lighting_no_planar);
+        let native_sun_packet = env.native_sun_atlas.as_ref().filter(|packet| {
+            packet.valid() && packet.camera == scene.camera && packet.canvas == canvas && models_complete
+                && self.programs.needs_native_sun(scene.environment_client)
+        });
+        if native_sun_packet.is_some() {
+            if self.native_sun.is_none() {
+                self.native_sun = crate::program::native_sun::Targets::allocate(&self.gpu);
+            }
+            if self.native_sun.is_some() {
+                self.pipelines.prepare_native_sun(d)?;
+                for family in self.custom_pipelines.values_mut() {
+                    family.prepare_native_sun(d)?;
+                }
+            }
+        }
         let morph_buffers = &self.morph_buffers;
         let vertex_buffer = |r: &DrawRef, p: &'_ GpuPrim| -> wgpu::Buffer {
             if r.morph {
@@ -5596,6 +5765,61 @@ impl PbrRenderer {
                 }
             }
         }
+        // This separately typed atlas is consumed only by the authored
+        // receiver and is recorded in this submission, never from generic
+        // PBR cascades, a screen mask, or a previous cached frame.
+        if let Some(packet) = native_sun_packet
+            && let Some(targets) = self.native_sun.as_mut()
+            && draws.iter().any(|r| r.owner == scene.environment_client
+                && r.casting.casts() && !get(r).3.transparent())
+        {
+            let banks = packet.view_proj_columns.map(|view_proj| {
+                let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("native sun caster constants"),
+                    contents: bytemuck::bytes_of(&ShadowUniform {
+                        view_proj,
+                        camera_time: [cam.eye[0], cam.eye[1], cam.eye[2], scene.time],
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                d.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("native sun caster constants"),
+                    layout: &self.shadow_bgl,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+                })
+            });
+            if let Some(frame) = targets.record(&self.gpu, encoder, packet.lookup, |c, pass| {
+                let clip = Mat4::from_cols_array_2d(&packet.view_proj_columns[c]);
+                pass.set_bind_group(0, &banks[c], &[]);
+                for r in &draws {
+                    let (p, mat, _, alpha, pipelines) = get(r);
+                    if r.owner != scene.environment_client || !r.casting.casts() || alpha.transparent() && r.raster.queue.is_none() {
+                        continue;
+                    }
+                    if !r.skinned && !r.morph && std::ptr::eq(pipelines, &self.pipelines)
+                        && !rigid_shadow_xy_visible(
+                            clip * Mat4::from_cols_array_2d(&objects[r.object as usize].model),
+                            p.bounds,
+                        )
+                    {
+                        continue;
+                    }
+                    pass.set_pipeline(&pipelines.native_sun.as_ref().unwrap().0[usize::from(r.skinned)]);
+                    pass.set_bind_group(2, mat, &[]);
+                    pass.set_bind_group(1, &self.object_bind, &[(r.object as u64 * OBJECT_STRIDE) as u32]);
+                    if r.skinned {
+                        pass.set_vertex_buffer(1, p.skin.as_ref().unwrap().slice(..));
+                    }
+                    pass.set_vertex_buffer(0, vertex_buffer(r, p).slice(..));
+                    // Loaded host mesh indices, not the PBR cascade's CPU
+                    // selected cut or a compacted list built against its camera.
+                    pass.set_index_buffer(p.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..p.count, 0, 0..1);
+                }
+            }) {
+                self.programs.publish_native_sun(scene.environment_client, frame);
+            }
+        }
         // 1b. Local-light shadow atlas: casters within each light's range.
         let page_binds: HashMap<(crate::vsm::PageKey, u32), wgpu::BindGroup> =
             match (&vsm_cfg, &vsm_setup) {
@@ -5624,7 +5848,7 @@ impl PbrRenderer {
                     .collect(),
                 _ => HashMap::new(),
             };
-        {
+        if !self.local_shadows.lazy_atlas || !self.local_shadows.tiles.is_empty() || !vsm_render.is_empty() {
             let ls = &self.local_shadows;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 multiview_mask: None,
@@ -5762,13 +5986,15 @@ impl PbrRenderer {
                 label:Some("planar reflected camera"),contents:bytemuck::bytes_of(&f),usage:wgpu::BufferUsages::UNIFORM,
             });
             let bind=frame_bind_with(&self.cascade_layers[0],&uniform,&lb,&t.lighting_no_planar);
+            let transient = t.msaa_depth.texture().usage().contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT);
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label:Some("planar reflected opaque scene and sky"),multiview_mask:None,
                 color_attachments:&[Some(wgpu::RenderPassColorAttachment{depth_slice:None,
                     view:t.msaa_color.as_ref().unwrap_or(dst),resolve_target:t.msaa_color.as_ref().map(|_|dst),
-                    ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
+                    ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store:if transient && t.msaa_color.is_some() {wgpu::StoreOp::Discard} else {wgpu::StoreOp::Store}}})],
                 depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&t.msaa_depth,
-                    depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(1.),store:wgpu::StoreOp::Store}),stencil_ops:None}),
+                    depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(1.),store:if transient {wgpu::StoreOp::Discard} else {wgpu::StoreOp::Store}}),stencil_ops:None}),
                 timestamp_writes:None,occlusion_query_set:None,
             });
             pass.set_bind_group(0,&bind,&[]);
@@ -5787,7 +6013,9 @@ impl PbrRenderer {
                 pass.set_bind_group(1,mat,&[]);pass.set_bind_group(2,&self.object_bind,&[(r.object as u64*OBJECT_STRIDE) as u32]);
                 pass.set_vertex_buffer(0,vertex_buffer(r,p).slice(..));draw_prim!(pass,r,p,1);
             }
-            if env.show_sky {pass.set_pipeline(&self.sky);pass.set_bind_group(0,&bind,&[]);pass.draw(0..3,0..1);}
+            if !self.programs.draw_sky(&mut pass,true) && env.show_sky {
+                pass.set_pipeline(&self.sky);pass.set_bind_group(0,&bind,&[]);pass.draw(0..3,0..1);
+            }
         }
         // 1c. Reflection captures (ADR 0024): six 90° faces of the opaque scene
         // and sky (no AO/SSR/probes; sun cascades are the main view's), then
@@ -6627,7 +6855,7 @@ impl PbrRenderer {
                 draw_prim!(pass, r, p, 0);
             }
             self.programs.draw(&mut pass, false,&frame_bind);
-            if env.show_sky {
+            if !self.programs.draw_sky(&mut pass,false) && env.show_sky {
                 pass.set_pipeline(&self.sky);
                 pass.set_bind_group(0, &frame_bind, &[]);
                 pass.draw(0..3, 0..1);
@@ -6647,6 +6875,21 @@ impl PbrRenderer {
                 resolve.draw(&mut rp,&source);}
             {let mut rp=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("full resolution foreground effects"),color_attachments:&[color()],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&t.pre_depth,depth_ops:None,stencil_ops:None}),timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
                 self.particles.draw_bucket_range(&mut rp,2);}
+        }
+        // The native fog program supplies premultiplied HDR scatter from
+        // the opaque depth attachment. Keep the ordinary draw buckets and
+        // coverage path intact; do not enable reduced particle composition.
+        if native_scene_fog && let Some(pipe)=&self.native_scene_fog_pipe {
+            let source=frame_bind_for(&t.pre_depth);
+            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label:Some("native depth-resolved scene atmosphere"),
+                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:&t.resolved,depth_slice:None,resolve_target:None,
+                    ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
+                depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0,&source,&[]);
+            pass.draw(0..3,0..1);
         }
         // 5. TAA resolve into the history ping-pong.
         let write = (self.frame_index % 2) as usize;
@@ -6728,7 +6971,8 @@ impl PbrRenderer {
                 frame_bind_with(&t.pre_depth,&b,&self.light_bufs,&t.lighting_array)
             });
             let transparent_frame=transparent_bind.as_ref().unwrap_or(&frame_bind);
-            self.programs.bind_scene(&self.gpu, encoder, hdr_out, &t.pre_depth, t.pre_depth.texture().size());
+            self.programs.bind_scene(&self.gpu, encoder, hdr_out, &t.pre_depth, t.pre_depth.texture().size(),
+                t.planar_color.as_ref().filter(|_|mirrored.is_some()), proj, cam.far);
             let depth_attachment = if let Some(writable) = &t.transparency_depth {
                 let source = t.pre_depth.texture();
                 encoder.copy_texture_to_texture(source.as_image_copy(), writable.texture().as_image_copy(), source.size());
@@ -6844,6 +7088,10 @@ impl PbrRenderer {
                     texel[0],
                     texel[1],
                     if first { 1. } else { 0. },
+                    if env.glow.is_some() { 1. } else { 0. },
+                    env.glow.map_or(0., |g| g.threshold),
+                    env.glow.map_or(0., |g| g.knee),
+                    env.glow.map_or(0., |g| g.clamp),
                     0.,
                 ]),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -6987,16 +7235,31 @@ impl PbrRenderer {
             self.exposure.valid = false;
             self.exposure.last_time = None;
         }
+        // Operate on this frame's composed/warped scene, not the previous HDR
+        // reflection history. Add only the native RGB increment, before host optics.
+        let hdr_out = if let Some(spec) = nd_glow {
+            self.nd_title_glow.get_or_insert_with(|| crate::nd_title_glow::Passes::new(d))
+                .encode(d, encoder, hdr_out, spec, nd_exposure)
+        } else {
+            self.nd_title_glow = None;
+            hdr_out
+        };
         // Optics operate on the scene, including transparent scene draws, not on
         // composited HUD. The thresholded bloom pyramid and exposure meter remain separate.
-        let camera_hdr=if let (Some(opt),Some(views))=(dof,t.dof_targets.as_ref()){
+        let camera_hdr=if let Some(views)=t.dof_targets.as_ref(){
             let mut packed=[0f32;24];
-            packed[..4].copy_from_slice(&opt.distances);
-            packed[4..6].copy_from_slice(&opt.strengths);
+            if let Some([focus,k,max_radius])=env.thin_lens {
+                packed[0]=focus;
+                packed[6]=k;
+                packed[7]=max_radius.min(t.size[1] as f32 * 0.05);
+            } else if let Some(opt)=dof {
+                packed[..4].copy_from_slice(&opt.distances);
+                packed[4..6].copy_from_slice(&opt.strengths);
+                packed[12..21].copy_from_slice(&opt.kernel);
+            }
             packed[8..12].copy_from_slice(&[proj.z_axis.z,proj.w_axis.z,proj.z_axis.w,proj.w_axis.w]);
-            packed[12..21].copy_from_slice(&opt.kernel);
             let ub=d.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("camera focus curve"),contents:bytemuck::cast_slice(&packed),usage:wgpu::BufferUsages::UNIFORM});
-            for j in 0..2 {
+            for j in 0..views.len() {
                 let source=if j==0 {hdr_out}else{&views[0]};
                 let bind=d.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("camera focus"),layout:&self.dof_bgl,entries:&[
                     wgpu::BindGroupEntry{binding:0,resource:ub.as_entire_binding()},
@@ -7006,8 +7269,23 @@ impl PbrRenderer {
                 ]});
                 run(encoder,&views[j],&self.dof_pipes[j],&bind,wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
             }
-            &views[1]
+            &views[views.len()-1]
         } else {hdr_out};
+        match env.smaa {
+            Some(q) if self.smaa.as_ref().is_none_or(|s| s.size != canvas || s.quality != q) => {
+                self.smaa = Some(smaa::Smaa::new(&self.gpu, self.output_format, canvas, q));
+            }
+            None => self.smaa = None,
+            _ => {}
+        }
+        // One immutable byte table, not an HDR history or the authored 3D cube.
+        let display = if nd_title_sdr {
+            self.nd_title_sdr_lut.get_or_insert_with(||
+                crate::nd_title_transfer::upload(d, &self.gpu.queue))
+        } else {
+            self.nd_title_sdr_lut = None;
+            self.color_lut.as_ref().map_or(&t.bloom[0].0, |(_, _, view)| view)
+        };
         // 7. Tonemap into the caller's target.
         let post_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tonemap"),
@@ -7035,6 +7313,10 @@ impl PbrRenderer {
                         &self.exposure.state[self.exposure.current].1,
                     ),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(display),
+                },
             ],
         });
         {
@@ -7043,7 +7325,7 @@ impl PbrRenderer {
                 label: Some("tonemap"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     depth_slice: None,
-                    view: target,
+                    view: self.smaa.as_ref().map_or(target, |s| &s.color),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -7054,10 +7336,13 @@ impl PbrRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_viewport(vp[0], vp[1], vp[2], vp[3], 0., 1.);
+            if self.smaa.is_none() { pass.set_viewport(vp[0], vp[1], vp[2], vp[3], 0., 1.); }
             pass.set_pipeline(&self.tonemap);
             pass.set_bind_group(0, &post_bind, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if let Some(smaa) = &self.smaa {
+            smaa.encode(encoder, target, vp);
         }
         if hdr_probe::enabled() {
             let normal_layer=2+u32::from(env.planar_reflection.is_some())+u32::from(pattern.is_some());
@@ -7177,6 +7462,161 @@ fn project_sh9(level: &(u32, u32, Vec<[f32; 3]>)) -> [[f32; 4]; 9] {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires a real wgpu adapter; execute explicitly"]
+    fn lazy_shadow_atlas_promotes_and_preserves_rendered_and_cached_pages() {
+        use crysirror_core::service::InputFrame;
+        use crysirror_runtime::Runtime;
+        use serde_json::json;
+        let gpu = Arc::new(
+            pollster::block_on(Gpu::request(&wgpu::Instance::default(), None)).unwrap(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let size = [320, 180];
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let p = json!({"schema":2,"name":"atlas","content_revision":"1","canvas":size,"assets":"assets",
+            "clients":[{"name":"game","adapter":"crysirror-script-v1","game":"atlas","systems":{"entities":[
+                {"id":1,"name":"ground","geometry":{"kind":"cube"},"transform":{"translation":[0,-0.05,0],"scale":[200,0.1,200]},"color":[200,200,200,255]},
+                {"id":2,"name":"blocker","geometry":{"kind":"cube"},"transform":{"translation":[0,1,0],"scale":[3,2,3]},"color":[200,200,200,255]},
+                {"id":3,"name":"lamp","transform":{"translation":[0,5,0],"rotation_degrees":[-90,0,0]},
+                 "light":{"shape":{"kind":"point"},"intensity":20,"range":8,"shadows":false}}]}}]});
+        std::fs::write(dir.join("project.json"), serde_json::to_vec(&p).unwrap()).unwrap();
+        let mut rt = Runtime::load(&dir.join("project.json"), &dir.join("state")).unwrap();
+        let batch: crysirror_scene::ServiceBatch = serde_json::from_value(json!({"world":[
+            {"op":"set_camera","camera":{"eye":[0,8,30],"target":[0,0,0],"up":[0,1,0],"fov_y_degrees":40,"near":0.1,"far":500}},
+            {"op":"set_environment","environment":{"sun":{"direction":[0.6,-1,0],"intensity":3,"shadows":false},"intensity":0.2,"bloom":0,
+                "ambient_occlusion":0,"temporal_aa":false,"tonemap":"none","shadow_distance":10,"show_sky":false}}
+        ]})).unwrap();
+        rt.host.engine.submit(rt.client_id("game").unwrap(), &batch).unwrap();
+        rt.tick(0, InputFrame::default()).unwrap();
+        let mut scene = rt.render_pbr().unwrap().unwrap();
+        let quality = crysirror_scene::view::RasterQuality { samples: 1, shadow_map_size: 1024, anisotropy: 1 };
+        scene.environment.raster_quality = Some(quality);
+        assert_eq!(scene.lights.len(), 1);
+
+        let run = |rt: &mut Runtime, lazy, local_first| {
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let mut renderer = crate::Renderer::new(gpu.clone(), format);
+            renderer.pbr = Some(PbrRenderer::new_with_shadow_policy(gpu.clone(), format, quality, lazy).unwrap());
+            let mut history = Vec::new();
+            let (w, h) = (crate::lights::SHADOW_ATLAS_WIDTH, crate::lights::SHADOW_ATLAS);
+            let mut pinned = None;
+            let mut total_rendered = 0;
+            let phases = if local_first {
+                [(false,false),(true,false),(false,false),(false,true),(false,true)]
+            } else {
+                [(false,false),(false,true),(false,true),(false,false),(true,false)]
+            };
+            for (i, (local, virtual_sun)) in phases.into_iter().enumerate() {
+                let mut next = scene.clone();
+                next.lights[0].shadows = local;
+                next.environment.sun.as_mut().unwrap().shadows = virtual_sun;
+                next.environment.virtual_shadows = virtual_sun.then_some(
+                    crysirror_scene::view::VirtualShadows { texel_size: 0.02, levels: 10 },
+                );
+                renderer.set_pbr_scene(Some(next)).unwrap();
+                let rgba = renderer.capture(&rt.host.scene, &mut rt.assets, rt.project.canvas, rt.project.background).unwrap();
+                let pbr = renderer.pbr().unwrap();
+                let atlas = &pbr.local_shadows;
+                assert_eq!(atlas.view.texture(), &atlas.texture);
+                assert_eq!(
+                    (atlas.texture.width(), atlas.texture.height()),
+                    if lazy && i == 0 { (1,1) } else { (w,h) },
+                );
+                if i >= 1 {
+                    let original = pinned.get_or_insert_with(|| atlas.texture.clone());
+                    assert_eq!(&atlas.texture, original);
+                }
+                assert_eq!(pbr.local_shadow_stats().1, usize::from(local));
+                let stats = pbr.vsm_stats();
+                if virtual_sun {
+                    assert!(stats.resident > 0 && stats.dropped == 0, "{stats:?}");
+                    if i > 0 && phases[i-1].1 {
+                        assert_eq!(stats.rendered, 0, "cached physical pages must survive");
+                        assert_eq!(stats.total_rendered, total_rendered);
+                        assert_eq!(history.last(), Some(&rgba));
+                    } else {
+                        // Offscreen capture can warm through more than one pass.
+                        // Its final pass may already reuse the newly drawn pages.
+                        assert!(stats.total_rendered > total_rendered, "{stats:?}");
+                    }
+                }
+                total_rendered = stats.total_rendered;
+                history.push(rgba);
+            }
+            history
+        };
+        for local_first in [true, false] {
+            let eager = run(&mut rt, false, local_first);
+            let lazy = run(&mut rt, true, local_first);
+            for (i, (a,b)) in eager.iter().zip(&lazy).enumerate() {
+                assert!(a == b, "image mismatch at phase {i}, local first {local_first}");
+            }
+            assert!(eager[0] != eager[1], "positive shadow sample must change the image");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native adapter with 4× MSAA; compare captures across the two policies"]
+    fn transient_raster_attachments_preserve_main_and_planar_resolves() {
+        use crysirror_core::service::InputFrame;
+        use crysirror_runtime::Runtime;
+        let reference = std::env::var_os("CRYSIRROR_RASTER_TEST_CAPTURES").map(std::path::PathBuf::from);
+        let gpu = Arc::new(pollster::block_on(Gpu::request(&wgpu::Instance::default(), None)).unwrap());
+        let supports_transient = gpu.adapter.get_info().transient_saves_memory == Some(true);
+        let transient = supports_transient && std::env::var_os("CRYSIRROR_WGPU_TRANSIENT_RASTER_TARGETS")
+            .as_deref() == Some(std::ffi::OsStr::new("1"));
+        let shot = |env: serde_json::Value, samples: u32| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            std::fs::create_dir_all(dir.join("assets")).unwrap();
+            let p = serde_json::json!({"schema":2,"name":"ssr","content_revision":"1","canvas":[160,90],"assets":"assets",
+                "clients":[{"name":"game","adapter":"crysirror-script-v1","game":"ssr","systems":{"entities":[
+                    {"id":1,"name":"mirror","geometry":{"kind":"cube"},"transform":{"translation":[0,-0.05,-10],"scale":[40,0.1,40]},
+                     "material":{"base_color_factor":[1,1,1,1],"alpha_mode":"blend","double_sided":true,"effect":{"kind":"planar_water","brightness":1.0,"exponent":1.0,"clamp":[0.0,1.0],"incidence":[0.98,0.98]}}},
+                    {"id":2,"name":"red","geometry":{"kind":"cube"},"transform":{"translation":[0,1,-6],"scale":[2,2,0.5]},
+                     "material":{"base_color_factor":[1,0,0,1],"unlit":true}}]}}]});
+            std::fs::write(dir.join("project.json"), serde_json::to_vec(&p).unwrap()).unwrap();
+            let mut rt = Runtime::load(&dir.join("project.json"), &dir.join("state")).unwrap();
+            let batch: crysirror_scene::ServiceBatch = serde_json::from_value(serde_json::json!({"world":[
+                {"op":"set_camera","camera":{"eye":[0,1,0],"target":[0,0.6,-10],"up":[0,1,0],"fov_y_degrees":60,"near":0.05,"far":200}},
+                {"op":"set_environment","environment":&env}]})).unwrap();
+            rt.host.engine.submit(rt.client_id("game").unwrap(), &batch).unwrap();
+            rt.tick(0, InputFrame::default()).unwrap();
+            let mut renderer = crate::Renderer::new(gpu.clone(), wgpu::TextureFormat::Rgba8UnormSrgb);
+            renderer.set_pbr_scene(Some(rt.render_pbr().unwrap().unwrap())).unwrap();
+            let rgba = renderer.capture(&rt.host.scene, &mut rt.assets, rt.project.canvas, rt.project.background).unwrap();
+            let pbr = renderer.pbr().unwrap();
+            // Unsupported original sample counts are not evidence about 4×.
+            assert_eq!(pbr.quality.samples, samples);
+            let t = pbr.targets.as_ref().unwrap();
+            let policy = |v: &wgpu::TextureView| v.texture().usage().contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT);
+            assert_eq!(policy(&t.msaa_depth), transient);
+            assert_eq!(t.msaa_color.as_ref().map(policy), (samples > 1).then_some(transient));
+            assert!(!policy(&t.resolved));
+            assert_eq!(t.planar_color.as_ref().map(policy), env.get("planar_reflection").map(|_| false));
+            rgba
+        };
+        for samples in [1, 4] {
+            let base = serde_json::json!({"sun":{"direction":[0.2,-1,0.3],"intensity":0,"shadows":false},"intensity":1,"bloom":0,
+                "ambient_occlusion":0,"temporal_aa":false,"tonemap":"none","raster_quality":{"samples":samples}});
+            let mut with = base.clone();
+            with["planar_reflection"] = serde_json::json!([0,1,0,0]);
+            let off = shot(base, samples);
+            let on = shot(with, samples);
+            let red = |p: [u8; 4]| p[0] > 128 && i32::from(p[0]) > i32::from(p[1]) + 75 && i32::from(p[0]) > i32::from(p[2]) + 75;
+            let n = (51..85).flat_map(|y| (25..135).map(move |x| (x,y)))
+                .filter(|(x,y)| red(on.get_pixel(*x,*y).0) && !red(off.get_pixel(*x,*y).0)).count();
+            assert!(n > 15, "planar receiver has only {n} newly reflected red pixels");
+            if let Some(dir) = &reference {
+                off.save(dir.join(format!("{samples}-main.png"))).unwrap();
+                on.save(dir.join(format!("{samples}-planar.png"))).unwrap();
+            }
+        }
+        eprintln!("adapter transient_saves_memory={supports_transient}, enabled={transient}");
+    }
+
+    #[test]
     fn sh9_of_constant_environment_gives_pi_times_radiance() {
         // Irradiance of a uniform radiance L is pi * L for every normal.
         let px = vec![[2.0f32, 1.0, 0.5]; 64 * 32];
@@ -7199,5 +7639,7 @@ fn fog_model(f: &crysirror_scene::view::Fog) -> f32 {
         crysirror_scene::view::FogModel::Gaussian => 1.,
         crysirror_scene::view::FogModel::GaussianViewDepth => 3.,
         crysirror_scene::view::FogModel::Smoothstep => 2.,
+        crysirror_scene::view::FogModel::LinearViewDepth => 4.,
+        crysirror_scene::view::FogModel::ExponentialViewDepth => 5.,
     }
 }

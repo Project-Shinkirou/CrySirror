@@ -31,7 +31,7 @@ struct Engine {
     configuration: &'static [abi::ConfigField],
 }
 
-const ENGINES: [Engine; 33] = [
+const ENGINES: [Engine; 34] = [
     Engine {
         upstream: "QLIE",
         family: "qlie",
@@ -229,6 +229,12 @@ const ENGINES: [Engine; 33] = [
         family: "naughty-dog",
         plugin: "crysirror-naughty-dog",
         configuration: THREE_D_CONFIGURATION,
+    },
+    Engine {
+        upstream: "YU-RIS",
+        family: "yu-ris",
+        plugin: "crysirror-yu-ris",
+        configuration: COMMON_CONFIGURATION,
     },
 ];
 
@@ -724,6 +730,7 @@ static APIS: [abi::CoreApi; ENGINES.len()] = [
     api::<30>(),
     api::<31>(),
     api::<32>(),
+    api::<33>(),
 ];
 static PACKAGE_API: abi::CoreApi = api::<PACKAGE_INDEX>();
 
@@ -873,6 +880,19 @@ fn detect_plan(
     })
 }
 
+// Launch plans preserve the specific script dialect or disc title. Keep
+// those details for the runtime and share one ABI entry per engine family.
+fn engine_family_name(engine: &str) -> &str {
+    match engine {
+        "YU-RIS (compiled ysbin)"
+        | "YU-RIS (2003 ysbin, script version 119)"
+        | "YU-RIS / ERIS (loose source)"
+        | "YU-RIS (standalone loose YST)" => "YU-RIS",
+        "Naughty Dog (Uncharted)" | "Naughty Dog (Uncharted 3)" => "Naughty Dog (Uncharted 2)",
+        _ => engine,
+    }
+}
+
 fn detect<const INDEX: usize>(
     path: &Path,
     nls: Option<&str>,
@@ -881,7 +901,7 @@ fn detect<const INDEX: usize>(
     let engine = detect_plan(path, nls, probe)?.engine;
     let detected = ENGINES
         .iter()
-        .position(|entry| entry.upstream == engine)
+        .position(|entry| entry.upstream == engine_family_name(engine))
         .ok_or_else(|| {
             Failure::new(
                 abi::UNSUPPORTED,
@@ -1293,6 +1313,20 @@ unsafe extern "C" fn resolve_v1<const INDEX: usize>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn yuris_dialects_share_a_single_session_entry() {
+        for name in [
+            "YU-RIS (compiled ysbin)",
+            "YU-RIS (2003 ysbin, script version 119)",
+            "YU-RIS / ERIS (loose source)",
+            "YU-RIS (standalone loose YST)",
+        ] {
+            let entry = ENGINES.iter().find(|e| e.upstream == engine_family_name(name)).unwrap();
+            assert_eq!(entry.plugin, "crysirror-yu-ris");
+        }
+        assert_eq!(engine_family_name("YU-RIS (unknown)"), "YU-RIS (unknown)");
+    }
+
     fn describe_test_core(table: *const abi::CoreApi) -> abi::Descriptor {
         let api = unsafe { table.as_ref() }.expect("non-null core");
         api.validate().unwrap();
@@ -1637,8 +1671,49 @@ mod tests {
         );
     }
 
+    fn yst_fixture(root: &Path) -> std::path::PathBuf {
+        let yst = root.join("yst");
+        std::fs::create_dir_all(yst.join("config")).unwrap();
+        std::fs::create_dir_all(yst.join("script")).unwrap();
+        std::fs::write(
+            yst.join("config/projectconfig.txt"),
+            b"SYSTEMMODE[RX=640 RY=480]\nSYSTEMMODE[SOUND=1]",
+        )
+        .unwrap();
+        std::fs::write(yst.join("script/system.yst"), b"#SYSTEM_START\nEND[]").unwrap();
+        yst
+    }
+
     #[test]
-    fn package_selects_cocos2d_and_tyrano_installations() {
+    #[ignore = "requires a desktop graphics adapter"]
+    fn standalone_yst_opens_a_null_audio_session() {
+        unsafe extern "C" fn active(_: *mut std::ffi::c_void, _: u64) -> u32 {
+            0
+        }
+        let root = tempfile::tempdir().unwrap();
+        let game = yst_fixture(root.path());
+        let index = detect::<PACKAGE_INDEX>(&game, None, false).unwrap();
+        assert_eq!(ENGINES[index].plugin, "crysirror-yu-ris");
+        let services = Session::services(
+            1,
+            abi::CancellationService {
+                context: ptr::null_mut(),
+                is_cancelled: Some(active),
+            },
+            None,
+        );
+        let options = session::Options {
+            null_audio: true,
+            state_base: Some(root.path().join("state")),
+            ..Default::default()
+        };
+        let (session, surface) = Session::start(services, game, options).unwrap();
+        session.stop().unwrap();
+        surface.validate().unwrap();
+    }
+
+    #[test]
+    fn package_selects_cocos2d_tyrano_and_yst_installations() {
         let mut table = ptr::null();
         assert_eq!(
             unsafe { crysirror_query(abi::ABI_VERSION, &mut table) },
@@ -1671,7 +1746,9 @@ mod tests {
             b"tyrano.plugin.kag.tag.s = {};\n",
         )
         .unwrap();
+        let yst = yst_fixture(root.path());
         for (folder, plugin) in [
+            (yst, "crysirror-yu-ris"),
             (cocos, "crysirror-cocos2d-x"),
             (tyrano, "crysirror-tyranoscript"),
         ] {

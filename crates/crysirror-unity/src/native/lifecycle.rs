@@ -45,7 +45,7 @@ pub(crate) struct Schedule {
 impl Default for Schedule {
     fn default() -> Self {
         Self {
-            pending: Pending { restores: Vec::new(), draining: false },
+            pending: Pending::default(),
             coroutines: Vec::new(),
             next_coroutine: 1,
             invokes: Vec::new(),
@@ -62,12 +62,27 @@ pub(crate) fn send(engine: &Engine, vm: &mut Runtime, id: i32, name: &str) -> R<
         (o.wrapper.object(), o.ty.clone())
     };
     let Some(method) = engine.message(vm, &ty, name)? else { return Ok(None) };
-    guarded_with(
+    let _update = super::bind::core::modern_object_immediate::callback_scope(engine, name);
+    let _native_message_phase =
+        super::bind::core::modern_component_messages::callback_phase(engine, name);
+    static TRACE_SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let began = TRACE_SLOW.get_or_init(|| std::env::var_os("CRYSIRROR_UNITY_TRANSITION_REPORT")
+        .is_some_and(|flag| flag == "1")).then(std::time::Instant::now);
+    let result = guarded_with(
         engine,
         vm,
         |vm| format!("{}.{name}", vm.type_name(&ty).unwrap_or_default()),
         |vm| vm.invoke(method, &[Value::Object(wrapper)]),
-    )
+    );
+    if let Some(began) = began {
+        let elapsed = began.elapsed();
+        if elapsed.as_millis() >= 50 {
+            let frame = engine.clock.try_lock().ok().map(|c| c.frame);
+            eprintln!("Unity callback frame={frame:?} id={id} method={}.{name} elapsed_ms={}",
+                vm.type_name(&ty).unwrap_or_default(), elapsed.as_millis());
+        }
+    }
+    result
 }
 
 pub(crate) fn guarded(
@@ -125,7 +140,7 @@ fn set_script(engine: &Engine, id: i32, f: impl FnOnce(&mut super::world::Script
 pub(crate) fn register_script_order(engine: &Engine, vm: &mut Runtime, ty: &TypeHandle, project: i32) -> R<()> {
     use crysirror_dotnet::clr::metadata::{decode_attribute_fixed, AttributeType, AttributeValueData, Constant};
     if project != 0 {
-        { let mut w = engine.world()?; w.script_execution_order.insert(ty.clone(), project); w.membership += 1; }
+        { let mut w = engine.world()?; w.script_execution_order.insert(ty.clone(), project); w.membership += 1; w.script_generation += 1; }
         return Ok(());
     }
     if engine.world()?.script_execution_order.contains_key(ty) { return Ok(()); }
@@ -146,14 +161,14 @@ pub(crate) fn register_script_order(engine: &Engine, vm: &mut Runtime, ty: &Type
         let Some(base) = asm.type_def(current.token)?.extends else { break };
         current = vm.resolve_type(current.assembly, base, &current.generic_args, &[])?;
     }
-    { let mut w = engine.world()?; w.script_execution_order.insert(ty.clone(), order); w.membership += 1; }
+    { let mut w = engine.world()?; w.script_execution_order.insert(ty.clone(), order); w.membership += 1; w.script_generation += 1; }
     Ok(())
 }
 
 fn order_callbacks(w: &super::world::World, ids: &mut [i32], awake: bool) {
     // KKS 2019.4 AwakeFromLoadQueue comparator RVA 0x9008d0 uses a signed
     // descending instance ID for ties. Update lists keep registration order.
-    ids.sort_by_key(|&id| {
+    ids.sort_by_cached_key(|&id| {
         let order = w.objects.get(&id).and_then(|o| w.script_execution_order.get(&o.ty)).copied().unwrap_or_default();
         (order, std::cmp::Reverse(if awake { id } else { 0 }))
     });
@@ -235,15 +250,22 @@ pub(crate) fn refresh(engine: &Engine, vm: &mut Runtime, ids: &[i32]) -> R<()> {
     Ok(())
 }
 
-fn all_scripts(engine: &Engine) -> R<Vec<i32>> {
-    let w = engine.world()?;
-    let mut ids: Vec<_> = w.order
-        .iter()
-        .copied()
-        .filter(|id| matches!(w.objects.get(id).map(|o| &o.kind), Some(Kind::Script(s)) if s.go.is_some()))
-        .collect();
-    order_callbacks(&w, &mut ids, false);
-    Ok(ids)
+pub(crate) fn all_scripts(engine: &Engine) -> R<Vec<i32>> {
+    Ok(ordered_scripts(&*engine.world()?))
+}
+
+fn ordered_scripts(w: &super::world::World) -> Vec<i32> {
+    let mut cache = w.callback_order.borrow_mut();
+    if cache.0 != w.script_generation {
+        let mut ids: Vec<_> = w.order.iter().copied()
+            .filter(|id| matches!(w.objects.get(id).map(|o| &o.kind), Some(Kind::Script(s)) if s.go.is_some()))
+            .collect();
+        order_callbacks(w, &mut ids, false);
+        *cache = (w.script_generation, ids);
+    }
+    // Reentrant callbacks may add or destroy components. Snapshot the IDs
+    // only, then check enablement and hierarchy at actual delivery.
+    cache.1.clone()
 }
 
 fn runnable(engine: &Engine, id: i32) -> R<bool> {
@@ -269,8 +291,11 @@ fn pending_starts(w: &super::world::World) -> Vec<i32> {
     ids
 }
 
+mod legacy_start;
+
 /// Start for scripts that became enabled since the last call.
 pub(crate) fn run_starts(engine: &Engine, vm: &mut Runtime) -> R<()> {
+    let legacy = legacy_start::enabled(engine, vm);
     // Scripts on inactive objects keep their pending Start until activated;
     // repeat only while Start calls enable further scripts.
     loop {
@@ -286,16 +311,32 @@ pub(crate) fn run_starts(engine: &Engine, vm: &mut Runtime) -> R<()> {
                 continue;
             }
             set_script(engine, id, |s| s.started = true)?;
-            let result = send(engine, vm, id, "Start")?;
-            // An IEnumerator Start runs as a coroutine.
-            if let Some(Value::Object(e)) = result {
-                start_coroutine(engine, vm, id, e)?;
+            let begin = |vm: &mut Runtime, name: &str| -> R<()> {
+                if let Some(Value::Object(result)) = send(engine, vm, id, name)? {
+                    let enumerator = if legacy {
+                        legacy_start::enumerator(engine, vm, result)?
+                    } else {
+                        Some(result)
+                    };
+                    if let Some(iter) = enumerator {
+                        start_coroutine(engine, vm, id, iter)?;
+                    }
+                }
+                Ok(())
+            };
+            if legacy {
+                begin(vm, "Main")?;
+                if !runnable(engine, id)? {
+                    continue;
+                }
             }
+            begin(vm, "Start")?;
         }
     }
 }
 
 pub(crate) fn broadcast(engine: &Engine, vm: &mut Runtime, name: &str) -> R<()> {
+    let _update = super::bind::core::modern_object_immediate::update_scope(engine, name);
     for id in receivers(engine, vm, name)? {
         if receives(engine, id)? {
             send(engine, vm, id, name)?;
@@ -308,7 +349,7 @@ pub(crate) fn broadcast(engine: &Engine, vm: &mut Runtime, name: &str) -> R<()> 
 pub(crate) fn receivers(engine: &Engine, vm: &mut Runtime, name: &str) -> R<Vec<i32>> {
     // Only classes that declare the message take part; the per-call state
     // check (`receives`) still observes changes made by earlier receivers.
-    let membership = engine.world()?.membership;
+    let membership = engine.world()?.script_generation;
     let cached = engine
         .broadcast_cache
         .lock()
@@ -598,41 +639,116 @@ pub(crate) fn run_invokes(engine: &Engine, vm: &mut Runtime) -> R<()> {
     Ok(())
 }
 
-/// Destroy an object now: OnDisable/OnDestroy for affected scripts, then
-/// removal of the whole hierarchy of a GameObject.
+fn destroy_script(engine: &Engine, vm: &mut Runtime, s: i32) -> R<()> {
+    let Some((_, _, awoken, enable_called)) = script_state(engine, s)? else { return Ok(()) };
+    set_script(engine, s, |x| x.destroying = true)?;
+    if enable_called {
+        set_script(engine, s, |x| x.enable_called = false)?;
+        send(engine, vm, s, "OnDisable")?;
+    }
+    if awoken {
+        send(engine, vm, s, "OnDestroy")?;
+    }
+    stop_coroutines(engine, s, None)?;
+    engine.schedule()?.invokes.retain(|i| i.owner != s);
+    Ok(())
+}
+
+/// 6.7's explicit GO destruction first deactivates the subtree, then sets
+/// bit 4 on each individual GO immediately before its component callbacks,
+/// then visits its *current* children. Reading the children after callbacks
+/// is important: a still-unmarked child can accept a clone from its parent's
+/// OnDestroy; that clone is owned by the hierarchy still being destroyed.
+fn explicit_targets607(engine: &Engine, vm: &mut Runtime, id: i32) -> R<Vec<i32>> {
+    use super::world::Destruction607;
+    super::bind::core::set_active(engine, vm, id, false)?;
+    let mut stack = vec![id];
+    let mut visited = std::collections::HashSet::new();
+    let mut nodes = Vec::new();
+    let mut targets = Vec::new();
+    while let Some(go) = stack.pop() {
+        if !visited.insert(go) {
+            continue;
+        }
+        let scripts = {
+            let mut w = engine.world()?;
+            let Ok(g) = w.go(go) else { continue };
+            let scripts = g.components.iter().copied().filter(|c| {
+                matches!(w.objects.get(c).map(|o| &o.kind), Some(Kind::Script(s)) if s.go == Some(go))
+            }).collect::<Vec<_>>();
+            w.destruction607.insert(go, Destruction607::Mark);
+            scripts
+        };
+        nodes.push(go);
+        for s in scripts {
+            destroy_script(engine, vm, s)?;
+        }
+        let w = engine.world()?;
+        let Ok(g) = w.go(go) else { continue };
+        targets.extend_from_slice(&g.components);
+        if let Ok(t) = w.transform_of(go).and_then(|tr| w.tr(tr)) {
+            stack.extend(t.children.iter().rev().filter_map(|&c| w.tr(c).ok().map(|t| t.go)));
+        }
+    }
+    targets.extend(nodes);
+    Ok(targets)
+}
+
+pub(in crate::native) fn destroy_explicit(engine: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
+    release_hierarchy(engine, vm, id, true)
+}
+
+/// Generic unload/quit use the legacy traversal. They are not evidence for
+/// the separate 6.7 GameObject flag during those callbacks.
 pub(crate) fn destroy_now(engine: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
-    let (targets, scripts) = {
+    release_hierarchy(engine, vm, id, false)
+}
+
+fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool) -> R<()> {
+    use super::bind::core::modern_destruction607;
+    use super::world::Destruction607;
+    let active = modern_destruction607::active(vm, engine);
+    let exact_tree = {
         let w = engine.world()?;
         let Ok(o) = w.obj(id) else { return Ok(()) };
-        match &o.kind {
-            Kind::GameObject(_) => {
-                let gos = w.hierarchy(id);
-                let mut all = Vec::new();
-                for &g in &gos {
-                    all.extend(w.go(g)?.components.iter().copied());
-                }
-                all.extend(gos.iter().copied());
-                drop(w);
-                (all, scripts_of(engine, &gos)?)
-            }
-            Kind::Transform(_) => return Err(host("Destroying the transform component is not allowed")),
-            Kind::Script(_) => (vec![id], vec![id]),
-            _ => (vec![id], vec![]),
+        if w.destruction607.get(&id) == Some(&Destruction607::Mark) {
+            return Ok(());
         }
+        active && explicit && matches!(&o.kind, Kind::GameObject(g)
+            if w.scene(g.scene).is_some_and(|s| s.loaded))
     };
-    for &s in &scripts {
-        let Some((_, _, awoken, enable_called)) = script_state(engine, s)? else { continue };
-        set_script(engine, s, |x| x.destroying = true)?;
-        if enable_called {
-            set_script(engine, s, |x| x.enable_called = false)?;
-            send(engine, vm, s, "OnDisable")?;
+    let targets = if exact_tree {
+        engine.world()?.retire_legacy_views(id);
+        explicit_targets607(engine, vm, id)?
+    } else {
+        let (targets, scripts) = {
+            let mut w = engine.world()?;
+            let Ok(o) = w.obj(id) else { return Ok(()) };
+            match &o.kind {
+                Kind::GameObject(_) => {
+                    let gos = w.hierarchy(id);
+                    let mut all = Vec::new();
+                    for &g in &gos {
+                        all.extend(w.go(g)?.components.iter().copied());
+                        if active {
+                            w.destruction607.entry(g).or_insert(Destruction607::Unverified);
+                        }
+                    }
+                    all.extend(gos.iter().copied());
+                    drop(w);
+                    (all, scripts_of(engine, &gos)?)
+                }
+                Kind::Transform(_) => return Err(host("Destroying the transform component is not allowed")),
+                Kind::Script(_) => (vec![id], vec![id]),
+                _ => (vec![id], vec![]),
+            }
+        };
+        engine.world()?.retire_legacy_views(id);
+        for s in scripts {
+            destroy_script(engine, vm, s)?;
         }
-        if awoken {
-            send(engine, vm, s, "OnDestroy")?;
-        }
-        stop_coroutines(engine, s, None)?;
-        engine.schedule()?.invokes.retain(|i| i.owner != s);
-    }
+        targets
+    };
     let mut w = engine.world()?;
     // Detach the root from its parent or scene.
     if let Ok(o) = w.obj(id) {
@@ -671,10 +787,16 @@ pub(crate) fn destroy_now(engine: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
             engine.gfx()?.sprites.remove(vm, t)?;
             engine.gfx()?.registered_atlases.retain(|&a|a!=t);
             engine.gfx()?.pages.remove(vm, t)?;
+            engine.gfx()?.forget_asset(t, o.class);
             match o.class {
-                152 | 171 | super::bind::material::CLASS_TEXTURE_2D | super::bind::material::volume::CLASS | super::bind::rendertexture::CLASS_RENDER_TEXTURE | super::bind::rendertexture::CLASS_CUSTOM_RENDER_TEXTURE => engine.gfx()?.forget_texture(t),
+                super::bind::camera::CLASS_CAMERA if super::bind::camera::sorting_2017::active(engine) => {
+                    super::bind::commandbuffer::remove_sky_camera_2017(engine, t)?;
+                    let mut gfx = engine.gfx()?;
+                    gfx.cameras.sort_2017.remove(t);
+                    gfx.cameras.culling_2017.remove(t);
+                }
                 super::bind::sprite_shape::CLASS => {engine.gfx()?.shapes.remove(&t);}
-                super::bind::mesh::CLASS_MESH => engine.gfx()?.forget_mesh(t),
+                198 => super::bind::particles::forget(engine, t)?,
                 240 | 241 => { engine.audio()?.forget_mixer(t); }
                 super::bind::audio::CLASS_AUDIO_CLIP => { engine.audio()?.forget_clip(t); }
                 super::bind::audio::CLASS_AUDIO_SOURCE => { engine.audio()?.voices.remove(&t); }
@@ -696,7 +818,7 @@ pub(crate) fn run_destroys(engine: &Engine, vm: &mut Runtime) -> R<()> {
         due
     };
     for id in due {
-        destroy_now(engine, vm, id)?;
+        destroy_explicit(engine, vm, id)?;
     }
     Ok(())
 }
@@ -704,8 +826,22 @@ pub(crate) fn run_destroys(engine: &Engine, vm: &mut Runtime) -> R<()> {
 /// `Canvas.SendWillRenderCanvases`: the UI layout and graphic rebuild pass.
 pub(crate) fn will_render_canvases(engine: &Engine, vm: &mut Runtime) -> R<()> {
     super::bind::text::notify_rebuilt(engine, vm)?;
+    // These original engines have immediate-mode GUI, not Canvas/uGUI.
+    // Do not turn a missing modern Canvas module into a silent fallback.
+    if crate::player_objects::original_unity3_engine(vm, &engine.unity_version)
+        .is_some_and(|id| vm.find_type(id, "UnityEngine.Canvas").is_err())
+    {
+        return Ok(());
+    }
     super::bind::ui::drive_root_canvases(engine, vm)?;
-    let ty = engine.managed_type(vm, "UnityEngine.Canvas")?;
+    // No loaded Canvas is a valid standalone configuration if and only if
+    // the actual world has no Canvas components. Preserve loaded static events.
+    let Some(ty) = engine.managed_type_if_loaded(vm, "UnityEngine.Canvas")? else {
+        if !engine.world()?.component_ids(super::bind::ui::CLASS_CANVAS).is_empty() {
+            return Err(host("Canvas components require loaded UnityEngine.Canvas"));
+        }
+        return super::bind::ui::refresh_canvas_depths(engine);
+    };
     let method = {
         let asm = vm.assembly(ty.assembly)?;
         let def = asm.type_def(ty.token)?;
@@ -732,13 +868,15 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
         return Ok(());
     }
     run_starts(engine, vm)?;
+    super::bind::legacy_network::frame(engine, vm)?;
     super::clock::fixed_updates(engine, || {
         super::bind::runtime::native_events::phase(engine, vm, 2)?;
         broadcast(engine, vm, "FixedUpdate")?;
         super::bind::animation::fixed_frame(engine, vm)?;
         super::bind::physics::body::fixed(engine, vm)?;
         super::bind::physics2d::fixed(engine)?;
-        run_coroutines(engine, vm, CoroutinePhase::Fixed)
+        run_coroutines(engine, vm, CoroutinePhase::Fixed)?;
+        super::bind::runtime::native_events::legacy_end_phase(engine, vm, 8)
     })?;
     super::bind::runtime::native_events::phase(engine, vm, 1)?;
     broadcast(engine, vm, "Update")?;
@@ -754,6 +892,7 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
     super::bind::animation::frame(engine, vm)?;
     super::bind::animation::stream::frame(engine, vm)?;
     broadcast(engine, vm, "LateUpdate")?;
+    super::bind::runtime::native_events::legacy_end_phase(engine, vm, 16)?;
     super::bind::cloth::frame(engine, vm)?;
     super::bind::runtime::native_events::phase(engine, vm, 4)?;
     will_render_canvases(engine, vm)?;
@@ -795,7 +934,35 @@ pub(crate) fn coroutine_report(engine: &Engine, vm: &mut Runtime) -> R<()> {
             let w = engine.world()?;
             w.owner(owner).ok().map(|g| w.path(g)).unwrap_or_default()
         };
-        out.push_str(&format!("#{id} {who} {ty} {wait}\n"));
+        // Read compiler-generated resume labels directly. Diagnostics must
+        // not invoke guest code, advance a wait or expose user field contents.
+        let mut label = String::new();
+        let mut current = en;
+        // IEnumerator wrappers (including Rx) often remain on the same
+        // yield while the underlying state machine advances. Follow only
+        // direct enumerator fields and bound the walk even for cycles.
+        for _ in 0..4 {
+            let Ok(crysirror_dotnet::clr::value::ObjectData::Instance { fields, .. }) =
+                vm.heap.get(current) else { break };
+            let mut nested = None;
+            for (field, value) in fields.iter() {
+                let Some(name) = vm.assembly(field.assembly).ok()
+                    .and_then(|a| a.field(field.token).ok()).map(|f| f.name.as_str())
+                else { continue };
+                match (name, value) {
+                    ("$PC" | "<>1__state", Value::I32(n)) => label.push_str(&format!(" state={n}")),
+                    ("enumerator" | "_enumerator", Value::Object(o)) => nested = Some(*o),
+                    _ => {}
+                }
+            }
+            let Some(next) = nested.filter(|&o| o != current && o != en) else { break };
+            let Ok(crysirror_dotnet::clr::value::ObjectData::Instance { ty, .. }) =
+                vm.heap.get(next) else { break };
+            let Ok(name) = vm.type_name(ty) else { break };
+            label.push_str(&format!(" inner={name}"));
+            current = next;
+        }
+        out.push_str(&format!("#{id} {who} {ty} {wait}{label}\n"));
     }
     let _ = std::fs::write(path, out);
     Ok(())
@@ -848,11 +1015,26 @@ fn registered_components_and_pending_starts_follow_live_world() -> anyhow::Resul
         world.pending_starts.insert(id);
     }
     assert_eq!(pending_starts(&world), [25, -6]);
+    assert_eq!(ordered_scripts(&world), [25, -6]);
+    let generation = world.script_generation;
+    world.forget(&mut vm, -4)?;
+    assert_eq!(world.script_generation, generation);
+    assert_eq!(ordered_scripts(&world), [25, -6]);
     world.go_mut(1)?.active_self = false;
     assert!(pending_starts(&world).is_empty());
     world.go_mut(1)?.active_self = true;
     world.forget(&mut vm, 25)?;
     assert_eq!(pending_starts(&world), [-6]);
+    assert_eq!(ordered_scripts(&world), [-6]);
     assert!(!world.pending_starts.contains(&25));
+    assert!(world.ordered_colliders().is_empty());
+    for (id, class) in [(29, 65), (-10, 136), (8, 135)] {
+        add(&mut world, &mut vm, id, class, "UnityEngine.Component", Kind::Component(Component {
+            go: 1, enabled: true, file: None, fields: Default::default(),
+        }))?;
+    }
+    assert_eq!(world.ordered_colliders(), [29, -10, 8]);
+    world.forget(&mut vm, -10)?;
+    assert_eq!(world.ordered_colliders(), [29, 8]);
     Ok(())
 }

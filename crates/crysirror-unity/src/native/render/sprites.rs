@@ -17,6 +17,8 @@ use crysirror_dotnet::clr::Runtime;
 use crysirror_scene::projected_mesh::Part;
 use glam::{Vec2, Vec3, Vec4};
 
+use crate::native::bind::sprite_data::{modern_flip, modern_sort_point};
+
 const CLASS_MESH_RENDERER: i32 = 23;
 const CLASS_TEXT_MESH: i32 = 102;
 const CLASS_SPRITE_RENDERER: i32 = 212;
@@ -51,6 +53,8 @@ enum ItemKind {
         go: i32,
         tr: i32,
     },
+    /// A SpriteRendererGroup row (index into the group).
+    Group(usize),
 }
 
 struct SortedItem {
@@ -58,6 +62,7 @@ struct SortedItem {
     sorting_layer: i32,
     sorting_order: i32,
     depth: f32,
+    sort_center: bool,
     kind: ItemKind,
 }
 
@@ -76,7 +81,12 @@ fn new_part() -> Part {
 }
 
 pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<Group>) -> R<()> {
+    crate::native::bind::sprite_shape::refresh(e, vm)?;
+    let mut visible = std::collections::HashSet::new();
     let cameras = camera::cameras(e)?;
+    let native_sort_points = modern_sort_point::supported(e, vm);
+    let native_flips = modern_flip::supported(e, vm);
+    let mut sort_centers = std::collections::HashMap::<i32, Vec3>::new();
     for (cam_idx, cam) in cameras.into_iter().enumerate() {
         let (cam_fields, _) = props::component_fields(e, cam)?;
         if !super::screen_camera(&cam_fields) {
@@ -89,6 +99,13 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
         let culling_mask = super::static_world::mask_value(&cam_fields, "m_CullingMask");
         let near = cam_fields.float("near clip plane").unwrap_or(0.3) as f32;
         let far = cam_fields.float("far clip plane").unwrap_or(1000.0) as f32;
+        let sort_centers_for_view = native_sort_points
+            && cam_fields.bool("orthographic").unwrap_or(false)
+            && matches!(
+                props::num(props::field(&cam_fields, "crysirror.transparencySortMode"))
+                    .unwrap_or(0.) as i32,
+                0 | 2
+            );
         let clip: Clip = [
             view.pixel[0],
             view.pixel[1],
@@ -102,7 +119,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
             for &rid in w.component_ids(CLASS_SPRITE_RENDERER).iter().chain(w.component_ids(crate::native::bind::sprite_shape::CLASS)) {
                 let Some(o) = w.objects.get(&rid) else { continue };
                 let Kind::Component(c) = &o.kind else { continue };
-                if !c.enabled || !w.active_in_hierarchy(c.go) {
+                if !c.enabled || c.fields.bool("m_ForceRenderingOff")==Some(true) || !w.active_in_hierarchy(c.go) {
                     continue;
                 }
                 let Ok(go) = w.go(c.go) else { continue };
@@ -121,6 +138,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                     sorting_order,
                     depth,
                     path: sorting::path(e,&w,tr,view.world_to_camera,sorting::Key(sorting_layer,sorting_order,depth,rid))?,
+                    sort_center: sort_centers_for_view && modern_sort_point::uses_center(o.class, &c.fields),
                     kind: ItemKind::Sprite {
                         renderer: rid,
                         go: c.go,
@@ -160,6 +178,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                     sorting_order,
                     depth,
                     path: sorting::path(e,&w,tr,view.world_to_camera,sorting::Key(sorting_layer,sorting_order,depth,tid))?,
+                    sort_center: false,
                     kind: ItemKind::TextMesh {
                         text_mesh: tid,
                         mesh_renderer: mesh_renderer.map(|(id, _)| id),
@@ -168,6 +187,53 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                     },
                 });
             }
+        }
+
+        if sort_centers_for_view {
+            for item in &mut items {
+                let ItemKind::Sprite { renderer, .. } = &item.kind else { continue };
+                if !item.sort_center || item.path.len() != 1 {
+                    continue;
+                }
+                // Center and pivot alter only sort depth. Read the shared
+                // bounds once across this frame's cameras. Keep clipping and
+                // the enclosing SortingGroup priority on their old routes.
+                let center = if let Some(center) = sort_centers.get(renderer) {
+                    *center
+                } else {
+                    let center = renderer::world_bounds(e, vm, *renderer)?.0;
+                    sort_centers.insert(*renderer, center);
+                    center
+                };
+                let depth = -(view.world_to_camera * center.extend(1.0)).z;
+                if depth.is_finite() {
+                    item.depth = depth;
+                    item.path[0].2 = depth;
+                }
+            }
+        }
+
+        let group = e.gfx()?.sprites.group.clone();
+        for (index, row) in group.iter().enumerate() {
+            if !super::static_world::layer_matches(culling_mask, row.layer) {
+                continue;
+            }
+            let depth = -(view.world_to_camera * row.matrix.w_axis).z;
+            if depth < near - 1e-3 || depth > far + 1e-3 {
+                continue;
+            }
+            let mut keys = managed::Fields::default();
+            props::set_field(&mut keys, "m_SortingLayerID", managed::Value::Int(i64::from(row.sorting_layer)));
+            props::set_field(&mut keys, "m_SortingOrder", managed::Value::Int(i64::from(row.sorting_order)));
+            let (sorting_layer, sorting_order) = misc_core::sorting_key(e, &keys);
+            items.push(SortedItem {
+                sorting_layer,
+                sorting_order,
+                depth,
+                path: vec![sorting::Key(sorting_layer, sorting_order, depth, i32::MIN + index as i32)],
+                sort_center: false,
+                kind: ItemKind::Group(index),
+            });
         }
 
         if items.is_empty() {
@@ -195,7 +261,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                                     Corner{p:Vec2::new(sp.x,sp.y),uv:m.uv[0][i].truncate().truncate(),color:Vec4::ONE}
                                 }),Some(clip));
                             }
-                            if !part.indices.is_empty(){parts.push(DrawPart{texture:*texture,part,label:draw_report().is_some().then(||format!("SpriteShape {rid}"))});}
+                            if !part.indices.is_empty(){visible.insert(rid);parts.push(DrawPart{texture:*texture,part,label:draw_report().is_some().then(||format!("SpriteShape {rid}"))});}
                         }
                         continue;
                     }
@@ -239,7 +305,12 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                     let flip_y = props::get_num(e, rid, "m_FlipY", 0.0)? != 0.0;
                     let (u0, u1) = if flip_x { (uv.z, uv.x) } else { (uv.x, uv.z) };
                     let (v0, v1) = if flip_y { (uv.w, uv.y) } else { (uv.y, uv.w) };
-                    let matrix = e.world()?.world_matrix(tr)?;
+                    let mut matrix = e.world()?.world_matrix(tr)?;
+                    // Mesh-backed Simple sprites already reflect their
+                    // vertices below. The default quad needs the same
+                    // effect about the pivot, in addition to reversing UV.
+                    let (x0, x1) = modern_flip::reflect_range(x0, x1, native_flips && mode == 0 && flip_x);
+                    let (y0, y1) = modern_flip::reflect_range(y0, y1, native_flips && mode == 0 && flip_y);
                     let local = [
                         (Vec3::new(x0, y0, 0.0), Vec2::new(u0, v0)),
                         (Vec3::new(x1, y0, 0.0), Vec2::new(u1, v0)),
@@ -247,9 +318,13 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                         (Vec3::new(x0, y1, 0.0), Vec2::new(u0, v1)),
                     ];
                     let snap = e.gfx()?.sprites.snap;
+                    let retail_2019 = e.unity_version == "2019.4.9f1";
+                    if retail_2019 {
+                        crate::native::bind::sprite_data::snap_translation_2019(&mut matrix, snap);
+                    }
                     let project = |lp: Vec3, luv: Vec2, color| {
                         let mut world = matrix.transform_point3(lp);
-                        if snap > 0.0 && snap.is_finite() {
+                        if !retail_2019 && snap > 0.0 && snap.is_finite() {
                             world.x = (world.x / snap).round() * snap;
                             world.y = (world.y / snap).round() * snap;
                         }
@@ -285,11 +360,50 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                                 w.path(go), item.sorting_layer, item.sorting_order, item.depth, color.to_array()
                             ))
                         }).flatten();
+                        visible.insert(rid);
                         parts.push(DrawPart {
                             texture: s.texture,
                             part,
                             label,
                         });
+                    }
+                }
+                ItemKind::Group(index) => {
+                    let row = &group[index];
+                    let s = material::sprite(e, vm, row.sprite)?;
+                    if s.rect[2] <= 0.0 || s.rect[3] <= 0.0 || s.ppu <= 0.0 {
+                        continue;
+                    }
+                    let mut color = Vec4::from_array(row.color);
+                    if row.material != 0 && e.world()?.objects.contains_key(&row.material) {
+                        if let Some(tint) = material::material(e, vm, row.material)?.colors.get("_Color").copied() {
+                            color *= tint;
+                        }
+                    }
+                    if color.w <= 0.0 {
+                        continue;
+                    }
+                    let (w_full, h_full) = (s.rect[2] / s.ppu, s.rect[3] / s.ppu);
+                    let (x0, y0) = (-s.pivot.x * w_full, -s.pivot.y * h_full);
+                    let uv = material::sprite_uv(e, &s, false)?;
+                    let corners = [
+                        (Vec3::new(x0, y0, 0.0), Vec2::new(uv.x, uv.y)),
+                        (Vec3::new(x0 + w_full, y0, 0.0), Vec2::new(uv.z, uv.y)),
+                        (Vec3::new(x0 + w_full, y0 + h_full, 0.0), Vec2::new(uv.z, uv.w)),
+                        (Vec3::new(x0, y0 + h_full, 0.0), Vec2::new(uv.x, uv.w)),
+                    ]
+                    .map(|(lp, luv)| {
+                        let sp = view.world_to_screen(row.matrix.transform_point3(lp));
+                        Corner { p: Vec2::new(sp.x, sp.y), uv: luv, color }
+                    });
+                    let mut part = new_part();
+                    let mut geom = canvas_geometry::Geometry::new(&mut part, screen.y);
+                    geom.triangle([corners[0], corners[1], corners[2]], Some(clip));
+                    geom.triangle([corners[0], corners[2], corners[3]], Some(clip));
+                    if !part.indices.is_empty() {
+                        let texture = if row.texture != 0 { Some(row.texture) } else { s.texture };
+                        let label = draw_report().is_some().then(|| format!("SpriteRendererGroup {index}"));
+                        parts.push(DrawPart { texture, part, label });
                     }
                 }
                 ItemKind::TextMesh {
@@ -367,6 +481,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                                 w.path(go), item.sorting_layer, item.sorting_order, item.depth
                             ))
                         }).flatten();
+                        visible.extend(mesh_renderer);
                         parts.push(DrawPart {
                             texture: Some(tex_id),
                             part,
@@ -383,5 +498,22 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
             });
         }
     }
+    e.gfx()?.visible_sprites = visible;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "sprites/renderer_sorting_tests.rs"]
+mod renderer_sorting_tests;
+
+#[cfg(test)]
+#[path = "sprites/sort_point_tests.rs"]
+mod sort_point_tests;
+
+#[cfg(test)]
+#[path = "sprites/flip_geometry_tests.rs"]
+mod flip_geometry_tests;
+
+#[cfg(test)]
+#[path = "sprites/appearance_tests.rs"]
+mod appearance_tests;

@@ -27,11 +27,12 @@
 //!
 //! Tags (+0x20, count `u16` +0x1e) are 8-byte `{key, cell}` pairs sorted by
 //! key, the cell holding a script lambda (`sub_110AD0`). The per-object
-//! region update (`sub_115828`) runs key 0x1157c38c when an object enters
+//! region updates (1180F0, 1185E8) run key 0x1157c38c when an object enters
 //! a region of its category and key 0x5b4bfb24 when it leaves (also when
 //! it is removed, `sub_115500`), and posts events 0x26919b57 / 0x0f17aea1
 //! to the region's process (+0xc) when it has one. The inside callback
-//! (0x1155cc) evaluates tag 0xf131b5e1 and posts event 0xfd1c5374.
+//! (0x1155cc) evaluates tag 0xf131b5e1 and posts event 0xfd1c5374
+//! only on retained contacts, never in the update that entered them.
 use crate::dc::sid;
 use crate::mesh::Loaded;
 use anyhow::{Result, ensure};
@@ -41,6 +42,8 @@ use glam::{Quat, Vec3};
 pub enum Shape {
     /// Face planes `(n, d)`: inside when every `n·p + d < 0`.
     Planes(Vec<(Vec3, f32)>),
+    /// Retail UC1 treats an exactly coincident face point as inside.
+    Uc1Planes(Vec<(Vec3, f32)>),
     Sphere(Vec3, f32),
     Cylinder { base: Vec3, rotation: Quat, radius: f32, height: f32 },
     Quads,
@@ -49,10 +52,11 @@ pub enum Shape {
 impl Shape {
     pub fn contains(&self, p: Vec3) -> bool {self.contains_with_margin(p,0.)}
     /// sub_114d60's caller-dependent distance threshold (0 for ordinary
-    /// triggers; the particle manager supplies +0.1m).
+    /// entries, +0.01 m for a retained player, +0.1 m for particles).
     pub fn contains_with_margin(&self,p:Vec3,margin:f32)->bool {
         match self {
             Self::Planes(planes) => !planes.is_empty() && planes.iter().map(|(n, d)| n.dot(p) + d).fold(f32::MIN, f32::max) < margin,
+            Self::Uc1Planes(planes) => !planes.is_empty() && planes.iter().all(|(n, d)| n.dot(p) + d <= margin),
             Self::Sphere(c, r) => (p - *c).length() <= *r+margin,
             Self::Cylinder { base, rotation, radius, height } => {
                 let d = p - *base;
@@ -91,6 +95,18 @@ pub struct Region {
 pub const TAG_ENTER: u32 = 0x1157_c38c;
 pub const TAG_EXIT: u32 = 0x5b4b_fb24;
 pub const TAG_INSIDE: u32 = 0xf131_b5e1;
+
+/// The cache drives one transition per region per update. Both
+/// callers run 115690 for a new contact and 1155CC only for a
+/// previous one. Index order is [enter, inside, exit] in Stage.
+pub(crate) fn cache_event(previous: bool, held: bool) -> Option<(usize, u32)> {
+    match (previous, held) {
+        (false, true) => Some((0, sid("enter"))),
+        (true, true) => Some((1, sid("inside"))),
+        (true, false) => Some((2, sid("exit"))),
+        (false, false) => None,
+    }
+}
 
 impl Region {
     /// Whether the point (in the region's frame) is inside.
@@ -139,7 +155,7 @@ fn shape(p: &Loaded, at: usize) -> Result<Shape> {
 
 /// Every trigger region of a `REGION_TREE` payload.
 pub fn regions(p: &Loaded, payload: usize) -> Result<Vec<Region>> {
-    let grid = p.ptr(payload)?;
+    let Some(grid) = crate::region::tree_grid(p, payload)? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     let mut addresses = Vec::new();
     for i in 1..65536 {
@@ -159,7 +175,7 @@ pub fn regions(p: &Loaded, payload: usize) -> Result<Vec<Region>> {
         ensure!(tags <= 256, "ND region tag count");
         let tag = |key: u32| -> Option<usize> {
             let at = p.ptr(a + 0x20).ok()?;
-            (0..tags).find(|k| p.u32(at + 8 * k).ok() == Some(key)).and_then(|k| p.ptr(p.ptr(at + 8 * k + 4).ok()?).ok())
+            (0..tags).find(|k| p.u32(at + 8 * k).ok() == Some(key)).and_then(|k| crate::region::tag_lambda(p, at + 8 * k + 4).ok())
         };
         // Entries `{key, type, value}` (+0x24, count `u16` +0x1c); type 4
         // holds a `StringId`.

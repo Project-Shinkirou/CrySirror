@@ -74,6 +74,9 @@ pub struct Machine {
     pub executed: u64,
     next_object: u32,
     transient: BTreeSet<String>,
+    /// Undeclared `\garr` names already reported; answering zero extents is a
+    /// compatibility choice, not something to log on every loop iteration.
+    undeclared_arrays_warned: BTreeSet<String>,
     next_transient: u64,
     suspended_game: Option<ExecutionContext>,
 }
@@ -109,6 +112,7 @@ impl Machine {
             executed: 0,
             next_object: 0,
             transient: BTreeSet::new(),
+            undeclared_arrays_warned: BTreeSet::new(),
             next_transient: 0,
             suspended_game: None,
         };
@@ -147,8 +151,9 @@ impl Machine {
             }
         }
         for builtin in [
-            "sys", "cfg", "skey", "inp", "dat", "mdat", "eff", "rep", "log", "flog", "llog",
-            "misc", "math", "cam", "camex", "dlgs", "tdat", "path",
+            "sys", "cfg", "skey", "inp", "dat", "sdat", "mdat", "eff", "rep", "log", "flog", "llog",
+            "misc", "math", "cam", "camex", "dlgs", "tdat", "path", "csr", "scsr", "clip", "reg",
+            "twitter", "ppngpool", "ext", "show",
         ] {
             m.globals
                 .insert(builtin.into(), Value::Text(builtin.into()));
@@ -209,6 +214,18 @@ impl Machine {
         ] {
             m.globals
                 .insert(name.to_ascii_lowercase(), Value::Int(value));
+        }
+        // Native TImoScript.Initialize also registers the reserved save slot
+        // names. `backup/main.s` reads `_BackUpSaveFilename` before any game
+        // script declares or assigns it; a missing native constant aborts the
+        // whole VM at boot.
+        for (name, value) in [
+            ("_SelectSaveFilename", "SelectSaveData.svd"),
+            ("_BackUpSaveFilename", "BackUpSaveData.svd"),
+            ("_QuickSaveFilename", "QuickSaveData.svd"),
+        ] {
+            m.globals
+                .insert(name.to_ascii_lowercase(), Value::Text(value.into()));
         }
         // Each native calculator registers its own builtins before System's
         // shared (svar) bank is linked to Game's; gvar remains per-thread.
@@ -356,7 +373,11 @@ impl Machine {
         locals.extend(bindings);
         self.programs.insert(name.clone(), Arc::new(program));
         self.transient.insert(name.clone());
-        self.jump("@@top", Some(&name), Some(vec![]), false)?;
+        if let Err(error) = self.jump("@@top", Some(&name), Some(vec![]), false) {
+            self.transient.remove(&name);
+            self.programs.remove(&name);
+            return Err(error);
+        }
         self.frame.locals = locals;
         self.frame.reader_path = reader_path;
         self.frame.selection = selection;
@@ -641,23 +662,38 @@ impl Machine {
                 && !file.contains(':') && !file.contains('\0'),
             "QLIE relative script path"
         );
-        if let Ok(direct) = program::canonical(file) {
-            if self.programs.contains_key(&direct) {
-                return Ok(direct);
-            }
-        }
         let prefix = source
             .rsplit_once('/')
             .map(|(p, _)| p)
             .unwrap_or("");
-        let joined = if prefix.is_empty() { file.to_owned() }
-            else { format!("{prefix}/{file}") };
-        let relative = program::canonical(&joined)?;
-        ensure!(
-            self.programs.contains_key(&relative),
-            "QLIE script module absent: {file}"
-        );
-        Ok(relative)
+        let resolve_one = |candidate: &str| -> Result<Option<String>> {
+            if let Ok(direct) = program::canonical(candidate) {
+                if self.programs.contains_key(&direct) {
+                    return Ok(Some(direct));
+                }
+            }
+            let joined = if prefix.is_empty() {
+                candidate.to_owned()
+            } else {
+                format!("{prefix}/{candidate}")
+            };
+            let relative = program::canonical(&joined)?;
+            Ok(self.programs.contains_key(&relative).then_some(relative))
+        };
+        if let Some(found) = resolve_one(file)? {
+            return Ok(found);
+        }
+        if !file.is_ascii() {
+            for transcoded in [program::gbk_filename(file), program::sjis_filename(file)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(found) = resolve_one(&transcoded)? {
+                    return Ok(found);
+                }
+            }
+        }
+        anyhow::bail!("QLIE script module absent: {file}")
     }
     fn find_label(
         &self,
@@ -742,12 +778,18 @@ impl Machine {
         // the includer after that `@@@` line when the module ends, and never
         // executes the module's preceding text (BIMAN1 header.s @@Top sits
         // after `@@@AvgSystem.s`, whose body begins with routine labels).
-        let chain = if self.programs[&path].labels.contains_key(&label.to_ascii_lowercase()) {
+        let chain = if self
+            .programs
+            .get(&path)
+            .context("QLIE jump module absent")?
+            .labels
+            .contains_key(&label.to_ascii_lowercase())
+        {
             None
         } else {
             self.inline_label_chain(&path, label, 0)?
         };
-        let p = &self.programs[&path];
+        let p = self.programs.get(&path).context("QLIE jump module absent")?;
         let mut found = if let Some(chain) = &chain {
             Some(chain[0].clone())
         } else if p.inline_includes
@@ -815,6 +857,12 @@ impl Machine {
                 // transfer to another script's instruction array.
                 self.frame.loops.clear();
                 self.frame.cases.clear();
+            }
+            if self.frame.path != path && self.transient.remove(&self.frame.path) {
+                // A non-call transfer leaves the generated module; its code is
+                // no longer reachable from any frame. Retiring it here keeps
+                // repeated `^selectjmp`/`^branchjmp` expansions bounded.
+                self.programs.remove(&self.frame.path);
             }
             self.frame.path = path;
             self.frame.reader_path = reader_path;
@@ -994,13 +1042,9 @@ impl Machine {
                     .and_then(|ins| ins.end)
                     .is_some_and(|end| pc < end)
         });
-        self.frame.cases.retain(|(_, _, end)| {
-            program
-                .code
-                .get(end.saturating_sub(1))
-                .and_then(|ins| ins.end)
-                .is_some_and(|start| start <= pc && pc < *end)
-        });
+        self.frame
+            .cases
+            .retain(|(_, _, end)| case_active_at(&program.code, pc, *end));
         let a = &ins.args;
         match ins.op.as_str() {
             "var" | "gvar" | "svar" => self.declare(&ins.op, a)?,
@@ -1020,7 +1064,21 @@ impl Machine {
                         } else {
                             key.clone()
                         };
-                        let value = self.value(&key)?;
+                        // `init` resets a declared cell to its type default. A
+                        // name that no bank declares is not resettable, and
+                        // native runs it without complaint: the Snow Woman game
+                        // avg/avgsystem_value.s resets Game_RouteFlag, which no
+                        // script in any of its eight packs declares or reads.
+                        // Skipping it also keeps a later `gvar,str` free to
+                        // declare the real kind, which a fabricated int cell
+                        // would pin to int.
+                        let Some(value) = (match self.value(&key) {
+                            Ok(value) => Some(value),
+                            Err(error) if is_undefined_variable(&error) => None,
+                            Err(error) => return Err(error),
+                        }) else {
+                            continue;
+                        };
                         ensure!(
                             !matches!(&value,Value::Text(id) if self.object_types.contains_key(id)),
                             "QLIE object init requires its semantic method"
@@ -1096,22 +1154,40 @@ impl Machine {
             }
             "for" => {
                 ensure!(a.len() <= 3, "QLIE for ABI");
-                if self.frame.loops.insert(self.frame.pc) {
-                    if let Some(initial) = a.first() {
-                        self.cal(initial)?;
+                if a.len() == 1 {
+                    let cond = &a[0];
+                    if !cond.is_empty() {
+                        self.frame.loops.insert(self.frame.pc);
+                        if !self.eval(cond)?.truth() {
+                            self.frame.loops.remove(&self.frame.pc);
+                            self.frame.pc = ins.end.context("QLIE for end")?;
+                            return Ok(true);
+                        }
+                    } else {
+                        self.frame.loops.insert(self.frame.pc);
+                    }
+                } else {
+                    if self.frame.loops.insert(self.frame.pc) {
+                        if let Some(initial) = a.first() {
+                            self.cal(initial)?;
+                        }
+                    }
+                    if a.get(1).is_some_and(|condition| !condition.is_empty())
+                        && !self.eval(&a[1])?.truth()
+                    {
+                        self.frame.loops.remove(&self.frame.pc);
+                        self.frame.pc = ins.end.context("QLIE for end")?;
+                        return Ok(true);
                     }
                 }
-                if a.get(1).is_some_and(|condition| !condition.is_empty())
-                    && !self.eval(&a[1])?.truth()
-                {
-                    self.frame.loops.remove(&self.frame.pc);
-                    self.frame.pc = ins.end.context("QLIE for end")?;
-                    return Ok(true);
-                }
             }
-            "end" => {
+            "end" | "fi" | "next" => {
                 let start = ins.end.context("QLIE block start")?;
-                let begin = &self.programs[&self.frame.path].code[start];
+                let begin = self
+                    .programs
+                    .get(&self.frame.path)
+                    .and_then(|program| program.code.get(start))
+                    .context("QLIE block start out of range")?;
                 if begin.op == "for" {
                     if let Some(increment) = begin.args.get(2).cloned() {
                         self.cal(&increment)?;
@@ -1131,23 +1207,29 @@ impl Machine {
                     .find(|&&start| start < self.frame.pc)
                     .copied()
                     .context("QLIE loop control outside for")?;
-                let begin = &self.programs[&self.frame.path].code[start];
+                let begin = self
+                    .programs
+                    .get(&self.frame.path)
+                    .and_then(|program| program.code.get(start))
+                    .context("QLIE loop start out of range")?;
                 let end = begin.end.context("QLIE loop end")?;
                 if ins.op == "brk" {
                     self.frame.loops.remove(&start);
                     self.frame.pc = end;
                 } else {
-                    self.frame.pc = end - 1;
+                    self.frame.pc = end.checked_sub(1).context("QLIE loop end")?;
                 }
                 // cnt/brk can cross nested case blocks without executing
                 //their end instruction. Retire only those lexical cases.
                 let target = self.frame.pc;
-                let code = &self.programs[&self.frame.path].code;
-                self.frame.cases.retain(|(_, _, end)| {
-                    code.get(end.saturating_sub(1))
-                        .and_then(|ins| ins.end)
-                        .is_some_and(|start| start <= target && target < *end)
-                });
+                let code = &self
+                    .programs
+                    .get(&self.frame.path)
+                    .context("QLIE control program")?
+                    .code;
+                self.frame
+                    .cases
+                    .retain(|(_, _, end)| case_active_at(code, target, *end));
                 return Ok(true);
             }
             "case" => {
@@ -1176,14 +1258,24 @@ impl Machine {
                 if matches {
                     self.frame.cases.last_mut().unwrap().1 = true;
                 } else {
-                    let p = &self.programs[&self.frame.path];
+                    let p = self
+                        .programs
+                        .get(&self.frame.path)
+                        .context("QLIE case program absent")?;
+                    let has_closer = p
+                        .code
+                        .get(end.saturating_sub(1))
+                        .is_some_and(|ins| matches!(ins.op.as_str(), "end" | "fi" | "next"));
+                    let scan_end = if has_closer { end - 1 } else { end };
                     let mut depth = 0;
-                    let mut target = end - 1;
-                    for pc in self.frame.pc + 1..end - 1 {
-                        let op = p.code[pc].op.as_str();
+                    let mut target = scan_end;
+                    for pc in self.frame.pc.saturating_add(1)..scan_end {
+                        let Some(op) = p.code.get(pc).map(|ins| ins.op.as_str()) else {
+                            break;
+                        };
                         if matches!(op, "if" | "for" | "case") {
                             depth += 1;
-                        } else if op == "end" {
+                        } else if matches!(op, "end" | "fi" | "next") {
                             depth -= 1;
                         } else if depth == 0 && matches!(op, "of" | "ans" | "else") {
                             target = pc;
@@ -1252,16 +1344,34 @@ impl Machine {
                 return Ok(true);
             }
             "vexs" => {
-                let key = self.key(a.first().context("QLIE vexs argument")?)?;
-                self.result(
-                    0,
-                    Value::Int(i32::from(
+                let raw = a.first().context("QLIE vexs argument")?;
+                // Native `\vexs` queries the active `\srct` source thread's
+                // declaration banks and writes ResultInt[0] on the caller.
+                let exists = if self.thread_kind() == ThreadKind::System
+                    && self.source_thread_kind() == ThreadKind::Game
+                {
+                    if let Some(game) = self.suspended_game.as_ref() {
+                        let key = self.game_key(raw)?;
+                        game.frame.locals.contains_key(&key)
+                            || game.frame.arrays.contains_key(&key)
+                            || self.global_value_for(ThreadKind::Game, &key).is_some()
+                            || self.arrays.contains_key(&key)
+                            || self.shared_bank.arrays.contains_key(&key)
+                    } else {
+                        let key = self.key(raw)?;
                         self.frame.locals.contains_key(&key)
                             || self.global_contains(&key)
                             || self.global_array_extent(&key).is_some()
-                            || self.frame.arrays.contains_key(&key),
-                    )),
-                );
+                            || self.frame.arrays.contains_key(&key)
+                    }
+                } else {
+                    let key = self.key(raw)?;
+                    self.frame.locals.contains_key(&key)
+                        || self.global_contains(&key)
+                        || self.global_array_extent(&key).is_some()
+                        || self.frame.arrays.contains_key(&key)
+                };
+                self.result(0, Value::Int(i32::from(exists)));
             }
             "sarr" => {
                 for declaration in a {
@@ -1344,20 +1454,45 @@ impl Machine {
             "garr" => {
                 ensure!(a.len() == 1, "QLIE array extent query ABI");
                 let key = a[0].split('[').next().unwrap().trim().to_ascii_lowercase();
-                ensure!(
-                    self.frame.locals.contains_key(&key)
-                        || self.frame.arrays.contains_key(&key)
-                        || self.global_contains(&key)
-                        || self.global_array_extent(&key).is_some(),
-                    "QLIE array not declared"
-                );
-                let shape = self
-                    .frame_array_shape(&self.frame, &key)
-                    .unwrap_or_else(|| vec![1]);
+                // A query, not a declaration: the shipped callers test the
+                // result to decide whether the array exists (common.s does
+                // `\garr,DelButton` then `ResultInt[0]>0`, and no script in
+                // Snow Woman's eight packs ever declares DelButton). An
+                // undeclared name therefore answers zero extents instead of
+                // aborting the save screen.
+                let shape = self.frame_array_shape(&self.frame, &key);
+                // Preserve the unit padding of declared dimensions and scalar variables.
+                let declared = shape.is_some() || self.frame.locals.contains_key(&key)
+                    || self.global_contains(&key) || self.global_array_extent(&key).is_some();
+                if !declared && self.undeclared_arrays_warned.insert(key.clone()) {
+                    // Evidence: Snow Woman's `save/common.s` queries DelButton
+                    // before any script declares it. The answer stays zero
+                    // extents, but each distinct undeclared name is logged
+                    // once so a missing declaration that matters is visible.
+                    let line = self
+                        .programs
+                        .get(&self.frame.path)
+                        .and_then(|p| p.code.get(self.frame.pc))
+                        .map(|i| i.line)
+                        .unwrap_or(0);
+                    log::warn!(
+                        "QLIE {}:{line} pc={}: \\garr {key} is undeclared; answering zero extents",
+                        self.frame.path,
+                        self.frame.pc
+                    );
+                }
                 for index in 0..4 {
+                    // Extent 0 reports "not an array" to the caller's `>0`
+                    // test. A fabricated 1 would claim a one-slot array and
+                    // send the save screen down the wrong branch.
                     self.result(
                         index,
-                        Value::Int(shape.iter().rev().nth(index).copied().unwrap_or(1) as i32),
+                        Value::Int(
+                            shape
+                                .as_ref()
+                                .and_then(|s| s.iter().rev().nth(index).copied())
+                                .unwrap_or(usize::from(declared)) as i32,
+                        ),
                     );
                 }
             }
@@ -1367,6 +1502,20 @@ impl Machine {
         self.executed += 1;
         Ok(true)
     }
+}
+
+/// True while `pc` lies inside a lexical `case` block ending at `end`
+/// (either explicitly closed by `\end`/`\fi`/`\next` or auto-closed at EOF).
+fn case_active_at(code: &[Instruction], pc: usize, end: usize) -> bool {
+    match code.get(end.saturating_sub(1)).and_then(|ins| ins.end) {
+        Some(start) => start <= pc && pc < end,
+        None => pc < end,
+    }
+}
+
+/// True when an error is this crate's "variable is not declared" report.
+fn is_undefined_variable(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with("undefined QLIE variable ")
 }
 
 /// Assignment is a single top-level '='. Native cal also accepts ordinary
@@ -1488,5 +1637,578 @@ mod sub_parameter_tests {
         assert_eq!(machine.frame.locals["paramstr[0]"].text(), "脱がせる");
         assert_eq!(machine.frame.locals["paramstr[1]"].text(), "やめておく");
         assert_eq!(machine.frame.locals["paramcount"].integer().unwrap(), 2);
+    }
+}
+
+#[cfg(test)]
+mod playable_loop_qlie_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn startup(source: &str) -> Machine {
+        let program = Program::parse_text("startup.s", source).unwrap();
+        Machine::new(
+            BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+            "startup.s",
+        )
+        .unwrap()
+    }
+
+    fn drive_control(machine: &mut Machine) -> Result<()> {
+        while let Some(ins) = machine.current()? {
+            ensure!(machine.control(&ins)?, "test drives control instructions only");
+        }
+        Ok(())
+    }
+
+    fn branch_program() -> Machine {
+        let mut machine = startup(
+            "@@Top\n\t\\gvar,int,tick,landed\n\t\\jmp,@@!entry,startup.s\n@@!entry\n\t\\cal,tick=tick+1\n@@!branch\n\t\\cal,landed=1\n",
+        );
+        machine
+            .jump("@@top", Some("startup.s"), None, true)
+            .unwrap();
+        let declare = machine.current().unwrap().unwrap();
+        assert!(machine.control(&declare).unwrap());
+        machine
+            .jump("@@!entry", Some("startup.s"), None, true)
+            .unwrap();
+        machine
+    }
+
+    /// Expands a text line shaped like `avg/include_route.s` `^selectjmp`:
+    /// the generated module jumps into the caller's script. The synthetic
+    /// module is retired as soon as the non-call transfer leaves it, so its
+    /// table entry does not accumulate across a long play session.
+    fn inject_branch_jump(machine: &mut Machine) -> Result<()> {
+        machine.inject("\\jmp,@@!branch,startup.s", BTreeMap::new())?;
+        let injected = machine.frame.path.clone();
+        ensure!(machine.frame.inline, "injected frame not inline");
+        ensure!(machine.transient.contains(&injected), "injected module not tracked");
+        drive_control(machine)?;
+        ensure!(
+            machine.transient.is_empty(),
+            "transient table retained {:?}",
+            machine.transient
+        );
+        ensure!(
+            machine.programs.len() == 1,
+            "program table grew to {}",
+            machine.programs.len()
+        );
+        ensure!(machine.return_call()?, "caller frame missing");
+        Ok(())
+    }
+
+    #[test]
+    fn long_play_injected_branch_jumps_stay_bounded() {
+        let mut machine = branch_program();
+        for cycle in 0..1000 {
+            machine
+                .jump("@@!entry", Some("startup.s"), None, true)
+                .unwrap();
+            inject_branch_jump(&mut machine).unwrap();
+            assert_eq!(
+                machine.value("landed").unwrap().integer().unwrap(),
+                1,
+                "cycle {cycle}"
+            );
+            assert!(machine.transient.is_empty(), "cycle {cycle}");
+            assert_eq!(machine.programs.len(), 1, "cycle {cycle}");
+            assert!(machine.stack.is_empty(), "cycle {cycle}");
+        }
+    }
+
+    fn save_screen_churn(machine: &mut Machine, cycle: usize) -> Option<Vec<u8>> {
+        machine
+            .declare("gvar", &["int".into(), "_m".into(), "_bh".into()])
+            .unwrap();
+        machine.cal("_m=50").unwrap();
+        machine.cal("_bh=120").unwrap();
+        machine
+            .declare(
+                "gvar",
+                &["btn".into(), "Button[_m]".into(), "DelButton[_m]".into()],
+            )
+            .unwrap();
+        // common.s Common_SetupButton: `\garr,DelButton` (dmode) and
+        // Common_MovePos / Common_Setup: `\garr,Button`.
+        for name in ["DelButton", "Button"] {
+            machine.frame.pc = 0;
+            let ins = Instruction {
+                op: "garr".into(),
+                args: vec![name.into()],
+                line: cycle + 1,
+                end: None,
+                alternate: None,
+                preprocess: false,
+            };
+            assert!(machine.control(&ins).unwrap());
+            assert_eq!(
+                machine.value("resultint[0]").unwrap().integer().unwrap(),
+                50,
+                "garr {name} cycle {cycle}"
+            );
+            assert_eq!(
+                machine.value("resultint[1]").unwrap().integer().unwrap(),
+                1,
+                "garr {name} axis cycle {cycle}"
+            );
+        }
+        let checkpoint = (cycle == 0)
+            .then(|| machine.game_checkpoint(false).unwrap());
+        // adapter delete: `\del,Button,DelButton`, `\del,_m,_bh`.
+        for base in ["button", "delbutton"] {
+            for index in 0..50 {
+                machine.remove_global_value(&format!("{base}[{index}]"));
+            }
+            machine.remove_global_array(base);
+        }
+        for name in ["_m", "_bh"] {
+            machine.remove_global_value(name);
+            machine.remove_global_array(name);
+        }
+        // adapter collect_objects reachability prune of declared objects.
+        let dead = machine
+            .object_types
+            .keys()
+            .filter(|id| id.starts_with("object/"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in &dead {
+            machine.object_types.remove(id);
+        }
+        checkpoint
+    }
+
+    #[test]
+    fn save_screen_array_churn_and_checkpoint_round_trip() {
+        let source = "@@Top\n\t\\jmp,@@!cycle,startup.s\n@@!cycle\n\t\\ret\n";
+        let mut machine = startup(source);
+        machine
+            .jump("@@!cycle", Some("startup.s"), None, true)
+            .unwrap();
+        let base_globals = machine.globals.len();
+        let base_arrays = machine.arrays.len();
+        let base_types = machine.array_types.len();
+        let base_shapes = machine.array_shapes.len();
+        let base_objects = machine.object_types.len();
+        let mut checkpoint_len = 0usize;
+        for cycle in 0..400 {
+            if let Some(bytes) = save_screen_churn(&mut machine, cycle) {
+                checkpoint_len = bytes.len();
+                let program = Program::parse_text("startup.s", source).unwrap();
+                let mut restored = Machine::new(
+                    BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+                    "startup.s",
+                )
+                .unwrap();
+                restored.restore_game_checkpoint(&bytes).unwrap();
+                assert!(restored
+                    .value("button[7]")
+                    .unwrap()
+                    .text()
+                    .starts_with("object/"));
+                assert_eq!(restored.value("_m").unwrap().integer().unwrap(), 50);
+            }
+            assert_eq!(machine.globals.len(), base_globals, "cycle {cycle}");
+            assert_eq!(machine.arrays.len(), base_arrays, "cycle {cycle}");
+            assert_eq!(machine.array_types.len(), base_types, "cycle {cycle}");
+            assert_eq!(machine.array_shapes.len(), base_shapes, "cycle {cycle}");
+            assert_eq!(machine.object_types.len(), base_objects, "cycle {cycle}");
+            assert_eq!(machine.frame.locals.len(), 0, "cycle {cycle}");
+        }
+        assert!(checkpoint_len > 0 && checkpoint_len < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn rejects_unbounded_transient_and_missing_module_without_panic() {
+        // 300 expansions exceed the 256 active-module budget the old leak
+        // exhausted; with retirement they remain bounded.
+        let mut machine = branch_program();
+        for _ in 0..300 {
+            machine
+                .jump("@@!entry", Some("startup.s"), None, true)
+                .unwrap();
+            inject_branch_jump(&mut machine).unwrap();
+        }
+        assert!(machine.transient.is_empty());
+        assert_eq!(machine.programs.len(), 1);
+
+        // Missing modules and damaged block metadata are returned errors.
+        let mut missing = startup("@@Top\n\t\\ret\n");
+        missing.frame.path = "ghost.s".into();
+        let end = Instruction {
+            op: "end".into(),
+            args: vec![],
+            line: 1,
+            end: Some(0),
+            alternate: None,
+            preprocess: false,
+        };
+        assert!(missing.control(&end).is_err());
+
+        // A control record whose start index is beyond the module code is a
+        // named error, not a raw index panic.
+        let mut damaged = Program::parse_text("ghost.s", "@@Top\n\\if,1\n\\end\n").unwrap();
+        damaged.code[1].end = Some(77);
+        let mut machine_damaged = Machine::new(
+            BTreeMap::from([(damaged.path.clone(), Arc::new(damaged))]),
+            "ghost.s",
+        )
+        .unwrap();
+        machine_damaged
+            .jump("@@top", Some("ghost.s"), None, true)
+            .unwrap();
+        let condition = machine_damaged.current().unwrap().unwrap();
+        assert!(machine_damaged.control(&condition).unwrap());
+        let end = machine_damaged.current().unwrap().unwrap();
+        assert!(machine_damaged.control(&end).is_err());
+
+        // A case branch whose end lies beyond the code stops scanning
+        // instead of indexing past the instruction vector.
+        let mut program =
+            Program::parse_text("ghost.s", "@@Top\n\\case,1\n\\of,2\n\\end\n").unwrap();
+        program.code[0].end = Some(program.code.len());
+        let mut damaged = Machine::new(
+            BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+            "ghost.s",
+        )
+        .unwrap();
+        damaged
+            .jump("@@top", Some("ghost.s"), None, true)
+            .unwrap();
+        let case = damaged.current().unwrap().unwrap();
+        assert!(damaged.control(&case).unwrap());
+        let branch = damaged.current().unwrap().unwrap();
+        assert!(damaged.control(&branch).unwrap());
+        assert!(damaged.frame.pc < damaged.programs[&damaged.frame.path].code.len() + 100);
+    }
+}
+
+#[cfg(test)]
+mod init_cell_tests {
+    use super::*;
+
+    fn machine(source: &str) -> Machine {
+        let program = Program::parse_text("test.s", source).expect("parse");
+        let programs = BTreeMap::from([("test.s".to_owned(), Arc::new(program))]);
+        Machine::new(programs, "test.s").expect("machine")
+    }
+
+    fn declare(machine: &mut Machine, op: &str, kind: &str, name: &str) {
+        machine
+            .control(&Instruction {
+                op: op.into(),
+                args: vec![kind.into(), name.into()],
+                line: 1,
+                end: None,
+                alternate: None,
+                preprocess: true,
+            })
+            .expect("declare");
+    }
+
+    fn init(machine: &mut Machine, name: &str) -> Result<()> {
+        let key = machine.key(name)?;
+        machine
+            .control(&Instruction {
+                op: "init".into(),
+                args: vec![key],
+                line: 1,
+                end: None,
+                alternate: None,
+                preprocess: true,
+            })
+            .map(|_| ())
+    }
+
+    /// 《雪女》 declares every name it resets except Game_RouteFlag, which no
+    /// script in the whole game declares or reads. `init` resets declared cells
+    /// to their type default and leaves such a stray name alone.
+    #[test]
+    fn init_resets_declared_cells_and_ignores_unknown_ones() {
+        let mut m = machine("@@top\n\ret\n");
+        declare(&mut m, "gvar", "str", "_Route");
+        declare(&mut m, "gvar", "int", "_Count");
+        m.cal("_Route=\"a/b.s\",_Count=7").expect("seed values");
+
+        init(&mut m, "_Route").expect("route init");
+        init(&mut m, "Game_RouteFlag").expect("stray init");
+        init(&mut m, "_Count").expect("count init");
+
+        assert_eq!(m.value("_Route").expect("route"), Value::Text(String::new()));
+        assert_eq!(m.value("_Count").expect("count"), Value::Int(0));
+        assert!(is_undefined_variable(&m.value("Game_RouteFlag").unwrap_err()));
+    }
+
+    /// The stray name must not pin a kind: a later `gvar,str` still declares a
+    /// string, which a fabricated int cell from `init` would have shadowed.
+    #[test]
+    fn an_ignored_name_still_takes_its_real_kind_later() {
+        let mut m = machine("@@top\n\ret\n");
+        init(&mut m, "Game_RouteFlag").expect("init");
+        declare(&mut m, "gvar", "str", "Game_RouteFlag");
+        assert_eq!(
+            m.value("Game_RouteFlag").expect("value"),
+            Value::Text(String::new())
+        );
+    }
+
+    /// The native constant table also registers the reserved save slot names.
+    /// `backup/main.s` reads `_BackUpSaveFilename` before any script assigns
+    /// it, so the VM must answer the native text value instead of reporting an
+    /// undefined variable and aborting the tick.
+    #[test]
+    fn native_save_slot_filenames_are_predefined() {
+        let m = machine("@@top\n\ret\n");
+        assert_eq!(
+            m.value("_SelectSaveFilename").expect("select slot"),
+            Value::Text("SelectSaveData.svd".into())
+        );
+        assert_eq!(
+            m.value("_BackUpSaveFilename").expect("backup slot"),
+            Value::Text("BackUpSaveData.svd".into())
+        );
+        assert_eq!(
+            m.value("_QuickSaveFilename").expect("quick slot"),
+            Value::Text("QuickSaveData.svd".into())
+        );
+    }
+
+    /// The cursor objects are native builtins: the AVG system selects `csr`
+    /// and `scsr` before any script declares them.
+    #[test]
+    fn native_cursor_objects_are_predefined() {
+        let m = machine("@@top\n\ret\n");
+        assert_eq!(m.value("csr").expect("cursor"), Value::Text("csr".into()));
+        assert_eq!(
+            m.value("scsr").expect("system cursor"),
+            Value::Text("scsr".into())
+        );
+    }
+
+    fn garr(machine: &mut Machine, name: &str) -> [i32; 4] {
+        machine
+            .control(&Instruction {
+                op: "garr".into(),
+                args: vec![name.into()],
+                line: 1,
+                end: None,
+                alternate: None,
+                preprocess: true,
+            })
+            .expect("garr");
+        std::array::from_fn(|i| machine.value(&format!("ResultInt[{i}]")).unwrap().integer().unwrap())
+    }
+
+    /// save/common.s asks `\garr,DelButton` and then branches on
+    /// `ResultInt[0]>0`, and no script declares DelButton. A query has to
+    /// answer "no extent" there rather than abort the save screen.
+    #[test]
+    fn an_undeclared_array_extent_is_zero() {
+        let mut m = machine("@@top\n\ret\n");
+        assert_eq!(garr(&mut m, "DelButton"), [0, 0, 0, 0]);
+    }
+
+    /// A declared array keeps reporting its real extent.
+    #[test]
+    fn a_declared_array_extent_is_unchanged() {
+        let mut m = machine("@@top\n\ret\n");
+        m.control(&Instruction {
+            op: "gvar".into(),
+            args: vec!["int".into(), "Flag[8]".into()],
+            line: 1,
+            end: None,
+            alternate: None,
+            preprocess: true,
+        })
+        .expect("declare array");
+        assert_eq!(garr(&mut m, "Flag"), [8, 1, 1, 1]);
+    }
+
+    /// Only this crate's own "not declared" report is recoverable; every other
+    /// failure must still surface from `init`.
+    #[test]
+    fn only_the_declaration_report_is_recoverable() {
+        let missing = anyhow::anyhow!("undefined QLIE variable game_routeflag");
+        assert!(is_undefined_variable(&missing));
+
+        let other = anyhow::anyhow!("unsupported QLIE variable type obj");
+        assert!(!is_undefined_variable(&other));
+        let io = anyhow::anyhow!("QLIE script_fileloaderror: x.png");
+        assert!(!is_undefined_variable(&io));
+    }
+
+    #[test]
+    fn machine_registers_sdat_builtin_singleton() {
+        let m = machine("@@top\n\\ret\n");
+        assert_eq!(m.value("sdat").expect("sdat global"), Value::Text("sdat".into()));
+        assert_eq!(m.object_types.get("sdat").map(String::as_str), Some("sdat"));
+    }
+
+    #[test]
+    fn machine_registers_minor_builtin_singletons() {
+        let m = machine("@@top\n\\ret\n");
+        for name in ["twitter", "ppngpool", "ext", "clip", "reg"] {
+            assert_eq!(
+                m.value(name).expect("builtin global"),
+                Value::Text(name.into())
+            );
+            assert_eq!(
+                m.object_types.get(name).map(String::as_str),
+                Some(name)
+            );
+        }
+    }
+
+    fn run_control(m: &mut Machine, limit: usize) {
+        for _ in 0..limit {
+            let Some(ins) = m.current().expect("current instruction") else {
+                return;
+            };
+            if ins.op == "ret" {
+                return;
+            }
+            assert!(
+                m.control(&ins).expect("control execution"),
+                "unexpected non-control op {}",
+                ins.op
+            );
+        }
+        panic!("step limit {limit} exceeded");
+    }
+
+    #[test]
+    fn if_else_fi_and_for_next_execute_correctly() {
+        let mut m = machine(
+            "\
+@@top
+\\var,int,a,b,sum,k
+\\if,1
+\\cal,a=10
+\\else
+\\cal,a=99
+\\fi
+\\if,0
+\\cal,b=99
+\\else
+\\cal,b=20
+\\fi
+\\for,k=0,k<3,k++
+\\cal,sum=sum+k+1
+\\next
+\\ret
+",
+        );
+        run_control(&mut m, 100);
+        assert_eq!(m.value("a").unwrap(), Value::Int(10));
+        assert_eq!(m.value("b").unwrap(), Value::Int(20));
+        assert_eq!(m.value("sum").unwrap(), Value::Int(6));
+    }
+
+    #[test]
+    fn one_arg_for_condition_loop_iterates_and_skips_when_false() {
+        let mut m = machine(
+            "\
+@@top
+\\var,int,i,acc,zero_iters
+\\cal,i=0,acc=0,zero_iters=0
+\\for,i<3
+\\cal,acc=acc+10,i++
+\\next
+\\for,i<3
+\\cal,zero_iters=1
+\\next
+\\ret
+",
+        );
+        run_control(&mut m, 100);
+        assert_eq!(m.value("i").unwrap(), Value::Int(3));
+        assert_eq!(m.value("acc").unwrap(), Value::Int(30));
+        assert_eq!(m.value("zero_iters").unwrap(), Value::Int(0));
+    }
+
+    #[test]
+    fn case_branch_scan_respects_nested_fi_and_next() {
+        let mut m = machine(
+            "\
+@@top
+\\var,int,sel,out,k
+\\cal,sel=2,out=0
+\\case,sel
+\\ans,1
+\\if,1
+\\cal,out=11
+\\fi
+\\for,k=0,k<2,k++
+\\cal,out=out+1
+\\next
+\\ans,2
+\\if,1
+\\cal,out=22
+\\fi
+\\else
+\\cal,out=99
+\\end
+\\ret
+",
+        );
+        run_control(&mut m, 100);
+        assert_eq!(m.value("out").unwrap(), Value::Int(22));
+    }
+
+    #[test]
+    fn unclosed_if_and_case_at_eof_execute_cleanly() {
+        // (a) Unclosed \if at EOF with false condition skips cleanly to EOF
+        let mut m_false = machine(
+            "\
+@@top
+\\var,int,a
+\\cal,a=7
+\\if,0
+\\cal,a=99
+",
+        );
+        for _ in 0..50 {
+            let Some(ins) = m_false.current().expect("current") else {
+                break;
+            };
+            assert!(m_false.control(&ins).expect("control"), "op {}", ins.op);
+        }
+        assert_eq!(m_false.value("a").unwrap(), Value::Int(7));
+
+        // (b) Unclosed \if returning via \ret and unclosed \case at EOF
+        let mut m = machine(
+            "\
+@@top
+\\var,int,a,b
+\\cal,a=0,b=0
+\\sub,@@helper,self,1
+\\cal,a=ResultInt[0]
+\\case,a
+\\ans,99
+\\cal,b=999
+\\ans,42
+\\cal,b=b+100
+\\jmp,@@done
+@@helper
+\\var,int,v
+\\if,ParamInt[0]
+\\cal,v=42
+\\cal,ResultInt[0]=v
+\\ret
+@@done
+",
+        );
+        for _ in 0..100 {
+            let Some(ins) = m.current().expect("current") else {
+                break;
+            };
+            assert!(m.control(&ins).expect("control"), "op {}", ins.op);
+        }
+        assert_eq!(m.value("a").unwrap(), Value::Int(42));
+        assert_eq!(m.value("b").unwrap(), Value::Int(100));
     }
 }

@@ -2,6 +2,8 @@
 //! Built-in component properties stored in the component's serialized
 //! fields. One table entry provides `get_x`/`set_x`, the 2017.4
 //! `INTERNAL_get_x`/`INTERNAL_set_x` and 2018+ `get_x_Injected` forms.
+pub(in crate::native::bind) mod mono6;
+pub(in crate::native::bind) mod typed;
 use super::on;
 use crate::managed::{self, Fields};
 use crate::native::{
@@ -89,8 +91,17 @@ pub(crate) fn floats(v: Option<&managed::Value>, n: usize) -> Option<Vec<f32>> {
 /// Component fields of a native component (and its source file).
 pub(crate) fn component_fields(e: &Engine, id: i32) -> R<(Fields, Option<usize>)> {
     let w = e.world()?;
-    match &w.obj(id)?.kind {
-        Kind::Component(c) => Ok((c.fields.clone(), c.file)),
+    let obj = w.obj(id)?;
+    match &obj.kind {
+        Kind::Component(c) => {
+            // One-shot conversions consume an owned tree. Do not keep a
+            // second expanded copy alive on a never-rendered prefab.
+            let fields = match &obj.particle_source {
+                Some(source) => source.owned_fields()?,
+                None => c.fields.clone(),
+            };
+            Ok((fields, c.file))
+        }
         Kind::Asset(a) => Ok((a.fields.clone().unwrap_or_default(), a.source.map(|s| s.file))),
         _ => Err(host("not a native component")),
     }
@@ -98,8 +109,15 @@ pub(crate) fn component_fields(e: &Engine, id: i32) -> R<(Fields, Option<usize>)
 
 pub(crate) fn update_fields(e: &Engine, id: i32, f: impl FnOnce(&mut Fields)) -> R<()> {
     let mut w = e.world()?;
-    match &mut w.obj_mut(id)?.kind {
-        Kind::Component(c) => f(&mut c.fields),
+    let obj = w.obj_mut(id)?;
+    match &mut obj.kind {
+        Kind::Component(c) => {
+            if let Some(source) = &obj.particle_source {
+                c.fields = source.owned_fields()?;
+                obj.particle_source = None;
+            }
+            f(&mut c.fields)
+        }
         Kind::Asset(a) => f(a.fields.get_or_insert_with(Fields::default)),
         _ => return Err(host("not a native component")),
     }
@@ -111,14 +129,29 @@ pub(crate) fn update_fields(e: &Engine, id: i32, f: impl FnOnce(&mut Fields)) ->
 pub(crate) fn with_fields<T>(e: &Engine, id: i32, f: impl FnOnce(&Fields, Option<usize>) -> T) -> R<T> {
     static EMPTY: Fields = Fields(Vec::new());
     let w = e.world()?;
-    match &w.obj(id)?.kind {
-        Kind::Component(c) => Ok(f(&c.fields, c.file)),
+    let obj = w.obj(id)?;
+    match &obj.kind {
+        Kind::Component(c) => {
+            let fields = match &obj.particle_source {
+                Some(source) => source.fields()?,
+                None => &c.fields,
+            };
+            Ok(f(fields, c.file))
+        }
         Kind::Asset(a) => Ok(f(a.fields.as_ref().unwrap_or(&EMPTY), a.source.map(|s| s.file))),
         _ => Err(host("not a native component")),
     }
 }
 
 pub(crate) fn get_num(e: &Engine, id: i32, path: &str, default: f64) -> R<f64> {
+    // Header reads such as playOnAwake, looping and simulationSpeed
+    // do not require any of the nested particle modules.
+    if !path.contains('.') {
+        let w = e.world()?;
+        if let Kind::Component(c) = &w.obj(id)?.kind {
+            return Ok(num(c.fields.get(path)).unwrap_or(default));
+        }
+    }
     with_fields(e, id, |f, _| num(field(f, path)).unwrap_or(default))
 }
 
@@ -164,6 +197,23 @@ pub(crate) fn set_object(e: &Engine, id: i32, path: &str, v: &Value) -> R<()> {
 
 /// Register `(property, serialized path, kind)` for managed class `ty`.
 pub(crate) fn table(vm: &mut Runtime, e: &Shared, ty: &'static str, rows: &[(&'static str, &'static str, P)]) {
+    table_fields(vm, e, ty, rows, false);
+}
+
+pub(super) fn mono6_table(
+    vm: &mut Runtime, e: &Shared, ty: &'static str, rows: &[(&'static str, &'static str, P)],
+) {
+    if typed::typed_property_profile(vm, e, ty) {
+        table_fields(vm, e, ty, rows, true);
+    }
+}
+
+fn table_fields(
+    vm: &mut Runtime, e: &Shared, ty: &'static str, rows: &[(&'static str, &'static str, P)],
+    only_injected: bool,
+) {
+    let typed_pair = (only_injected || matches!(ty, "UnityEngine.Camera" | "UnityEngine.AudioSource"))
+        && typed::typed_property_profile(vm, e, ty);
     for &(prop, path, kind) in rows {
         let getters = [format!("get_{prop}"), format!("INTERNAL_get_{prop}"), format!("get_{prop}_Injected")];
         let setters = [format!("set_{prop}"), format!("INTERNAL_set_{prop}"), format!("set_{prop}_Injected")];
@@ -216,6 +266,12 @@ pub(crate) fn table(vm: &mut Runtime, e: &Shared, ty: &'static str, rows: &[(&'s
             update_fields(e, id, |f| set_field(f, path, mv))?;
             Ok(None)
         };
+        if typed_pair {
+            typed::bind_property(vm, e, ty, prop, kind, getter, setter);
+        }
+        if only_injected {
+            continue;
+        }
         if byref {
             on(vm, e, ty, &get[1..], 1, false, getter);
             on(vm, e, ty, &set[1..], 1, false, setter);

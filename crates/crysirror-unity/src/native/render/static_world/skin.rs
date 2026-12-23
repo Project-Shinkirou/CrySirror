@@ -77,7 +77,7 @@ pub(super) fn capture(
                 scale: Some(tr.scale.to_array()),
             };
             node.validate()
-                .with_context(|| format!("invalid transform on bone {t}"))?;
+                .with_context(|| format!("invalid transform on bone {t}: {node:?}"))?;
             pose.nodes.insert(name(t), node);
         }
     }
@@ -230,6 +230,20 @@ mod tests {
         );
         assert!(morph_weights(&shapes, &[0.]).unwrap().is_empty());
     }
+}
+
+/// Object space used when the actual draw publishes a skinned palette.
+pub(super) fn draw_space(
+    e: &Engine,
+    vm: &mut Runtime,
+    id: i32,
+    has_bones: bool,
+    renderer_world: glam::Mat4,
+) -> Result<glam::Mat4> {
+    Ok(match props::object_id(e, vm, id, "m_RootBone")? {
+        Some(root) if has_bones => e.world()?.world_matrix(root)?,
+        _ => renderer_world,
+    })
 }
 
 /// The bone palette of a renderer into the space of `root` (world matrix):
@@ -401,6 +415,7 @@ mod pose_tests {
         }
         a.morphs.insert(morph_name(0, 0), 0.5);
         let g = Geometry {
+            atlas: None,
             mesh: 1,
             revision: 1,
             batch: None,

@@ -160,6 +160,7 @@ pub struct SharedHost {
     pub(crate) canvas_images: crate::canvas_images::Broker,
     pub(crate) capture_canvas: [u32; 2],
     pending_canvas_size: Option<[u32; 2]>,
+    native_game_window: bool,
     vfx_image_dependencies: BTreeSet<(ClientId, String)>,
     /// Display reported by the presenting host (desktop monitor, or a
     /// headless render's virtual display).
@@ -170,6 +171,10 @@ pub struct SharedHost {
     pub window_fullscreen: Option<bool>,
     pub window_geometry: Option<crysirror_core::service::WindowGeometry>,
     pub presentation_fps: Option<u32>,
+    /// Active elapsed time published by the platform for the current simulation frame.
+    /// Fixed-step and headless hosts leave this unset.
+    pub presentation_clock_ms: Option<u64>,
+    task_driven_presentation: bool,
     /// Backend metadata, independent of saved simulation/input state. The
     /// position is absent until the backend actually reports one.
     pub pointer_observation: crysirror_core::service::PointerObservation,
@@ -415,6 +420,28 @@ impl HostServices for SharedHost {
         }
         self.capture_canvas = size;
         self.pending_canvas_size = Some(size);
+        Ok(())
+    }
+    fn request_monitor_sized_canvas(&mut self, client: ClientId) -> crysirror_core::Result<[u32; 2]> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
+        }
+        if !self.native_game_window || self.clients.len() != 1 {
+            return Err(Error::Unsupported("native single-client monitor-sized game window"));
+        }
+        let size = self.display.ok_or(Error::Unsupported("physical monitor dimensions"))?.screen;
+        self.request_canvas_size(client, size)?;
+        self.engine.ui.window_requests.set_size(client.0, size).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(size)
+    }
+    fn request_game_window_topmost(&mut self, client: ClientId, topmost: bool) -> crysirror_core::Result<()> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
+        }
+        if !self.native_game_window || self.clients.len() != 1 {
+            return Err(Error::Unsupported("native single-client game window stacking"));
+        }
+        self.engine.ui.window_requests.topmost = Some((client.0, topmost));
         Ok(())
     }
     fn begin_session_seed(
@@ -1294,6 +1321,13 @@ impl HostServices for SharedHost {
                 serde_json::to_value(self.engine.input_routes.receiver(client, id))
             }
             Q::InputRouteStats => serde_json::to_value(self.engine.input_routes.stats(client)),
+            Q::EntityPoseSeed(id) => {
+                let world=&self.engine.world;
+                let entity=world.handle(client,id).ok().and_then(|handle|world.entity(handle).ok());
+                Ok(serde_json::json!(entity.filter(|e|e.parent.is_none())
+                    .map(|entity|serde_json::json!({"clock_ms":self.clock_ms,
+                        "transform":entity.transform,"animation":entity.animation}))))
+            }
             Q::VfxSequence {
                 entity,
                 revision,
@@ -1905,6 +1939,12 @@ impl HostServices for SharedHost {
     fn now_ms(&self) -> u64 {
         self.clock_ms
     }
+    fn task_driven_presentation(&self) -> bool {
+        self.task_driven_presentation
+    }
+    fn presentation_time_ms(&self) -> u64 {
+        self.presentation_clock_ms.unwrap_or(self.clock_ms)
+    }
     fn submit_engine(
         &mut self,
         client: ClientId,
@@ -2084,17 +2124,24 @@ impl HostServices for SharedHost {
         if rgba.len() != expected {
             return Err(Error::Invalid("RGBA length"));
         }
-        let surface = crysirror_image::ImageSurface {
-            width,
-            height,
-            rgba: rgba.to_vec(),
-        };
-        surface.validate().map_err(|e| Error::Io(e.to_string()))?;
+        self.upload_rgba_lease(client, id, width, height, Arc::from(rgba))
+    }
+    fn upload_rgba_lease(
+        &mut self, client: ClientId, id: u32, width: u32, height: u32, rgba: Arc<[u8]>,
+    ) -> crysirror_core::Result<VfsPath> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
+        }
+        let expected =
+            crysirror_image::rgba_len(width, height).map_err(|e| Error::Io(e.to_string()))?;
+        if rgba.len() != expected {
+            return Err(Error::Invalid("RGBA length"));
+        }
         let path = format!(
             "__crysirror/{id}-{width}-{height}-{}.png",
-            blake3::hash(rgba).to_hex()
+            blake3::hash(&rgba).to_hex()
         );
-        let bytes = crysirror_image::encode_png(&surface).map_err(|e| Error::Io(e.to_string()))?;
+        let bytes = crysirror_image::encode_png_pixels(width, height, &rgba).map_err(|e| Error::Io(e.to_string()))?;
         // A batch holds at most twice the large-asset limit of generated
         // assets (the model limit), of which at most 64 MiB encoded images.
         let images = self
@@ -2108,8 +2155,8 @@ impl HostServices for SharedHost {
             return Err(Error::Limit("image upload batch"));
         }
         self.collect_retired_images()?;
-        let opaque=surface.rgba.chunks_exact(4).all(|pixel|pixel[3]==255);
-        self.published_images.retain_upload(client,&path,[width,height],surface.rgba.into(),opaque)?;
+        let opaque = rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        self.published_images.retain_upload(client, &path, [width, height], rgba, opaque)?;
         self.released_models.retain(|(c, p)| !(*c == client && p == &path));
         self.generated.push((client, path.clone(), bytes));
         VfsPath::new(crysirror_core::path::Mount::Asset, &path)
@@ -2306,6 +2353,11 @@ impl HostServices for RestoreResources<'_> {
     ) -> crysirror_core::Result<VfsPath> {
         self.source.upload_rgba(c, id, w, h, b)
     }
+    fn upload_rgba_lease(
+        &mut self, c: ClientId, id: u32, w: u32, h: u32, rgba: Arc<[u8]>,
+    ) -> crysirror_core::Result<VfsPath> {
+        self.source.upload_rgba_lease(c, id, w, h, rgba)
+    }
     fn upload_model(&mut self, c: ClientId, id: u32, b: &[u8]) -> crysirror_core::Result<VfsPath> {
         self.source.upload_model(c, id, b)
     }
@@ -2393,6 +2445,9 @@ pub struct Runtime {
     fingerprint: String,
     /// Decoders for world videos (visual state, rebuilt from the saved spec).
     videos: std::collections::HashMap<(u32, String), VideoPlayback>,
+    /// Existing descriptors/decoders are unchanged for adapters that do
+    /// not opt in. Retain failed subscribed names until explicit retirement.
+    world_video_notices: std::collections::HashMap<(u32, String), WorldVideoProgress>,
     /// Serial of the transition whose generated mask is in its surface slot.
     transition_mask: Option<u64>,
     /// Loaded puppet rigs by (client, rig asset) (ADR 0029).
@@ -2400,6 +2455,14 @@ pub struct Runtime {
     /// Active generated-model leases held by queued/presented render snapshots.
     pub(crate) model_leases: crate::frame::ModelLeases,
 }
+#[derive(Clone, Copy, Default)]
+struct WorldVideoProgress {
+    slot: u32,
+    first_picture: bool,
+    terminal: bool,
+    failed: bool,
+}
+
 /// Surface slot holding the generated Siglus pattern mask of a transition.
 pub const TRANSITION_MASK_SLOT: u32 = 999;
 struct VideoPlayback {
@@ -2710,6 +2773,7 @@ impl Runtime {
                 canvas_images: crate::canvas_images::Broker::new(assets.store_id()),
                 capture_canvas,
                 pending_canvas_size: None,
+                native_game_window: false,
                 pending_asset_mounts: BTreeSet::new(),
                 vfx_image_dependencies: BTreeSet::new(),
                 display: None,
@@ -2719,6 +2783,8 @@ impl Runtime {
                 window_fullscreen: None,
                 window_geometry: None,
                 presentation_fps: None,
+                presentation_clock_ms: None,
+                task_driven_presentation: false,
                 pointer_observation: Default::default(),
                 pointer_activity: None,
                 input_observation: None,
@@ -2756,11 +2822,28 @@ impl Runtime {
             native_restores: native_restore::Coordinator::new()?,
             fingerprint,
             videos: Default::default(),
+            world_video_notices: Default::default(),
             transition_mask: None,
             puppet_rigs: Default::default(),
             model_leases: Default::default(),
         })
     }
+    fn world_video_subscriber(&mut self, client: u32, name: &str) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id.0 == client)
+            .filter(|s| s.yielded != VmYield::Halted
+                && !self.native_restores.active(s.id)
+                && !self.host.native_restore_requests.active(s.id)
+                && s.vm.observes_world_video(name))
+    }
+
+    fn publish_world_video_notice(&mut self, client: u32, name: &str, notice: crysirror_core::vm::WorldVideoNotice) -> Result<()> {
+        if let Some(s) = self.world_video_subscriber(client, name) {
+            let context = format!("VM {} video {name} {notice:?}", s.name);
+            core(s.vm.world_video_notice(name, notice)).context(context)?;
+        }
+        Ok(())
+    }
+
     /// Decode every world video up to its saved time and publish the frame
     /// to its client's surface slot (ADR 0020).
     fn sync_videos(&mut self) -> Result<()> {
@@ -2771,20 +2854,65 @@ impl Runtime {
             .videos()
             .map(|(c, n, v)| (c, n.to_owned(), v.clone()))
             .collect();
+        use crysirror_core::vm::WorldVideoNotice as Notice;
         self.videos
             .retain(|k, _| specs.iter().any(|(c, n, _)| *c == k.0 && *n == k.1));
+        let retired: Vec<_> = self.world_video_notices.keys()
+            .filter(|k| !specs.iter().any(|(c, n, _)| *c == k.0 && *n == k.1)).cloned().collect();
+        for (client, name) in retired {
+            if let Some(progress) = self.world_video_notices.remove(&(client, name.clone())) {
+                self.assets.remove_surface(ClientId(client), progress.slot);
+                self.publish_world_video_notice(client, &name, Notice::Retired)?;
+            }
+        }
         for (client, name, spec) in specs {
             let key = (client, name.clone());
+            let subscriber = self.world_video_subscriber(client, &name);
+            let mpeg_reader = subscriber.as_ref().is_some_and(|s| s.vm.streams_world_mpeg(&name));
+            let observed = subscriber.is_some();
+            if observed {
+                if self.world_video_notices.entry(key.clone()).or_insert_with(|| WorldVideoProgress {
+                    slot: spec.slot, ..Default::default()
+                }).failed {
+                    continue;
+                }
+            }
             let stale = self.videos.get(&key).map_or(true, |p| {
                 p.asset != spec.asset || p.looping != spec.looping || spec.time_ms < p.synced_ms
             });
             if stale {
+                if observed && self.videos.contains_key(&key) {
+                    self.videos.remove(&key);
+                    self.world_video_notices.get_mut(&key).expect("observed").failed = true;
+                    self.publish_world_video_notice(client, &name, Notice::DecoderFailed(
+                        "subscribed video request mutated or rewound; allocate a new request name".into()
+                    ))?;
+                    continue;
+                }
                 // Videos are decoded by one playback and can exceed the
                 // asset cache budget (Uncharted 2's 352 MB movies).
-                let bytes = self.assets.read_uncached_for(ClientId(client), &spec.asset)?;
-                let stream = crysirror_video::open(bytes.to_vec())
-                    .with_context(|| format!("video {name}: {}", spec.asset))?;
-                let player = crysirror_video::Player::new(stream, spec.looping)?;
+                let opening = (|| -> Result<_> {
+                    let stream = if mpeg_reader {
+                        let path = VfsPath::new(crysirror_core::path::Mount::Asset, &spec.asset).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        let storage = core(self.host.fs.storage(ClientId(client)))?;
+                        let source = core(storage.open_asset(&path))?;
+                        crysirror_video::open_mpeg_seekable(crysirror_resource::AssetIo::new(source)?)
+                    } else {
+                        let bytes = self.assets.read_uncached_for(ClientId(client), &spec.asset)?;
+                        crysirror_video::open(bytes.to_vec())
+                    }.with_context(|| format!("video {name}: {}", spec.asset))?;
+                    crysirror_video::Player::new(stream, spec.looping)
+                })();
+                let player = match opening {
+                    Ok(player) => player,
+                    Err(error) if observed => {
+                        self.videos.remove(&key);
+                        self.world_video_notices.get_mut(&key).expect("observed").failed = true;
+                        self.publish_world_video_notice(client, &name, Notice::DecoderFailed(format!("{error:#}")))?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 self.videos.insert(
                     key.clone(),
                     VideoPlayback {
@@ -2797,8 +2925,17 @@ impl Runtime {
                 );
             }
             let p = self.videos.get_mut(&key).expect("video inserted above");
-            p.player.advance((spec.time_ms - p.synced_ms) as f64)?;
+            if let Err(error) = p.player.advance((spec.time_ms - p.synced_ms) as f64) {
+                if !observed {
+                    return Err(error);
+                }
+                self.videos.remove(&key);
+                self.world_video_notices.get_mut(&key).expect("observed").failed = true;
+                self.publish_world_video_notice(client, &name, Notice::DecoderFailed(format!("{error:#}")))?;
+                continue;
+            }
             p.synced_ms = spec.time_ms;
+            let mut first_picture = false;
             if p.player.revision != p.published {
                 if let Some(f) = p.player.frame() {
                     self.assets.put_surface(
@@ -2808,8 +2945,34 @@ impl Runtime {
                         f.height,
                         f.rgba.clone(),
                     )?;
+                    first_picture = true;
+                    // Frame-addressed overlays must see this exact picture,
+                    // not the VM's preceding tick or a nominal FPS.
+                    if let Some(index) = p.player.frame_index()
+                        && let Some(s) = self.sessions.iter_mut().find(|s| s.id.0 == client)
+                        && s.yielded != VmYield::Halted
+                        && !self.native_restores.active(s.id)
+                        && !self.host.native_restore_requests.active(s.id)
+                    {
+                        core(s.vm.video_frame_published(&mut self.host, &name, index))
+                            .with_context(|| format!("VM {} video {name} frame {index}", s.name))?;
+                    }
                 }
                 p.published = p.player.revision;
+            }
+            if observed {
+                let ended = !spec.looping && p.player.ended();
+                let progress = self.world_video_notices.get_mut(&key).expect("observed");
+                let send_first = first_picture && !progress.first_picture;
+                let send_end = ended && !progress.terminal;
+                progress.first_picture |= first_picture;
+                progress.terminal |= ended;
+                if send_first {
+                    self.publish_world_video_notice(client, &name, Notice::FirstPicture)?;
+                }
+                if send_end {
+                    self.publish_world_video_notice(client, &name, Notice::DecoderEof)?;
+                }
             }
         }
         Ok(())
@@ -2942,6 +3105,33 @@ impl Runtime {
             .iter()
             .any(|session| session.vm.preparation_pending()))
     }
+    pub fn native_monitor_boot_requested(&self) -> bool {
+        matches!(self.sessions.as_slice(), [session] if session.vm.native_monitor_boot_requested())
+    }
+
+    /// Install a real game-window capability, never for a virtual presenter.
+    /// The active native window owner calls this before starting the script.
+    pub fn admit_native_game_window(&mut self) {
+        self.host.native_game_window = true;
+    }
+
+    /// The live native desktop owns the window cadence only for a sole client.
+    pub fn enable_task_driven_presentation(&mut self) {
+        self.host.task_driven_presentation = self.sessions.len() == 1;
+    }
+
+    pub fn frame_schedule(&self) -> Option<crysirror_core::vm::FrameSchedule> {
+        let [session] = self.sessions.as_slice() else { return None };
+        if !self.host.task_driven_presentation || session.yielded == VmYield::Halted {
+            return None;
+        }
+        let schedule = session.vm.frame_schedule()?;
+        if self.presentation_pending() || self.native_restores.active(session.id) {
+            return None;
+        }
+        Some(schedule)
+    }
+
     /// Keep displaying the last complete frame while a native callback awaits
     /// resources. This does not block internal image/canvas preparation.
     pub fn presentation_pending(&self) -> bool {
@@ -3261,6 +3451,19 @@ impl Runtime {
         self.physics.invalidate_client(client.0);
         Ok(())
     }
+    /// Overlay known loose files ahead of existing mounts with zero disk probing
+    /// for non-member paths.
+    pub fn mount_loose_files(
+        &mut self,
+        client: ClientId,
+        files: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        core(self.host.fs.mount_loose_files(client, files))?;
+        self.assets
+            .refresh_storage(client, core(self.host.fs.storage(client))?)?;
+        self.physics.invalidate_client(client.0);
+        Ok(())
+    }
     pub fn all_halted(&self) -> bool {
         !self.native_restores.any_active() && !self.host.native_restore_requests.any_active()
             && self.sessions.iter().all(|s| s.yielded == VmYield::Halted)
@@ -3529,9 +3732,16 @@ impl Runtime {
         self.native_restores.invalidate(native_restore_epoch);
         self.host.native_restore_requests.invalidate();
         scene.restore_frame(services.frame);
+        // Do not synthesize a retirement in a replacement VM or allow a
+        // restored descriptor to inherit another VM's terminal lease.
+        for (key, progress) in self.world_video_notices.drain() {
+            self.videos.remove(&key);
+            self.assets.remove_surface(ClientId(key.0), progress.slot);
+        }
         self.sessions = staged_sessions;
         self.host.scene = scene;
         self.host.clock_ms = services.clock_ms;
+        self.host.presentation_clock_ms = None;
         engine.ui.reset_input_after_restore();
         engine.input_routes.reset_input_after_restore();
         self.host.engine = engine;
@@ -3676,6 +3886,255 @@ mod tests {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desktop/project.json");
         let r = Runtime::load(&p, tmp.path()).unwrap();
         (tmp, r)
+    }
+    #[test]
+    fn world_video_opt_in_is_transport_only_and_preserves_picture_ordinals() -> Result<()> {
+        use crysirror_core::vm::{VmAdapter, WorldVideoNotice as Notice};
+        use crysirror_video::{Container, Frame, VideoInfo, VideoStream};
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Event { Frame(u64), Status(Notice) }
+        struct Observer(Rc<RefCell<Vec<Event>>>, bool);
+        impl VmAdapter for Observer {
+            fn engine_id(&self) -> &'static str { "world-video-test" }
+            fn snapshot_schema(&self) -> u32 { 1 }
+            fn step(&mut self, _: &mut dyn HostServices, _: InputFrame, _: u32) -> crysirror_core::Result<VmYield> {
+                unreachable!("test only calls the transport, not a VM/game")
+            }
+            fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> { Ok(Vec::new()) }
+            fn restore(&mut self, _: &[u8]) -> crysirror_core::Result<()> { Ok(()) }
+            fn video_frame_published(&mut self, _: &mut dyn HostServices, _: &str, ordinal: u64) -> crysirror_core::Result<()> {
+                self.0.borrow_mut().push(Event::Frame(ordinal));
+                Ok(())
+            }
+            fn observes_world_video(&self, _: &str) -> bool { self.1 }
+            fn world_video_notice(&mut self, _: &str, notice: Notice) -> crysirror_core::Result<()> {
+                self.0.borrow_mut().push(Event::Status(notice));
+                Ok(())
+            }
+        }
+        // No movie, decoder, display or device is opened. Inject only a
+        // bounded picture iterator into the existing Player/publisher.
+        struct Fixture(VideoInfo, u64, bool);
+        impl VideoStream for Fixture {
+            fn info(&self) -> &VideoInfo { &self.0 }
+            fn next_frame(&mut self) -> Result<Option<Frame>> {
+                if self.1 == 2 && self.2 {
+                    anyhow::bail!("controlled picture provider error");
+                }
+                let pts = [0, 33, 107];
+                let Some(&t) = pts.get(self.1 as usize) else { return Ok(None); };
+                self.1 += 1;
+                Ok(Some(Frame { pts_ms: t, width: 1, height: 1, rgba: vec![t as u8, 0, 0, 255] }))
+            }
+            fn rewind(&mut self) -> Result<()> { self.1 = 0; Ok(()) }
+        }
+
+        let client = ClientId(1);
+        let command = |runtime: &mut Runtime, name: &str, time: Option<u64>| -> Result<()> {
+            let video = time.map(|time_ms| serde_json::json!({
+                "time_ms": time_ms, "playing": false, "asset": "__p604-no-test-media__.m2v"
+            }));
+            let bytes = serde_json::to_vec(&serde_json::json!({"world": [
+                {"op": "set_video", "name": name, "video": video}
+            ]}))?;
+            core(runtime.host.submit_engine(client, 1, &bytes))?;
+            Ok(())
+        };
+        let seed = |runtime: &mut Runtime, name: &str, fail: bool| -> Result<()> {
+            command(runtime, name, Some(0))?;
+            let player = crysirror_video::Player::new(
+                Box::new(Fixture(VideoInfo {container: Container::Mpeg, width: 1, height: 1, fps: None}, 0, fail)), false)?;
+            runtime.videos.insert((1, name.into()), VideoPlayback {
+                asset: "__p604-no-test-media__.m2v".into(), looping: false, player, synced_ms: 0, published: 0,
+            });
+            Ok(())
+        };
+
+        for enabled in [false, true] {
+            let (_tmp, mut r) = runtime();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let session = &mut r.sessions[0];
+            session.vm = Box::new(Observer(events.clone(), enabled));
+            session.yielded = VmYield::WaitForInput;
+            seed(&mut r, "unique-a", false)?;
+            r.sync_videos()?;
+            assert_eq!(
+                r.assets.surface(client, "__surface/1000").unwrap().rgba.as_ref(),
+                &[0, 0, 0, 255]
+            );
+            // One host tick crosses picture 1 at 33ms and presents 2 at 107ms.
+            command(&mut r, "unique-a", Some(107))?;
+            r.sync_videos()?;
+            r.sync_videos()?; // no duplicate last frame or decoder status
+            assert_eq!(
+                r.assets.surface(client, "__surface/1000").unwrap().rgba.as_ref(),
+                &[107, 0, 0, 255]
+            );
+            command(&mut r, "unique-a", None)?;
+            r.sync_videos()?;
+            assert!(r.video_status(client, "unique-a").is_none());
+            assert_eq!(r.assets.surface(client, "__surface/1000").is_none(), enabled);
+            let expected = if enabled {
+                vec![Event::Frame(0), Event::Status(Notice::FirstPicture), Event::Frame(2),
+                     Event::Status(Notice::DecoderEof), Event::Status(Notice::Retired)]
+            } else { vec![Event::Frame(0), Event::Frame(2)] };
+            assert_eq!(*events.borrow(), expected);
+
+            events.borrow_mut().clear();
+            seed(&mut r, "unique-b", true)?;
+            r.sync_videos()?;
+            command(&mut r, "unique-b", Some(33))?;
+            assert_eq!(r.sync_videos().is_ok(), enabled);
+            if enabled {
+                r.sync_videos()?;
+                assert_eq!(events.borrow().iter().filter(|e|
+                    matches!(e, Event::Status(Notice::DecoderFailed(message)) if message.contains("controlled"))
+                ).count(), 1);
+                assert!(!events.borrow().contains(&Event::Status(Notice::DecoderEof)));
+            } else {
+                assert_eq!(*events.borrow(), [Event::Frame(0)]);
+            }
+            command(&mut r, "unique-b", None)?;
+            r.sync_videos()?;
+
+            events.borrow_mut().clear();
+            command(&mut r, "unique-c", Some(0))?;
+            assert_eq!(r.sync_videos().is_ok(), enabled);
+            if enabled {
+                r.sync_videos()?;
+                assert!(matches!(&events.borrow()[..], [Event::Status(Notice::DecoderFailed(_))]));
+            } else {
+                assert!(events.borrow().is_empty());
+            }
+            command(&mut r, "unique-c", None)?;
+            r.sync_videos()?;
+            assert_eq!(events.borrow().contains(&Event::Status(Notice::Retired)), enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly authorized local retail M2V"]
+    fn subscribed_world_mpeg_uses_scoped_reader_not_whole_asset_and_retires() -> Result<()> {
+        use crysirror_core::{Error, service::AssetReader, vfs::VfsProvider, vm::{VmAdapter, WorldVideoNotice as Notice}};
+        use std::{cell::RefCell, io::{Read, Seek, SeekFrom}, rc::Rc, sync::{Mutex, atomic::{AtomicUsize, Ordering}}};
+
+        struct Reader { file: Mutex<std::fs::File>, size: u64, largest: AtomicUsize }
+        impl AssetReader for Reader {
+            fn len(&self) -> crysirror_core::Result<u64> { Ok(self.size) }
+            fn read_at(&self, offset: u64, bytes: &mut [u8]) -> crysirror_core::Result<usize> {
+                if bytes.len() > 1 << 20 { return Err(Error::Limit("decoder requested whole movie")); }
+                self.largest.fetch_max(bytes.len(), Ordering::Relaxed);
+                let mut f = self.file.lock().unwrap();
+                f.seek(SeekFrom::Start(offset)).and_then(|_| f.read(bytes)).map_err(|e| Error::Io(e.to_string()))
+            }
+        }
+        struct Source(Arc<Reader>);
+        impl VfsProvider for Source {
+            fn kind(&self) -> &'static str { "installed-mpeg-fixture" }
+            fn read(&self, _: &str) -> crysirror_core::Result<Vec<u8>> { Err(Error::Limit("whole reads disabled by fixture")) }
+            fn open(&self, relative: &str) -> crysirror_core::Result<Arc<dyn AssetReader>> {
+                if relative == "intro.m2v" { Ok(self.0.clone()) } else { Err(Error::NotFound) }
+            }
+            fn exists(&self, relative: &str) -> bool { relative == "intro.m2v" }
+        }
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event { Frame(u64), Status(Notice) }
+        struct Observer(Rc<RefCell<Vec<Event>>>);
+        impl VmAdapter for Observer {
+            fn engine_id(&self) -> &'static str { "world-video-reader-test" }
+            fn snapshot_schema(&self) -> u32 { 1 }
+            fn step(&mut self, _: &mut dyn HostServices, _: InputFrame, _: u32) -> crysirror_core::Result<VmYield> {
+                unreachable!("module test does not run a game")
+            }
+            fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> { Ok(Vec::new()) }
+            fn restore(&mut self, _: &[u8]) -> crysirror_core::Result<()> { Ok(()) }
+            fn video_frame_published(&mut self, _: &mut dyn HostServices, _: &str, i: u64) -> crysirror_core::Result<()> {
+                self.0.borrow_mut().push(Event::Frame(i)); Ok(())
+            }
+            fn observes_world_video(&self, _: &str) -> bool { true }
+            fn streams_world_mpeg(&self, name: &str) -> bool { name == "stream-unique" }
+            fn world_video_notice(&mut self, _: &str, notice: Notice) -> crysirror_core::Result<()> {
+                self.0.borrow_mut().push(Event::Status(notice)); Ok(())
+            }
+        }
+
+        let file = std::fs::File::open(std::env::var_os("CRYSIRROR_SWITCH_M2V").context("explicit installed movie path")?)?;
+        let size = file.metadata()?.len();
+        ensure!(size > 64 << 20);
+        let reader = Arc::new(Reader { file: Mutex::new(file), size, largest: AtomicUsize::new(0) });
+        let (_profile, mut runtime) = runtime();
+        let client = ClientId(1);
+        runtime.mount_provider(client, "source", Arc::new(Source(reader.clone())))?;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        runtime.sessions[0].vm = Box::new(Observer(events.clone()));
+        runtime.sessions[0].yielded = VmYield::WaitForInput;
+        let submit = |r: &mut Runtime, name: &str, asset: Option<&str>| -> Result<()> {
+            let video = asset.map(|path| serde_json::json!({"asset": path, "time_ms": 0, "playing": false}));
+            core(r.host.submit_engine(client, 1, &serde_json::to_vec(
+                &serde_json::json!({"world": [{"op": "set_video", "name": name, "video": video}]})
+            )?))?;
+            r.sync_videos()
+        };
+        submit(&mut runtime, "unchanged-buffered", Some("source/intro.m2v"))?;
+        assert!(matches!(&events.borrow()[..], [Event::Status(Notice::DecoderFailed(s))] if s.contains("whole reads disabled")));
+        submit(&mut runtime, "unchanged-buffered", None)?;
+        events.borrow_mut().clear();
+
+        submit(&mut runtime, "stream-unique", Some("source/intro.m2v"))?;
+        runtime.sync_videos()?;
+        assert_eq!(&*events.borrow(), &[Event::Frame(0), Event::Status(Notice::FirstPicture)]);
+        assert_eq!(reader.largest.load(Ordering::Relaxed), 1 << 20);
+        assert!(runtime.assets.surface(client, "__surface/1000").is_some());
+        assert_eq!(runtime.video_status(client, "stream-unique").map(|s| (s.width, s.height)), Some((1280,720)));
+        submit(&mut runtime, "stream-unique", None)?;
+        assert_eq!(events.borrow().last(), Some(&Event::Status(Notice::Retired)));
+        assert!(runtime.assets.surface(client, "__surface/1000").is_none());
+        assert!(!events.borrow().contains(&Event::Status(Notice::DecoderEof)));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rgba_upload_preserves_legacy_png_and_releases_frozen_lease() {
+        let (_tmp, mut runtime) = runtime();
+        let client = ClientId(1);
+        let mut rgba: Arc<[u8]> = [250, 12, 50, 255, 29, 51, 75, 81].into();
+        let hash = blake3::hash(&rgba);
+        let expected = crysirror_image::encode_png_channels(
+            &crysirror_image::ImageSurface { width: 2, height: 1, rgba: rgba.to_vec() },
+            crysirror_image::PngChannels::Rgba,
+        ).unwrap();
+        assert!(runtime.host.upload_rgba_lease(ClientId(999), 13, 2, 1, rgba.clone()).is_err());
+        assert!(runtime.host.upload_rgba_lease(client, 13, 2, 2, rgba.clone()).is_err());
+        assert!(runtime.host.upload_rgba_lease(client, 13, 0, 1, rgba.clone()).is_err());
+        let path = runtime.host.upload_rgba_lease(client, 13, 2, 1, rgba.clone()).unwrap();
+        assert_eq!(path.relative(), format!("__crysirror/13-2-1-{hash}.png"));
+        let frozen = runtime.host.published_image_resource(client, path.relative()).unwrap().unwrap();
+        let old = Arc::downgrade(&rgba);
+        assert!(Arc::ptr_eq(&frozen.rgba(), &rgba));
+        assert_eq!(frozen.size(), [2, 1]);
+        assert!(!frozen.opaque());
+        assert!(runtime.host.published_image_resource(ClientId(999), path.relative()).is_err());
+        assert_eq!(runtime.host.generated.last().unwrap().2, expected);
+        // The borrowed route uses the same namespace and content hash.
+        assert_eq!(runtime.host.upload_rgba(client, 13, 2, 1, &rgba).unwrap(), path);
+        assert_eq!(runtime.host.generated.last().unwrap().2, expected);
+        // Unity writes to its current revision with Arc::make_mut. A frozen
+        // renderer reader sees the old snapshot even after path retirement.
+        Arc::make_mut(&mut rgba)[7] = 255;
+        let next = runtime.host.upload_rgba_lease(client, 13, 2, 1, rgba.clone()).unwrap();
+        assert_ne!(next, path);
+        let newer = runtime.host.published_image_resource(client, next.relative()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&newer.rgba(), &rgba));
+        assert!(newer.opaque());
+        runtime.host.release_image_resource(client, path.relative()).unwrap();
+        assert!(runtime.host.published_image_resource(client, path.relative()).unwrap().is_none());
+        assert_eq!(frozen.rgba()[7], 81);
+        assert!(old.upgrade().is_some());
+        drop(frozen);
+        assert!(old.upgrade().is_none());
     }
     #[test]
     fn fullscreen_observation_is_scoped_physical_metadata_not_a_queued_ui_request() {

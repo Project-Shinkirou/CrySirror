@@ -10,7 +10,12 @@
 //! system's particles with the script's: they are presented as given (the
 //! emitter's explicit particles) and read back until playback restarts;
 //! unlike Unity, the system does not simulate them further.
+//! EmitParams on a renderer-less system instead feeds live, script-visible
+//! particles. These carry birth attributes independently of current values.
 pub(crate) mod legacy;
+mod jobs_2019;
+mod playback55;
+mod script;
 mod rest;
 mod sub_emitters;
 use super::{on, props};
@@ -30,6 +35,8 @@ struct Playback {
     origin: f64,
     paused_time: f32,
     initialized: bool,
+    /// Old Standalone keeps a paused clock when Clear stops a 5.5 emitter.
+    legacy55_resume: bool,
     /// Bumped when live particles are discarded (Clear, Stop with
     /// StopEmittingAndClear, restarting Simulate); the presented VFX
     /// system restarts with it.
@@ -60,10 +67,12 @@ pub(crate) struct Particles {
     state: HashMap<i32, Playback>,
     published: HashMap<i32, Published>,
     mirrors: HashMap<i32, Mirror>,
+    scripted: HashMap<i32, script::Simulation>,
     /// Script-set particles (engine frame) by system, with the restart
     /// epoch they belong to and a revision.
     explicit: HashMap<i32, (u64, u64, Vec<crysirror_vfx::Particle>)>,
     explicit_revision: u64,
+    jobs: jobs_2019::Jobs,
     /// Scripted `Emit` totals by system for its restart epoch.
     emitted: HashMap<i32, (u64, u64)>,
     emit_params_reported: bool,
@@ -83,6 +92,30 @@ impl Engine {
 }
 
 
+/// A destroyed component no longer owns a simulation, including emitters
+/// rendered solely by a Canvas. Dropping the module entries also releases
+/// their managed roots. This runs with the world locked, so never query it.
+pub(crate) fn forget(e: &Engine, id: i32) -> R<()> {
+    e.particles()?.forget_system(id);
+    Ok(())
+}
+
+impl Particles {
+    fn forget_system(&mut self, id: i32) {
+        self.scripted.remove(&id);
+        self.published.remove(&id);
+        self.mirrors.remove(&id);
+        self.explicit.remove(&id);
+        self.emitted.remove(&id);
+        self.state.remove(&id);
+        let count = self.values.len();
+        self.values.retain(|(owner, _), _| *owner != id);
+        if self.values.len() != count {
+            self.values_revision += 1;
+        }
+    }
+}
+
 fn playback(e: &Engine, id: i32) -> R<Playback> {
     if let Some(p) = e.particles()?.state.get(&id).copied()
         && p.initialized
@@ -98,8 +131,13 @@ fn playback(e: &Engine, id: i32) -> R<Playback> {
 
 fn set_playback(e: &Engine, id: i32, f: impl FnOnce(&mut Playback)) -> R<()> {
     let mut p = playback(e, id)?;
+    let old_epoch = p.restarts;
     f(&mut p);
-    e.particles()?.state.insert(id, p);
+    let mut state = e.particles()?;
+    if p.restarts != old_epoch && state.scripted.remove(&id).is_some() {
+        state.published.remove(&id);
+    }
+    state.state.insert(id, p);
     Ok(())
 }
 
@@ -214,6 +252,9 @@ fn serialized_path(module: &str, prop: &str) -> (String, bool) {
         ("RotationOverLifetimeModule" | "RotationBySpeedModule", "z") => "curve",
         ("TextureSheetAnimationModule", "numTilesX") => "tilesX",
         ("TextureSheetAnimationModule", "numTilesY") => "tilesY",
+        ("TextureSheetAnimationModule", "animation") => "animationType",
+        ("TextureSheetAnimationModule", "cycleCount") => "cycles",
+        ("TextureSheetAnimationModule", "useRandomRow") => "randomRow",
         ("ForceOverLifetimeModule", "randomized") => "randomizePerFrame",
         ("InheritVelocityModule", "mode") => "m_Mode",
         ("InheritVelocityModule", "curve") => "m_Curve",
@@ -325,10 +366,10 @@ fn collect_refs(v: &Value, out: &mut Vec<ObjectRef>) {
 }
 
 fn get_value(e: &Engine, vm: &mut Runtime, ps: i32, module: &str, prop: &str, key_suffix: &str, ty: &TypeHandle) -> R<Value> {
-    if let Some(axis) = lifetime_axis_multiplier(module, prop) {
+    if let Some(axis) = curve_multiplier_source(module, prop) {
         let curve_ty = e.managed_type(vm, "UnityEngine.ParticleSystem+MinMaxCurve")?;
         let Value::Struct(curve) = get_value(e, vm, ps, module, axis, key_suffix, &curve_ty)?
-            else { return Err(host("particle axis is not a MinMaxCurve")); };
+            else { return Err(host("particle property is not a MinMaxCurve")); };
         let mut mode = 0;
         let mut multiplier = 0.;
         let mut constant = 0.;
@@ -364,18 +405,23 @@ fn get_value(e: &Engine, vm: &mut Runtime, ps: i32, module: &str, prop: &str, ke
     Ok(v)
 }
 
-fn lifetime_axis_multiplier<'a>(module: &str, prop: &'a str) -> Option<&'a str> {
-    if !matches!(module, "ForceOverLifetimeModule" | "VelocityOverLifetimeModule" | "RotationOverLifetimeModule") {
-        return None;
+fn curve_multiplier_source<'a>(module: &str, prop: &'a str) -> Option<&'a str> {
+    // Curve and multiplier must share a single cached managed value.
+    let curve = prop.strip_suffix("Multiplier")?;
+    match (module, curve) {
+        ("ForceOverLifetimeModule" | "VelocityOverLifetimeModule" | "RotationOverLifetimeModule", "x" | "y" | "z")
+        | ("EmissionModule", "rateOverTime" | "rateOverDistance")
+        | ("InheritVelocityModule", "curve")
+        | ("TextureSheetAnimationModule", "frameOverTime" | "startFrame") => Some(curve),
+        _ => None,
     }
-    prop.strip_suffix("Multiplier").filter(|axis| matches!(*axis, "x" | "y" | "z"))
 }
 
 fn set_value(e: &Engine, vm: &mut Runtime, ps: i32, module: &str, prop: &str, key_suffix: &str, v: Value) -> R<()> {
-    if let Some(axis) = lifetime_axis_multiplier(module, prop) {
+    if let Some(axis) = curve_multiplier_source(module, prop) {
         let ty = e.managed_type(vm, "UnityEngine.ParticleSystem+MinMaxCurve")?;
         let Value::Struct(mut curve) = get_value(e, vm, ps, module, axis, key_suffix, &ty)?
-            else { return Err(host("particle axis is not a MinMaxCurve")); };
+            else { return Err(host("particle property is not a MinMaxCurve")); };
         set_struct_field(vm, &mut curve, &ty, "m_CurveMultiplier", v.clone())?;
         set_struct_field(vm, &mut curve, &ty, "m_ConstantMax", v)?;
         return set_value(e, vm, ps, module, axis, key_suffix, Value::Struct(curve));
@@ -407,6 +453,9 @@ fn owner(e: &Engine, vm: &mut Runtime, first: &Value, by_module: bool) -> R<Opti
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     rest::install(vm, e);
+    jobs_2019::install(vm, e);
+    script::install(vm, e);
+    playback55::install(vm, e);
     on(vm, e, PS, &["Play"], 1, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         let now = e.clock()?.time;
@@ -515,15 +564,22 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, PS, &["GetParticles"], arity, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
             let Value::Object(array) = a[1] else { return Err(host("GetParticles: null particle array")) };
-            let capacity = vm.array_values(&a[1])?.len();
+            let crysirror_dotnet::clr::value::ObjectData::Array { elements, .. } = vm.heap.get(array)? else {
+                return Err(host("GetParticles: expected particle array"));
+            };
+            let capacity = elements.len();
             // A negative size (2019 wrappers pass -1) means the whole array.
             let size = match arity { 1 => capacity, _ => usize::try_from(a[2].as_i32()?).map_or(capacity, |n| n.min(capacity)) };
             let offset = if arity == 3 { a[3].as_i32()?.max(0) as usize } else { 0 };
             let particles = live(e, id)?;
             let ty = particle_layout(e, vm)?;
+            if size == 0 || offset >= particles.len() {
+                return Ok(Some(Value::I32(0)));
+            }
+            let frame = particle_io_frame(e, vm, id)?.ok_or_else(|| host("unpublished particle system"))?;
             let mut n = 0;
             for (i, p) in particles.iter().skip(offset).take(size).enumerate() {
-                let value = to_unity(e, vm, &ty, id, p)?;
+                let value = to_unity_in_frame(e, vm, &ty, &frame, p)?;
                 vm.write_byref(&crysirror_dotnet::clr::value::ManagedByRef::ArrayElement { array, index: i }, value)?;
                 n += 1;
             }
@@ -538,9 +594,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let offset = if arity == 3 { a[3].as_i32()?.max(0) as usize } else { 0 };
             // SetParticles with an offset replaces from that index on.
             let mut list = if offset > 0 { live(e, id)?.into_iter().take(offset).collect() } else { Vec::new() };
-            for item in items.iter().take(size) {
-                if let Some(p) = from_unity(e, vm, id, item, list.len() as u64)? {
-                    list.push(p);
+            if size > 0 && let Some(frame) = particle_io_frame(e, vm, id)? {
+                for item in items.iter().take(size) {
+                    if let Some(p) = from_unity_in_frame(e, vm, &frame, item, list.len() as u64)? {
+                        list.push(p);
+                    }
                 }
             }
             let restarts = playback(e, id)?.restarts;
@@ -551,17 +609,22 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    for arity in [1usize, 2, 3, 4] {
-        on(vm, e, PS, &["TriggerSubEmitter", "Internal_TriggerSubEmitter"], arity, false, |e, _, _| {
+    for (names, arities) in [
+        (&["TriggerSubEmitter", "Internal_TriggerSubEmitter"][..], &[1usize, 2, 3, 4][..]),
+        (&["TriggerSubEmitterForParticle_Injected"][..], &[2usize][..]),
+    ] {
+      for &arity in arities {
+        on(vm, e, PS, names, arity, false, |e, _, _| {
             let first = e.particles().map(|mut p| !std::mem::replace(&mut p.reported, true)).unwrap_or(false);
             if first {
                 e.warn("ParticleSystem.TriggerSubEmitter: manual sub-emitters are not converted");
             }
             Ok(None)
         });
+      }
     }
-    // Emit(count) spawns with the system's own initial values. EmitParams
-    // and legacy particle overrides are not applied (reported once).
+    // The regular renderer consumes emission totals. An independent script
+    // simulation also needs the explicit attributes of every spawn.
     on(vm, e, PS, &["Emit_Internal"], 1, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         emit(e, id, a[1].as_i32()?)?;
@@ -578,10 +641,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         emit(e, id, 1)?;
         Ok(None)
     });
-    on(vm, e, PS, &["Emit_Injected", "Internal_Emit"], 2, false, |e, _, a| {
+    on(vm, e, PS, &["Emit_Injected", "Internal_Emit"], 2, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        report_params(e)?;
-        emit(e, id, a[2].as_i32()?)?;
+        let count = a[2].as_i32()?;
+        if !script::emit(e, vm, id, &a[1], count)? {
+            report_params(e)?;
+            emit(e, id, count)?;
+        }
         Ok(None)
     });
     // Without simulated particles there are no collision events.
@@ -762,6 +828,9 @@ fn live(e: &Engine, id: i32) -> R<Vec<crysirror_vfx::Particle>> {
         return Ok(list);
     }
     let elapsed = elapsed(e, id)?;
+    if let Some(sim) = e.particles()?.scripted.get_mut(&id) {
+        return sim.snapshot(elapsed);
+    }
     let restarts = playback(e, id)?.restarts;
     let emitted_total = emitted(e, id)?;
     let mut s = e.particles()?;
@@ -825,6 +894,34 @@ fn published_frame(e: &Engine, id: i32) -> R<Option<Published>> {
     Ok(e.particles()?.published.get(&id).map(|p| Published { system: crysirror_vfx::SystemSpec::default(), engine: p.engine, unity: p.unity, local: p.local }))
 }
 
+fn particle_io_frame(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Published>> {
+    let already_published = published_frame(e, id)?;
+    if already_published.is_some() || !playback55::verified(vm, e) {
+        return Ok(already_published);
+    }
+    // The old standalone API works with no active draw pass. Ask the live
+    // World and imported settings for the same coordinate frame the
+    // retained renderer uses; do not register a synthetic emitter.
+    let fields = effective_fields(e, vm, id)?;
+    let local = match fields.int("moveWithTransform").unwrap_or(0) {
+        0 => true,
+        1 => false,
+        _ => return Err(host("Unity 5.5 ParticleSystem: custom simulation space before publication is not implemented")),
+    };
+    let unity = {
+        let world = e.world()?;
+        world.world_matrix(world.transform_of(world.owner(id)?)?)?
+    };
+    if !unity.is_finite() || unity.determinant() == 0.0 {
+        return Err(host("Unity 5.5 ParticleSystem: invalid simulation transform"));
+    }
+    let frame = crate::particles::emitter_frame(&fields, unity);
+    let rotation = glam::Quat::from_array(crate::gltf::mirror_quat(frame.rotation.to_array())).normalize();
+    let position = glam::Vec3::from(crate::gltf::mirror_point(frame.position.to_array()));
+    let engine = glam::Mat4::from_rotation_translation(rotation, position);
+    Ok(Some(Published { system: crysirror_vfx::SystemSpec::default(), engine, unity, local }))
+}
+
 fn srgb(e: &Engine) -> R<bool> {
     Ok(e.settings()?.quality.color_space == 1)
 }
@@ -853,19 +950,19 @@ fn engine_point(p: &Published, v: glam::Vec3, point: bool) -> glam::Vec3 {
 }
 
 fn to_unity(e: &Engine, vm: &mut Runtime, layout: &crate::native::math::Layout, id: i32, p: &crysirror_vfx::Particle) -> R<Value> {
-    let published = {
-        let s = e.particles()?;
-        let pb = s.published.get(&id).ok_or_else(|| host("unpublished particle system"))?;
-        Published { system: crysirror_vfx::SystemSpec::default(), engine: pb.engine, unity: pb.unity, local: pb.local }
-    };
+    let frame = particle_io_frame(e, vm, id)?.ok_or_else(|| host("unpublished particle system"))?;
+    to_unity_in_frame(e, vm, layout, &frame, p)
+}
+
+fn to_unity_in_frame(e: &Engine, vm: &mut Runtime, layout: &crate::native::math::Layout, published: &Published, p: &crysirror_vfx::Particle) -> R<Value> {
     let linear = srgb(e)?;
     let gamma = |c: f32| {
         let c = c.clamp(0., 1.);
         let c = if linear { if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1. / 2.4) - 0.055 } } else { c };
         (c * 255.).round()
     };
-    let position = unity_point(&published, glam::Vec3::from(p.position), true);
-    let velocity = unity_point(&published, glam::Vec3::from(p.velocity), false);
+    let position = unity_point(published, glam::Vec3::from(p.position), true);
+    let velocity = unity_point(published, glam::Vec3::from(p.velocity), false);
     let Value::Struct(mut s) = vm.default_value(&layout.ty)? else { return Err(host("ParticleSystem.Particle layout")) };
     for field in &layout.fields {
         let name = vm.assembly(field.assembly)?.field(field.token)?.name.clone();
@@ -887,11 +984,11 @@ fn to_unity(e: &Engine, vm: &mut Runtime, layout: &crate::native::math::Layout, 
 }
 
 fn from_unity(e: &Engine, vm: &mut Runtime, id: i32, item: &Value, index: u64) -> R<Option<crysirror_vfx::Particle>> {
-    let published = {
-        let s = e.particles()?;
-        let Some(pb) = s.published.get(&id) else { return Ok(None) };
-        Published { system: crysirror_vfx::SystemSpec::default(), engine: pb.engine, unity: pb.unity, local: pb.local }
-    };
+    let Some(frame) = particle_io_frame(e, vm, id)? else { return Ok(None) };
+    from_unity_in_frame(e, vm, &frame, item, index)
+}
+
+fn from_unity_in_frame(e: &Engine, vm: &mut Runtime, published: &Published, item: &Value, index: u64) -> R<Option<crysirror_vfx::Particle>> {
     let linear = srgb(e)?;
     let Value::Struct(s) = crate::native::math::deref(vm, item)? else { return Err(host("ParticleSystem.Particle value")) };
     let mut fields = HashMap::new();
@@ -904,8 +1001,8 @@ fn from_unity(e: &Engine, vm: &mut Runtime, id: i32, item: &Value, index: u64) -
         return Ok(None);
     }
     let vec = |vm: &mut Runtime, n: &str| fields.get(n).map(|v| e.layouts.vec3(vm, v)).transpose().map(|v| v.unwrap_or(glam::Vec3::ZERO));
-    let position = engine_point(&published, vec(vm, "m_Position")?, true);
-    let velocity = engine_point(&published, vec(vm, "m_Velocity")?, false);
+    let position = engine_point(published, vec(vm, "m_Position")?, true);
+    let velocity = engine_point(published, vec(vm, "m_Velocity")?, false);
     let size = vec(vm, "m_StartSize")?;
     let rotation = vec(vm, "m_Rotation")?;
     let color = match fields.get("m_StartColor") { Some(v) => e.layouts.read(vm, "UnityEngine.Color32", v)?, None => vec![255.; 4] };
@@ -1070,4 +1167,23 @@ pub(crate) mod test_hooks {
             p.paused_time = t;
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn particle_multiplier_sources_share_the_serialized_curve() {
+    for (module, property, path) in [
+        ("EmissionModule", "rateOverDistance", "EmissionModule.rateOverDistance"),
+        ("EmissionModule", "rateOverTime", "EmissionModule.rateOverTime"),
+        ("InheritVelocityModule", "curve", "InheritVelocityModule.m_Curve"),
+        ("TextureSheetAnimationModule", "startFrame", "UVModule.startFrame"),
+        ("TextureSheetAnimationModule", "frameOverTime", "UVModule.frameOverTime"),
+        ("RotationOverLifetimeModule", "z", "RotationModule.curve"),
+    ] {
+        let name = format!("{property}Multiplier");
+        assert_eq!(curve_multiplier_source(module, &name), Some(property));
+        assert_eq!(serialized_path(module, property), (path.into(), false));
+        assert_eq!(serialized_path(module, &name), (path.into(), true));
+    }
+    assert_eq!(curve_multiplier_source("NoiseModule", "octaveMultiplier"), None);
 }

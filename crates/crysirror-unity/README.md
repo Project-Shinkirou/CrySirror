@@ -10,6 +10,47 @@ decodes MonoBehaviour fields under a consumer-supplied schema (see
 `tools/unity_managed_schema.py`); `gltf.rs` assembles hierarchies into GLB for
 the world renderer. The default asset reader opens serialized data without executing scripts.
 
+## Unity 1.x assets
+
+The serialized reader supports the big-endian format 5 files found in
+Unity 1.5 Web Player builds and the Unity 1.6.1 macOS standalone player.
+It reads the recursive type trees and 32-bit object references from the
+original files. The original Web Player ZIP supplies the build version
+through `Data/version.plist`.
+
+The `legacy-web` feature builds a tool that inventories serialized objects
+and imports static scenes through CrySirror's shared GLB pipeline.
+
+```sh
+cargo build --release -p crysirror-unity --features legacy-web --bin crysirror-unity-assets
+target/release/crysirror-unity-assets inspect ShaderMatrix.unityweb
+target/release/crysirror-unity-assets scene ShaderMatrix.unityweb shader-matrix-scene
+target/release/crysirror-unity-assets scene GooBall.app/Contents/Data/level3 gooball-scene
+```
+
+The scene import uses the highest mesh LOD and the available material
+textures. ShaderLab materials use the shared shader mapping, which may
+approximate the original. Unity 1.x game execution remains unsupported in
+`crysirror play`. See the [original-build validation](../../docs/validation/unity-1x-assets.md).
+
+The asset reader also handles the recursive formats observed in Unity 2.x
+and 3.x and the framed type trees used in Unity 6.6, 6.7 and 7.0 beta.
+UnityFS 9 archives use the per-block storage offsets recorded by the writer.
+See the [format and Mono validation](../../docs/validation/unity-serialized-generations.md).
+
+The static importer also loads the format-6 Island projects supplied with
+Unity 2.1.0f5, 2.5.1 and 2.6.1. For an Editor project use
+`crysirror-unity-assets scene "$project/Assets/Islands.unity" "$output" --asset-root "$project"`
+so the references can resolve through its `Assets` and `Library` directories.
+See the [Unity 2.x asset validation](../../docs/validation/unity-2x-assets-2026-12-20.md).
+
+The original Unity 3.2.0f4 and 3.3.0f4 Bootcamp projects use format-8
+geometry. Supply their project directory with `--asset-root` and the original
+Player's `unity default resources` with `--stock-resources`. See the
+[Bootcamp asset validation](../../docs/validation/unity-32-33-assets-2026-12-20.md).
+The [AngryBots asset validation](../../docs/validation/unity-34-35-assets-2026-12-20.md)
+covers the original Unity 3.4.2f3 and 3.5.7f6 projects and stock resources.
+
 ## Standalone player bootstrap (adopt)
 
 The desktop `crysirror play` registry tries this adapter after specialized game
@@ -209,6 +250,28 @@ implementations over CrySirror capabilities (`src/native/bind`):
   logical worker): combining or batch-completing handles completes the
   inputs; deferred parallel-for takes the list length at scheduling.
   Installed test: `installed_kks_samplers_and_gc_mode`.
+- 2019.4 completion pass (contracts recovered from the KKS player's
+  registered native bodies): `srp/modern.rs` carries the 2019 scriptable
+  pipeline ABI over the 2018 CPU cull model — fixed-buffer culling
+  parameters with the original defaults, native `CullingResults` rows owned
+  by the render loop, light/probe index maps, shadow split data, and draws,
+  shadow draws, passes, stereo and OnRenderObject recorded until Submit;
+  automatic 2019 routing runs when GraphicsSettings names a pipeline.
+  `device_settings.rs` keeps the GfxDevice sync points, debug sleeps,
+  memoryless mode and paper white; `Diagnostics.Utils` asserts compile out,
+  errors/warnings log, ForceCrash ends the session. The integrated subsystem
+  registry is empty (no provider manifests ship). Baselib pages
+  (`runtime_services/pages_2019.rs`) validate like Windows (4096-byte pages)
+  but do not fault on NoAccess. Coverage reports disabled. Remote-config
+  helpers only ever see the null map. `VFXExpressionMesh` reads the mesh's
+  vertex image under its reported layout; sphere/capsule/box cast batches
+  reuse the physics sweeps. The second pass binds the rest of 2019.4:
+  DSPGraph (`bind/dsp.rs`, package 0.1.0-preview.5 ABI), clip sample
+  providers, UIR, ray tracing (no device support), BatchRendererGroup,
+  SpriteShape, TextNative, video audio tracks, bundle recompression and
+  `Collider2D.CreateMesh` (lyon non-zero tessellation in place of the
+  player's Clipper/libtess2). See the [2019 completion
+  notes](../../docs/validation/unity-mono-legacy-bindings-2026-12-15.md#2019-completion-pass).
 - `devices.rs`: absent devices behave as absent — gyroscope/compass
   disabled with identity/zero readings, location never enabled, no webcam
   devices (a WebCamTexture stays 16×16, `Play` fails visibly), `Ping`
@@ -235,11 +298,19 @@ implementations over CrySirror capabilities (`src/native/bind`):
 
 - Particles: each active ParticleSystem with an enabled renderer becomes
   an engine VFX entity (`crysirror_vfx`), converted by
-  `particles::convert` from its serialized modules plus script-assigned
+  `particles::convert_pass` from its serialized modules plus script-assigned
   module values (`bind/particles.rs effective_fields`). Playback maps to
   the system's enable/pause flags; Clear and clearing Stop restart it.
   Conversions are cached per input revision, and modules or shaders
-  without an engine equivalent are reported per system SubModule
+  without an engine equivalent are reported per system. The CPU emitter
+  accumulates distance across fixed steps, applies velocity inheritance
+  in world space and samples grid animation by each particle's lifetime.
+  Desktop camera billboards use the original forward shader when the
+  D3D11 programs and vertex inputs are supported. They stream position,
+  normal, color, grid UV and next-frame UV/blend into a client-owned
+  program draw. Transparent passes may read opaque color and reversed
+  depth. This is a single opaque snapshot, so refracting earlier
+  transparent passes is still unsupported. SubModule
   birth/collision/death children become event emitters of the parent
   system (each spawns its total burst count once per event; a birth child
   does not keep emitting over the parent's life); trigger/manual children
@@ -252,7 +323,10 @@ implementations over CrySirror capabilities (`src/native/bind`):
   (fixed-function state, keyword variants, constant buffer, texture and
   sampler tables, property default textures; tag keys are stored
   upper-case) and extracts each variant's D3D11 DXBC program for
-  `crysirror-dxbc`. A variant is the one matching the most enabled
+  `crysirror-dxbc`. The reader accepts flat and segmented D3D11 blobs and
+  merges indices for global and local keywords. ShaderLab Color and
+  Gamma-tagged material values use the project color space. Global shader
+  vectors and colors pass through unchanged. A variant matches the most enabled
   keywords, then with the fewest others, then the first listed; the pixel
   variant is chosen against the vertex variant's keywords.
 - Camera skies on the Mono world path use the enabled camera Skybox's
@@ -262,13 +336,35 @@ implementations over CrySirror capabilities (`src/native/bind`):
   submits the custom sphere's D3D11 passes through the shared program
   renderer, independently of the mesh program switch. The pass order,
   material/global constants, sampler slots and blending come from the
-  original shader. Six-sided geometry, extra shader stages and GrabPass
-  skies are outside this path. Only one screen world camera is selected.
-- Authored BC1, BC3 and BC7 cube textures carry six face-major mip chains
+  original shader. Six-sided skies use one inward-facing quad per face,
+  selected by the sampler declared by each pass. Incomplete layouts are
+  diagnosed. Extra shader stages and GrabPass skies remain unsupported.
+  Only one screen world camera is selected.
+- Authored RGBA8, RGBAHalf, BC1, BC3, unsigned BC6H and BC7 cubemaps carry
+  six face-major mip chains
   in a generated program resource. The wgpu backend uses native BC sampling
   when available, otherwise it expands one face level at a time within the
   asset limit. Program references keep the resource alive during staged
-  uploads and while bound. Unbound reflection probes still use flat ambient.
+  uploads and while bound. BC6H expansion on devices without BC support
+  clamps samples to 8 bits and reports this limitation.
+- Forward programs and closest-probe queries share the renderer's probe
+  usage, importance and bounds. Two baked/custom probes can supply distinct
+  textures, box projection uniforms, HDR intensity and an overlap weight.
+  Scene reflection is used outside local volumes or for the remaining
+  contribution of a single probe in BlendProbesAndSkybox mode. The sky's
+  source mip chain can stand in for missing generated reflection, without
+  specular convolution. Captured realtime probes cannot feed these bindings.
+- Cubemap.Apply publishes a new chain for the next program upload.
+  DynamicGI.UpdateEnvironment projects cubemap or six-sided sky radiance
+  into scene-local diffuse SH. It also handles flat, gradient and custom
+  ambient values. Arbitrary procedural sky shader output is not captured.
+- Built-in camera messages run for the selected world view and synchronous
+  camera targets. Camera.current and the previous render target are restored
+  after a nested pass. Script-controlled mirrors can use oblique clipping,
+  reversed GPU projection and GL.invertCulling. Offscreen rendering uses
+  shared CPU clipping and sampling for opaque and cutout static meshes.
+  Complex lit materials use a diagnosed base-color approximation. See the
+  [runtime checks and limitations](../../docs/validation/unity-camera-environment-2026-12-14.md).
 - PBR and translated passes share the strongest active scene directional
   light, project color conversion and quality shadow switch. The world
   receives a mirrored ray direction and separate intensity. Forward shaders
@@ -278,19 +374,28 @@ implementations over CrySirror capabilities (`src/native/bind`):
   channel and applies the script's shadow intensity to all four channels
   of the destination. Generating the cookie alone does not project it
   onto the scene or implement volumetric clouds.
-- Program draws (`render/static_world/programs.rs`, opt-in with
-  `CRYSIRROR_UNITY_PROGRAMS=1`): a MeshRenderer or SkinnedMeshRenderer
-  whose every submesh
+- Desktop Windows, Linux and macOS enable translated material draws by
+  default for Mono 2017.4, 2018.2 and 2019.4. Set `CRYSIRROR_UNITY_PROGRAMS=0` for the PBR
+  comparison path or `=1` to opt in on other profiles. The switch leaves
+  the independent sky pass alone. Cloth and lightmap atlas receivers keep
+  their existing draw paths. See the [offscreen validation and limits](../../docs/validation/unity-sky-performance-2026-12-14.md).
+  Static program textures decode into staging buffers on demand. A
+  shadow-only companion keeps the alpha source for masked materials
+  without allocating a second copy of every lighting map.
+- Program draws (`render/static_world/programs.rs`): a MeshRenderer or
+  SkinnedMeshRenderer whose every submesh
   material has a ForwardBase (else unlit) pass with a translatable
   vertex/pixel pair is drawn by those original programs as an engine
   `Geometry::Program`. The adapter fills Unity's constant buffers by name
   (object/camera matrices with Direct3D reversed-depth projection, time,
   brightest scene directional light, flat or trilight ambient as L0/L1
   SH, fog, colour-space constants, material and global properties,
+  register-strided scalar, vector and matrix arrays,
   `_ST`/`_TexelSize`), binds Texture2D pixels bottom row first as Unity's
   Direct3D textures are laid out, maps `_CameraDepthTexture`,
   `_GrabTexture`/GrabPass targets and `_CameraOpaqueTexture` to the
-  renderer's opaque depth (reversed) and colour, and converts the pass
+  renderer's opaque depth (reversed) and colour with screen-sized texel
+  uniforms and clamped addressing, and converts the pass
   state and queue. Unset textures use the property's declared default
   (`white`/`black`/`gray`/`bump`/`red`), undeclared ones gray; unbound
   reflection cubemaps fall back to the flat ambient colour. Resolved draws are cached
@@ -298,6 +403,11 @@ implementations over CrySirror capabilities (`src/native/bind`):
   per frame; uploads are bounded per frame by bytes. Shaders that cannot
   be translated or linked are reported once and drawn by the PBR
   approximation.
+  - SpeedTree reads four lanes of each serialized vertex UV channel.
+    Active WindZone components drive the per-renderer Tree asset's
+    strength curves and vertex shader constants. A zero wind quality
+    leaves the tree still. See [wind and post-processing validation](../../docs/validation/unity-wind-smaa-2026-12-13.md)
+    for the measured scope and simulation limits.
   - Skinned renderers deform before the vertex program, as Unity's
     skinning does: the package carries joints, weights and blend-shape
     frame deltas (`ProgramSkin`), each frame supplies the bone palette
@@ -346,6 +456,47 @@ For example, from the project root:
   RoomGirl_Data mscorlib System.Array CombineHashCodes 7 11
 ```
 
+## Unity 3.0 and 3.1 standalone player (serialized format 8)
+
+The Windows x86 Mono profiles for **3.0.0f5** and **3.1.0f4** use
+`mainData` for player settings and the first scene. Later build slots use
+`level0`, `level1`, and so on. The adapter selects the original engine
+module and compact Mono profile, then uses CrySirror's scene, input,
+rendering, audio and save services. The format-8 path supports a subset
+of native object types, including cameras, stock static meshes, materials,
+text assets and inline PCM16 WAV or Ogg Vorbis clips.
+
+See [Unity 3.x standalone validation](../../docs/validation/unity-3x-standalone.md)
+for fixture setup and the scope of the tested behavior.
+
+## Unity 3.5 and 4.7 standalone player (serialized format 9)
+
+The Windows x64 Mono profiles for **3.5.7f6** and the **4.7.2f1 development
+player** still start from `mainData`. Each profile supplies its own
+manager and stripped object layouts. Scene messages, typed component
+queries, keyboard input, camera clears and saved preferences travel through
+CrySirror's native session. See the [3.5 evidence](../../docs/validation/unity-35-win64-bootstrap-2026-12-20.md)
+and [4.7 evidence](../../docs/validation/unity-47-win64-bootstrap-2026-12-20.md)
+for the exact original managed modules and fixture scope.
+
+The 4.0.1f2, 4.1.5f1, 4.2.2f1 and 4.3.4f1 templates and the 4.5.5f1,
+4.6.9f1 and 4.7.2f1 development templates project rigid uncompressed stock
+meshes into the shared world renderer. The
+[stock geometry validation](../../docs/validation/unity-4-stock-geometry-2026-12-20.md)
+records the serialized layouts, managed accessors and world submission.
+
+## Unity 5.0 and 5.1 Win64 Mono player (serialized format 15)
+
+The original nondevelopment 5.0.4f1 and 5.1.5f1 Win64 Players store their
+first scene in `mainData` and later scenes in `level0`, `level1`, and so on.
+The [mainData startup validation](../../docs/validation/unity-50-51-main-data-2026-12-20.md)
+records the exact original framework and the tested scene, resources and callbacks.
+
+The verified original Unity 5.0–5.6 Win64 Mono profiles populate their rigid
+stock meshes from the separate format-15 or format-17 resource file. The
+[stock geometry validation](../../docs/validation/unity-5-stock-geometry-2026-12-20.md)
+records the original accessors, model submission and desktop raster runs.
+
 ## Unity 5.6 player data (serialized format 17)
 
 The COM3D2 5.6.4p2 profile reads object tables with 64-bit path IDs and
@@ -353,6 +504,22 @@ The COM3D2 5.6.4p2 profile reads object tables with 64-bit path IDs and
 `.resS` data, material texture bindings, and uncompressed static mesh
 channels. The [COM3D2 startup validation](../../docs/validation/com3d2.md)
 uses these readers on the retail title scene.
+
+## Unity 2019 serialized resources
+
+The shared serialized reader accepts the inline headers used by formats
+18–21. Format 20 reference type rows end after their optional type tree,
+and format 21 adds the reference identity strings. An ignored fixture test
+opens the original Win64 support packages' default resource files for
+2019.1.15f1, 2019.2.23f1 and 2019.3.17f1. It resolves the built-in Cube
+record in format 19, 20 and 21 respectively. The files contain 72, 77 and
+78 objects. The test sets `UNITY_2019_STOCK_ASSETS` to the directory
+containing the three extracted release directories. This evidence covers
+resource envelopes and object lookup.
+
+The [Win64 Mono startup tests](../../docs/validation/unity-191-192-2026-12-20.md)
+also run the original 2019.1 through 2019.3 managed wrappers through
+initialization, scene loading and scene unloading.
 
 ## Unity 2020+ data (serialized format 22, UnityFS)
 
@@ -375,6 +542,14 @@ uses these readers on the retail title scene.
   metadata-only assemblies regenerated by Cpp2IL with its attribute
   processors) under Unity's serializer rules, for scripts no bundle carries.
 - `classes::resource_container_64`: `ResourceManager` with 64-bit path ids.
+
+The [Unity 7 format-28 asset tests](../../docs/validation/unity-7-builtin-textures-2026-12-20.md)
+decode the stripped built-in textures from the original Linux CoreCLR
+Player support package through the shared image decoder.
+
+The [Mono line and trail tests](../../docs/validation/unity-mono-ribbon-2026-12-20.md)
+exercise explicit trail points, endpoint widths and colors, and shared CPU
+mesh baking on three original Linux standalone profiles.
 
 Owner-corpus evidence (甘夏ろけーしょん, Unity 6000.0.65f1):
 `UNITY6_BUNDLES=<game> UNITY6_DATA=<game>/AmanatsuLocation_Data UNITY6_ASSEMBLIES=<cpp2il dummy dir> cargo test --release -p crysirror-unity --test unity6_bundles -- --ignored`.
@@ -465,3 +640,10 @@ and `ResourceManager` have fixed readers).
   consumer.
 - `events.rs`: `UnityEvent` persistent calls (target, method, argument mode)
   for the consumer to invoke.
+
+## Unity 2017.4 procedural materials
+
+With the player feature, SubstanceArchive, ProceduralMaterial and
+ProceduralTexture use the workspace CPU evaluator. Generated textures
+share the regular material and texture registries. See the
+[scope and validation note](../../docs/validation/unity-substance-2017-2026-12-16.md).

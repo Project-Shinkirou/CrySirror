@@ -11,7 +11,7 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | CatSystem2 | [catsystem2](catsystem2.md) | 732 | 868 |
 | Majiro | [majiro](majiro.md) | 458 | 193 |
 | NScripter | [nscripter](nscripter.md) | 341 | 96 |
-| QLIE | [qlie](qlie.md) | 683 | 660 |
+| QLIE | [qlie](qlie.md) | 701 | 738 |
 | System-NNN | [system-nnn](system-nnn.md) | 120 | 630 |
 | SugarPot | [sugarpot](sugarpot.md) | 184 | 451 |
 | WillPlus / AdvHD | [willplus](willplus.md) | 519 | 74 |
@@ -24,6 +24,7 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | Artemis / pf8 | [artemis](artemis.md) | 218 | 6 |
 | Bishop / BSXX | [bishop](bishop.md) | 638 | — |
 | Pasture (Prison / cabi) | [pasture](pasture.md) | — | — |
+| YU-RIS / ERIS | [yuris](yuris.md) | Unknown | — |
 
 The Artemis row is hand-synced: `tools/native_api_inventory.py` fails at the
 upstream baseline (CMVS dispatcher assertion), so no regenerated row exists

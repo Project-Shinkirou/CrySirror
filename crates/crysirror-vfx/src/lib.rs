@@ -5,6 +5,8 @@
 pub mod falling_atlas;
 pub mod orbit_atlas;
 mod schema;
+mod billboard;
+pub use billboard::*;
 mod motion_curve;
 pub use motion_curve::{MotionField, MotionKey, MotionRange, MotionTrack, bezier_time_parameter};
 pub mod screen;
@@ -25,6 +27,10 @@ pub mod streaks;
 pub mod xorshift;
 
 pub mod drifting_atlas;
+pub mod rising_sprites;
+pub mod rule_reveal;
+pub mod scanline_copy;
+pub mod sprite_reveal;
 
 ///Integer atlas pools independent of resources, VM and renderer.
 pub mod cyclic_atlas;

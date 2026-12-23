@@ -2,12 +2,28 @@
 //! Native object registry of a standalone player: every `UnityEngine.Object`
 //! with its managed wrapper, the GameObject/Transform hierarchy, components,
 //! scripts, assets and loaded scenes. Instance ids are the registry keys;
-//! `m_CachedPtr` holds the id while the native object is alive.
+//! the wrapper cache holds the id while the native object is alive.
 use crate::managed::Fields;
 use crysirror_dotnet::clr::{Error, ObjectRef, Runtime, TypeHandle, Value, heap::RootedObject};
 use glam::{Mat4, Quat, Vec2, Vec3};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use crysirror_dotnet::clr::fast_hash::HashMap;
+
+/// Transform rotations are unit quaternions. Normalizing the default
+/// all-zero managed Quaternion directly would poison the whole subtree.
+pub(crate) fn unit_rotation(q: Quat) -> Quat {
+    glam::Vec4::from_array(q.to_array()).try_normalize().map_or(Quat::IDENTITY, Quat::from_vec4)
+}
+
+#[cfg(test)]
+#[test]
+fn transform_rotation_zero_and_scaled_inputs() {
+    assert_eq!(unit_rotation(Quat::from_array([0.; 4])), Quat::IDENTITY);
+    let r = Quat::from_rotation_y(1.2);
+    let q = unit_rotation(r * 0.5);
+    assert!(q.abs_diff_eq(r, 1e-6));
+    assert!(Mat4::from_quat(q).is_finite());
+}
 
 /// Display label for a shared World entity. Unity permits anonymous objects and
 /// arbitrarily long names; script-visible names stay on the Unity object.
@@ -25,6 +41,9 @@ fn world_labels_preserve_unity_names_within_the_service_limit() {
     assert_eq!(entity_label("主相机", 5), "主相机");
     assert_eq!(entity_label(&"树".repeat(90), 41), "树".repeat(85));
 }
+
+pub(crate) mod legacy_views;
+pub(crate) mod reference;
 
 pub(crate) const CLASS_GAME_OBJECT: i32 = 1;
 pub(crate) const CLASS_TRANSFORM: i32 = 4;
@@ -116,11 +135,15 @@ pub(crate) enum Kind {
 
 pub(crate) struct Obj {
     pub wrapper: RootedObject,
+    instance_id: i32,
+    marshal_handle: Option<isize>,
     pub class: i32,
     pub ty: TypeHandle,
     pub name: String,
     pub hide_flags: i32,
     pub kind: Kind,
+    /// Original class 198 module storage, shared until a component property write.
+    pub particle_source: Option<std::sync::Arc<super::assets::ParticleSource>>,
     /// World revision of this object's last mutable access.
     pub rev: u64,
 }
@@ -133,14 +156,37 @@ pub(crate) struct SceneInfo {
     pub build_index: i32,
     pub loaded: bool,
     pub source_file: Option<usize>,
+    pub realtime_gi_2017: Option<Box<super::realtime_gi_2017::SceneGi>>,
     pub roots: Vec<i32>,
 }
 
+/// Last capsule movement for a live CharacterController.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CharacterMotion {
+    pub flags: i32,
+    pub velocity: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Destruction607 {
+    Mark,
+    Unverified,
+}
+
 pub(crate) struct World {
+    reference: std::sync::OnceLock<reference::Layout>,
     pub objects: HashMap<i32, Obj>,
     pub by_wrapper: HashMap<ObjectRef, i32>,
+    resource_instance_ids: HashMap<super::assets::Source, i32>,
+    republished_resources: HashMap<i32, i32>,
+    marshal_owners: HashMap<isize, i32>,
     pub rigidbodies: BTreeSet<i32>,
     pub physics_colliders: BTreeSet<i32>,
+    pub(crate) character_motion: HashMap<i32, CharacterMotion>,
+    pub(crate) destruction607: HashMap<i32, Destruction607>,
+    // Physics queries preserve registration order, including ties between
+    // overlapping hits. The set above is ordered by instance id instead.
+    query_colliders: std::cell::OnceCell<Vec<i32>>,
     /// Animator-owned bones remain available to skinning but leave the public hierarchy.
     pub hidden_bones: std::collections::HashMap<i32,i32>,
     /// Rigidbody2D and Collider2D components.
@@ -149,6 +195,7 @@ pub(crate) struct World {
     next_id: i32,
     pub scenes: Vec<SceneInfo>,
     pub active_scene: i32,
+    historical_tags: Option<ActiveTagOrder>,
     pub persistent_roots: Vec<i32>,
     next_scene: i32,
     /// Objects in creation order (component callbacks follow it).
@@ -156,6 +203,7 @@ pub(crate) struct World {
     /// Native components in registration order. Stores only IDs, one per live
     /// component; enabled state and hierarchy are read at the point of use.
     component_classes: std::cell::OnceCell<HashMap<i32, Vec<i32>>>,
+    pub(crate) legacy_views: Option<legacy_views::LegacyViews>,
     pub pending_starts: BTreeSet<i32>,
     /// Screen size in pixels (root canvases are driven from it).
     pub screen: Vec2,
@@ -163,8 +211,11 @@ pub(crate) struct World {
     revision: u64,
     derived: std::cell::RefCell<Derived>,
     /// Bumped when objects are added/removed or a script changes owner;
-    /// keys the per-message receiver lists of `lifecycle::broadcast`.
+    /// invalidates general object membership queries.
     pub membership: u64,
+    /// Script-only generation. A new texture or mesh cannot affect callback order.
+    pub script_generation: u64,
+    pub(super) callback_order: std::cell::RefCell<(u64, Vec<i32>)>,
 }
 
 /// Hierarchy results memoized between mutations of the registry.
@@ -181,27 +232,68 @@ fn host(m: impl Into<String>) -> Error {
 
 pub(crate) type R<T> = Result<T, Error>;
 
+/// Historical tagged-active objects are visited in native registration order.
+#[derive(Default)]
+struct ActiveTagOrder {
+    local_activation: bool,
+    by_id: HashMap<i32, u64>,
+    by_rank: BTreeMap<u64, i32>,
+    next: u64,
+}
+
+impl ActiveTagOrder {
+    fn unlink(&mut self, id: i32) {
+        if let Some(rank) = self.by_id.remove(&id) {
+            self.by_rank.remove(&rank);
+        }
+    }
+
+    fn append(&mut self, id: i32, reorder: bool) -> R<()> {
+        if !reorder && self.by_id.contains_key(&id) {
+            return Ok(());
+        }
+        let rank = self.next;
+        self.next = rank.checked_add(1)
+            .ok_or_else(|| Error::ResourceLimit("Unity tag ordering".into()))?;
+        self.unlink(id);
+        self.by_id.insert(id, rank);
+        self.by_rank.insert(rank, id);
+        Ok(())
+    }
+}
+
 impl World {
     pub fn new() -> Self {
         Self {
+            reference: Default::default(),
             objects: HashMap::default(),
             by_wrapper: HashMap::default(),
+            resource_instance_ids: HashMap::default(),
+            republished_resources: HashMap::default(),
+            marshal_owners: HashMap::default(),
             rigidbodies: Default::default(),
             physics_colliders: Default::default(),
+            character_motion: Default::default(),
+            destruction607: Default::default(),
+            query_colliders: Default::default(),
             hidden_bones: Default::default(),
             physics_2d: Default::default(),
             script_execution_order: HashMap::default(),
             next_id: -2,
             scenes: Vec::new(),
             active_scene: 0,
+            historical_tags: None,
             persistent_roots: Vec::new(),
             next_scene: 1,
             order: Vec::new(),
             component_classes: Default::default(),
+            legacy_views: None,
             pending_starts: Default::default(),
             screen: Vec2::new(1280.0, 720.0),
             revision: 1,
             membership: 1,
+            script_generation: 1,
+            callback_order: Default::default(),
             derived: Default::default(),
         }
     }
@@ -233,23 +325,56 @@ impl World {
         if self.objects.len() >= crate::MAX_OBJECTS {
             return Err(Error::ResourceLimit("Unity object limit".into()));
         }
-        vm.set_field(wrapper, "m_CachedPtr", Value::NativeInt(id as isize))?;
+        self.set_wrapper(vm, wrapper, id)?;
         let rooted = vm.root(wrapper)?;
         self.by_wrapper.insert(wrapper, id);
         self.revision += 1;
         self.membership += 1;
+        if matches!(&kind, Kind::Script(_)) {
+            self.script_generation += 1;
+        }
         if matches!(&kind, Kind::Component(_)) {
             self.component_classes.take();
         }
-        self.objects.insert(
+        let previous = self.objects.insert(
             id,
-            Obj { wrapper: rooted, class, ty, name, hide_flags: 0, kind, rev: self.revision },
+            Obj {
+                wrapper: rooted,
+                instance_id: id,
+                marshal_handle: None,
+                class,
+                ty,
+                name,
+                hide_flags: 0,
+                kind,
+                particle_source: None,
+                rev: self.revision,
+            },
         );
+        if let Some(previous) = previous {
+            self.release_marshal_handle(vm, previous.wrapper.object(), previous.marshal_handle)?;
+        }
+        if class == legacy_views::CLASS
+            && let Some(views) = &mut self.legacy_views
+        {
+            views.count += 1;
+        }
         if class == 54 { self.rigidbodies.insert(id); }
-        if matches!(class,64|65|135|136|143|146|154) { self.physics_colliders.insert(id); }
+        if matches!(class,64|65|135|136|143|146|154) {
+            self.physics_colliders.insert(id);
+            if let Some(ids) = self.query_colliders.get_mut() { ids.push(id); }
+        }
         if crate::native::bind::physics2d::tracked_class(class) { self.physics_2d.insert(id); }
         self.order.push(id);
+        if class == CLASS_GAME_OBJECT {
+            self.sync_historical_tag(id, false)?;
+        }
         Ok(id)
+    }
+
+    pub fn ordered_colliders(&self) -> &[i32] {
+        self.query_colliders.get_or_init(|| self.order.iter().copied()
+            .filter(|id| self.physics_colliders.contains(id)).collect())
     }
 
     pub fn component_ids(&self, class: i32) -> &[i32] {
@@ -294,12 +419,86 @@ impl World {
         o.rev = revision;
         Ok(o)
     }
+    pub(crate) fn instance_id(&self, generation: i32) -> R<i32> {
+        Ok(self.obj(generation)?.instance_id)
+    }
+
+    pub(crate) fn generation_from_instance_id(&self, instance: i32) -> Option<i32> {
+        self.republished_resources.get(&instance).copied().or_else(|| {
+            self.objects.get(&instance).filter(|o| o.instance_id == instance).map(|_| instance)
+        })
+    }
+
+    pub(crate) fn retain_resource_instance_id(&mut self, source: super::assets::Source, instance: i32) {
+        self.resource_instance_ids.entry(source).or_insert(instance);
+    }
+
+    pub(crate) fn publish_resource_instance_id(&mut self, source: super::assets::Source, generation: i32) {
+        if let Some(&instance) = self.resource_instance_ids.get(&source)
+            && let Some(obj) = self.objects.get_mut(&generation)
+        {
+            obj.instance_id = instance;
+            self.republished_resources.insert(instance, generation);
+        }
+    }
+
     pub fn wrapper(&self, id: i32) -> R<Value> {
         Ok(Value::Object(self.obj(id)?.wrapper.object()))
     }
     pub fn wrapper_opt(&self, id: Option<i32>) -> Value {
         id.and_then(|id| self.objects.get(&id))
             .map_or(Value::Null, |o| Value::Object(o.wrapper.object()))
+    }
+
+    pub(crate) fn replace_wrapper(&mut self, vm: &mut Runtime, id: i32, wrapper: ObjectRef) -> R<()> {
+        let previous = self.obj(id)?.wrapper.object();
+        let rooted = vm.root(wrapper)?;
+        self.set_wrapper(vm, wrapper, id)?;
+        let obj = self.obj_mut(id)?;
+        let handle = obj.marshal_handle.take();
+        let _previous_root = std::mem::replace(&mut obj.wrapper, rooted);
+        self.by_wrapper.remove(&previous);
+        self.by_wrapper.insert(wrapper, id);
+        let _ = self.set_wrapper(vm, previous, 0);
+        self.release_marshal_handle(vm, previous, handle)
+    }
+
+    /// Cache the borrowed CLR handle read by the original managed wrappers.
+    pub(crate) fn marshal_handle(&mut self, vm: &mut Runtime, id: i32) -> R<isize> {
+        let obj = self.objects.get_mut(&id).ok_or_else(destroyed)?;
+        let wrapper = obj.wrapper.object();
+        if let Some(handle) = obj.marshal_handle
+            && vm.gc_handle_targets(handle, wrapper)
+        {
+            return Ok(handle);
+        }
+        self.marshal_owners.try_reserve(1)
+            .map_err(|_| Error::ResourceLimit("Unity managed return handles".into()))?;
+        let handle = vm.create_rooted_gc_handle(wrapper)?;
+        if let Some(old) = obj.marshal_handle.replace(handle) {
+            self.marshal_owners.remove(&old);
+        }
+        self.marshal_owners.insert(handle, id);
+        Ok(handle)
+    }
+
+    pub(crate) fn resolve_marshal_handle(&self, vm: &mut Runtime, handle: isize) -> R<Value> {
+        let id = self.marshal_owners.get(&handle).copied().ok_or_else(destroyed)?;
+        let obj = self.obj(id)?;
+        if !vm.gc_handle_targets(handle, obj.wrapper.object()) {
+            return Err(destroyed());
+        }
+        vm.materialize_gc_handle(handle)
+    }
+
+    fn release_marshal_handle(&mut self, vm: &mut Runtime, wrapper: ObjectRef, handle: Option<isize>) -> R<()> {
+        if let Some(handle) = handle {
+            self.marshal_owners.remove(&handle);
+            if vm.gc_handle_targets(handle, wrapper) {
+                vm.free_gc_handle(handle)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn go(&self, id: i32) -> R<&GameObject> {
@@ -346,6 +545,9 @@ impl World {
     }
 
     pub fn active_in_hierarchy(&self, go: i32) -> bool {
+        if self.uses_local_activation() {
+            return self.go(go).is_ok_and(|object| object.active_self);
+        }
         let mut current = Some(go);
         while let Some(g) = current {
             let Ok(data) = self.go(g) else { return false };
@@ -372,6 +574,7 @@ impl World {
             path: path.into(),
             build_index,
             source_file: None,
+            realtime_gi_2017: None,
             loaded: false,
             roots: Vec::new(),
         });
@@ -455,6 +658,10 @@ impl World {
     }
 
     pub fn set_local_position(&mut self, tr: i32, p: Vec3) -> R<()> {
+        if !p.is_finite() {
+            log::warn!("Unity Transform {tr}: rejected non-finite local position {p:?}");
+            return Ok(());
+        }
         let reference = self.anchor_reference(tr);
         let t = self.tr_mut(tr)?;
         match (&mut t.rect, reference) {
@@ -544,7 +751,15 @@ impl World {
             Some(p) => self.world_rotation(p)?,
             None => Quat::IDENTITY,
         };
-        self.tr_mut(tr)?.rotation = (parent.inverse() * q).normalize();
+        self.set_local_rotation(tr, parent.inverse() * q)
+    }
+
+    pub fn set_local_rotation(&mut self, tr: i32, q: Quat) -> R<()> {
+        if !q.is_finite() {
+            log::warn!("Unity Transform {tr}: rejected non-finite rotation {q:?}");
+            return Ok(());
+        }
+        self.tr_mut(tr)?.rotation = unit_rotation(q);
         self.mark_changed(tr);
         Ok(())
     }
@@ -611,13 +826,82 @@ impl World {
             );
         }
         self.mark_changed(tr);
+        self.refresh_legacy_view_hierarchy(go)?;
+        self.sync_historical_tag_subtree(go)?;
+        Ok(())
+    }
+
+    pub(crate) fn enable_historical_tag_search(&mut self, local_activation: bool) {
+        self.historical_tags.get_or_insert_with(|| ActiveTagOrder {
+            local_activation,
+            ..ActiveTagOrder::default()
+        });
+    }
+
+    pub(crate) fn uses_local_activation(&self) -> bool {
+        self.historical_tags.as_ref().is_some_and(|tags| tags.local_activation)
+    }
+
+    pub(crate) fn sync_historical_tag(&mut self, id: i32, reorder: bool) -> R<()> {
+        if self.historical_tags.is_none() {
+            return Ok(());
+        }
+        let tagged = self.go(id).is_ok_and(|go| {
+            go.scene != super::loader::ASSET_SCENE && !go.tag.is_empty() && go.tag != "Untagged"
+        }) && self.active_in_hierarchy(id);
+        if let Some(tags) = &mut self.historical_tags {
+            if tagged {
+                tags.append(id, reorder)?;
+            } else {
+                tags.unlink(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_historical_tag_subtree(&mut self, root: i32) -> R<()> {
+        if !self.historical_tags.as_ref().is_some_and(|tags| !tags.local_activation) {
+            return Ok(());
+        }
+        // The 4.7 activation traversal updates child registration before
+        // the parent. Preserve sibling order within each subtree.
+        let mut pending = vec![(root, false)];
+        let mut visited = BTreeSet::new();
+        while let Some((go, complete)) = pending.pop() {
+            if complete {
+                self.sync_historical_tag(go, false)?;
+                continue;
+            }
+            if !visited.insert(go) {
+                return Err(host("invalid historical tag hierarchy"));
+            }
+            pending.push((go, true));
+            if let Ok(transform) = self.transform_of(go).and_then(|id| self.tr(id)) {
+                for &child in transform.children.iter().rev() {
+                    pending.push((self.tr(child)?.go, false));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn search_historical_tags<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = i32> + 'a {
+        self.historical_tags.iter().flat_map(|tags| tags.by_rank.values().copied())
+            .filter(move |&id| self.go(id).is_ok_and(|go| go.tag == tag))
+    }
+
+    pub(crate) fn place_game_object(&mut self, go: i32, scene: i32) -> R<()> {
+        let previous = std::mem::replace(&mut self.go_mut(go)?.scene, scene);
+        if (previous == super::loader::ASSET_SCENE) != (scene == super::loader::ASSET_SCENE) {
+            self.sync_historical_tag(go, false)?;
+        }
         Ok(())
     }
 
     pub fn set_scene_recursive(&mut self, go: i32, scene: i32) -> R<()> {
         let mut pending = vec![go];
         while let Some(g) = pending.pop() {
-            self.go_mut(g)?.scene = scene;
+            self.place_game_object(g, scene)?;
             let tr = self.transform_of(g)?;
             for &c in &self.tr(tr)?.children.clone() {
                 pending.push(self.tr(c)?.go);
@@ -628,6 +912,13 @@ impl World {
 
     /// GameObject and its descendants, depth first, parents first.
     pub fn hierarchy(&self, go: i32) -> Vec<i32> {
+        self.search_hierarchy(go, true)
+    }
+
+    /// Component searches visit the requested object unconditionally.
+    /// An inactive template can still resolve its locally enabled children
+    /// before activation. Only a disabled descendant prunes its subtree.
+    pub(super) fn search_hierarchy(&self, go: i32, include_inactive: bool) -> Vec<i32> {
         let mut out = Vec::new();
         let mut pending = vec![go];
         while let Some(g) = pending.pop() {
@@ -636,7 +927,9 @@ impl World {
                 && let Ok(t) = self.tr(tr)
             {
                 for &c in t.children.iter().rev() {
-                    if let Ok(child) = self.tr(c) {
+                    if let Ok(child) = self.tr(c)
+                        && (include_inactive || self.go(child.go).is_ok_and(|g| g.active_self))
+                    {
                         pending.push(child.go);
                     }
                 }
@@ -686,17 +979,39 @@ impl World {
         self.revision += 1;
         self.membership += 1;
         let Some(obj) = self.objects.remove(&id) else { return Ok(None) };
+        if obj.instance_id != id {
+            self.republished_resources.remove(&obj.instance_id);
+        }
+        if obj.class == CLASS_GAME_OBJECT && let Some(tags) = &mut self.historical_tags {
+            tags.unlink(id);
+        }
+        if matches!(&obj.kind, Kind::Script(_)) {
+            self.script_generation += 1;
+        }
         if matches!(&obj.kind, Kind::Component(_)) {
             self.component_classes.take();
         }
+        if matches!(obj.class, 23 | 137) {
+            for gi in self.scenes.iter_mut().filter_map(|s| s.realtime_gi_2017.as_mut()) {
+                gi.receivers.remove(&id);
+            }
+        }
+        if obj.class == legacy_views::CLASS
+            && let Some(views) = &mut self.legacy_views
+        {
+            views.forget(id);
+        }
         self.pending_starts.remove(&id);
         self.rigidbodies.remove(&id);
-        self.physics_colliders.remove(&id);
+        self.character_motion.remove(&id);
+        self.destruction607.remove(&id);
+        if self.physics_colliders.remove(&id) { self.query_colliders.take(); }
         self.hidden_bones.remove(&id);
         if !self.hidden_bones.is_empty() { self.hidden_bones.retain(|_,root| *root != id); }
         self.physics_2d.remove(&id);
         self.by_wrapper.remove(&obj.wrapper.object());
-        let _ = vm.set_field(obj.wrapper.object(), "m_CachedPtr", Value::NativeInt(0));
+        let _ = self.set_wrapper(vm, obj.wrapper.object(), 0);
+        self.release_marshal_handle(vm, obj.wrapper.object(), obj.marshal_handle)?;
         Ok(Some(obj))
     }
 }

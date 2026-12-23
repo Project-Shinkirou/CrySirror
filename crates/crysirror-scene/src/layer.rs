@@ -459,6 +459,11 @@ pub struct LayerMask {
     /// Multiply the selected mask byte by each original source alpha byte.
     #[serde(default)]
     pub preserve_source_alpha:bool,
+    /// Combine each source texel's stored alpha with the selected mask byte
+    /// before sampling. An absent value uses the existing replacement or
+    /// multiplication behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_operation: Option<MaskAlphaOperation>,
     /// Address mask pixels in source-image coordinates; outside pixels keep
     /// their original alpha instead of stretching or clamping the mask.
     #[serde(default)]
@@ -481,6 +486,13 @@ pub struct MaskCoverage {
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum MaskChannel {#[default] Rgba,Red,Green,Blue,Alpha}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskAlphaOperation {
+    Limit,
+    Subtract,
+}
 /// Source-sampling effects (Siglus wipe modes 1–6), in texture UV space.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -564,6 +576,10 @@ impl LayerFilter {
             VfsPath::new(Mount::Asset, &m.asset).map_err(|e| anyhow::anyhow!("{e}"))?;
             ensure!(m.offset.is_finite()&&(-65535.0..=65535.0).contains(&m.offset),"invalid mask byte offset");
             ensure!(m.scale.is_finite()&&(-256.0..=256.0).contains(&m.scale),"invalid mask byte scale");
+            if m.alpha_operation.is_some() {
+                ensure!(m.channel != MaskChannel::Rgba && !m.gray_alpha && !m.preserve_source_alpha
+                    && m.coverage.is_none(), "alpha operation requires a single byte mask");
+            }
             ensure!(m.channel!=MaskChannel::Rgba||m.scale==1.,"RGBA multiplication has no scalar alpha scale");
             ensure!(m.channel!=MaskChannel::Rgba||m.offset==0.,"RGBA multiplication has no scalar alpha offset");
             ensure!(!m.gray_alpha||m.channel==MaskChannel::Rgba,"mask alpha channel conflicts with gray alpha");
@@ -939,7 +955,13 @@ impl GlyphReveal {
         GlyphRevealStatus {
             visible,
             total,
-            complete: visible == total,
+            // An explicit clock may hold the last prefix for additional ticks.
+            complete: visible == total && (self.forced_complete || self.prefix_steps.as_ref().is_none_or(|steps| {
+                match self.rate_per_second {
+                    Some(rate) => u128::from(self.elapsed_ms) * u128::from(rate) >= steps.len() as u128 * 1000,
+                    None => self.elapsed_ms >= self.interval_ms.saturating_mul(steps.len() as u64),
+                }
+            })),
         }
     }
     fn advance(&mut self, total: usize, delta_ms: u64) {
@@ -2428,7 +2450,13 @@ impl LayerSystem {
         self.depth_orders
             .freeze(client.0, &self.clients, &mut out)?;
         snapshot_opacity::isolate(&mut out)?;
-        out.sort_by_key(|layer| (layer.order, layer.id));
+        out.sort_by_key(|layer| {
+            (
+                layer.order,
+                layer.tie_order.unwrap_or(u64::from(layer.id)),
+                layer.id,
+            )
+        });
         Ok(out)
     }
     /// Apply atomically. Commands mutate in place while an undo journal keeps
@@ -3908,5 +3936,80 @@ mod snapshot_nesting_tests {
             .snapshot_subtree_specs(ClientId(1), 10)
             .expect_err("overflow must not bypass the snapshot bound");
         assert!(format!("{error:#}").contains("snapshot nesting budget"));
+    }
+}
+
+#[cfg(test)]
+mod mask_operation_tests {
+    use super::*;
+
+    #[test]
+    fn old_masks_round_trip_and_only_scalar_masks_accept_alpha_operations() {
+        let mut mask: LayerMask = serde_json::from_str(r#"{"asset":"mask.png"}"#).unwrap();
+        assert_eq!(mask.alpha_operation, None);
+        assert!(serde_json::to_value(&mask).unwrap().get("alpha_operation").is_none());
+        let valid = |mask| LayerFilter { mask: Some(mask), ..Default::default() }.validate().is_ok();
+        assert!(valid(mask.clone()));
+        for op in [MaskAlphaOperation::Limit, MaskAlphaOperation::Subtract] {
+            mask.alpha_operation = Some(op);
+            assert!(!valid(mask.clone()));
+            let scalar = LayerMask { channel: MaskChannel::Red, ..mask.clone() };
+            assert!(valid(scalar.clone()));
+            assert!(!valid(LayerMask { preserve_source_alpha: true, ..scalar }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod glyph_control_tests {
+    use super::*;
+
+    #[test]
+    fn glyph_run_validate_still_rejects_control_characters() {
+        let glyph = |character: char| PositionedGlyph {
+            style: None,
+            font: None,
+            crop: None,
+            character,
+            baseline: [0., 24.],
+            size: None,
+            color: None,
+            bold: None,
+            horizontal_scale: None,
+            font_width: None,
+            cell_width: None,
+            image: None,
+        };
+        let valid = Paint::GlyphRun {
+            font: "project-font".into(),
+            size: 24.,
+            color: [255; 4],
+            bold: false,
+            glyphs: vec![glyph('A')],
+            reveal: None,
+            blur: None,
+            outline: None,
+        };
+        valid.validate().expect("printable glyph passes scene validation");
+
+        for control in ['\u{0000}', '\u{0008}', '\n', '\r', '\t', '\u{007f}', '\u{0085}'] {
+            let rejected = Paint::GlyphRun {
+                font: "project-font".into(),
+                size: 24.,
+                color: [255; 4],
+                bold: false,
+                glyphs: vec![glyph(control)],
+                reveal: None,
+                blur: None,
+                outline: None,
+            };
+            let err = rejected
+                .validate()
+                .expect_err("scene layer keeps control-character rejection");
+            assert!(
+                err.to_string().contains("invalid positioned glyph"),
+                "unexpected error for {control:?}: {err}"
+            );
+        }
     }
 }

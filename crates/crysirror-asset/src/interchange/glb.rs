@@ -132,6 +132,8 @@ pub struct Document {
     pub dropped: Vec<String>,
     /// Spring-bone chains on document node indices.
     pub springs: Vec<crate::spring::SpringChain>,
+    /// Joint rig on document node indices.
+    pub joint_rig: Option<crate::rig::JointRig>,
     pub generator: String,
 }
 
@@ -229,6 +231,11 @@ impl Writer {
 }
 
 impl Document {
+    /// Opt-in compact serialization for a meshless, linear animation source.
+    pub fn to_linear_animation_library_glb(&self) -> Result<Vec<u8>> {
+        super::linear_library::encode(self)
+    }
+
     pub fn to_glb(&self) -> Result<Vec<u8>> {
         let mut w = Writer {
             bin: Vec::new(),
@@ -473,7 +480,7 @@ impl Document {
                 doc[key] = Value::Array(value);
             }
         }
-        if !self.dropped.is_empty() || !self.springs.is_empty() {
+        if !self.dropped.is_empty() || !self.springs.is_empty() || self.joint_rig.is_some() {
             let mut extras = serde_json::Map::new();
             if !self.dropped.is_empty() {
                 extras.insert(crate::interchange::DROPPED_EXTRA.into(), json!(self.dropped));
@@ -484,31 +491,37 @@ impl Document {
                 }
                 extras.insert(crate::interchange::SPRINGS_EXTRA.into(), json!(self.springs));
             }
+            if let Some(rig) = &self.joint_rig {
+                rig.validate(self.nodes.len())?;
+                extras.insert(crate::interchange::JOINT_RIG_EXTRA.into(), serde_json::to_value(rig)?);
+            }
             doc["extras"] = Value::Object(extras);
         }
-        let mut json = serde_json::to_vec(&doc)?;
-        while json.len() % 4 != 0 {
-            json.push(b' ');
-        }
-        let mut bin = w.bin;
-        while bin.len() % 4 != 0 {
-            bin.push(0);
-        }
-        let total = 12 + 8 + json.len() + 8 + bin.len();
-        ensure!(
-            total <= crate::MAX_IMPORT_BYTES,
-            "converted model exceeds the import limit"
-        );
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(b"glTF");
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&(total as u32).to_le_bytes());
-        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"JSON");
-        out.extend_from_slice(&json);
-        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"BIN\0");
-        out.extend_from_slice(&bin);
-        Ok(out)
+        finish(serde_json::to_vec(&doc)?, w.bin)
     }
+}
+
+pub(super) fn finish(mut json: Vec<u8>, mut bin: Vec<u8>) -> Result<Vec<u8>> {
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    ensure!(
+        total <= crate::MAX_IMPORT_BYTES,
+        "converted model exceeds the import limit"
+    );
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    Ok(out)
 }
