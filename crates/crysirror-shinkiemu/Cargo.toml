@@ -18,8 +18,8 @@ crysirror-launch = { path = "../crysirror-launch", features = ["unity-player"] }
 crysirror-wgpu.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922" }
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922", default-features = false, features = ["runtime"] }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "35f7db403eb294afccc65f199e60c99a5656f984" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "35f7db403eb294afccc65f199e60c99a5656f984", default-features = false, features = ["runtime"] }
 roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "4dcf89ad63e3fe5d851d56c9e072863fefc8def4" }
 
 [target.'cfg(not(target_env = "ohos"))'.dependencies]
@@ -33,7 +33,7 @@ crysirror-audio.workspace = true
 
 [build-dependencies]
 cc = "1"
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922" }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "35f7db403eb294afccc65f199e60c99a5656f984" }
 
 [dev-dependencies]
 tempfile = "3.12"
