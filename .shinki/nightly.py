@@ -1,4 +1,4 @@
-"""Replay the Shinki delta on the exact upstream tree, without checking it out."""
+"""Replay the shinki delta on the exact upstream tree, without checking it out."""
 import json
 import os
 import re

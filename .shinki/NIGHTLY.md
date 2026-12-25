@@ -1,11 +1,11 @@
 # CrySirror Nightly
 
-The scheduled workflow runs on Shinki at 16:00 UTC (00:00 Beijing time). Its inputs are the exact
-Shinki revision (including the pinned CoreKit workflow) and xmoezzz/main.
+The scheduled workflow runs on shinki at 16:00 UTC (00:00 Beijing time). Its inputs are the exact
+shinki revision (including the pinned CoreKit workflow) and xmoezzz/main.
 The upstream commit in .shinki/attribution.json is the explicit merge base,
-even when the stable sync was squashed. Maintain the adapter on Shinki.
+even when the stable sync was squashed. Maintain the adapter on shinki.
 Resolve replay conflicts there and update the base only after reviewing
-the complete downstream delta. Never merge generated changes back to Shinki.
+the complete downstream delta. Never merge generated changes back to shinki.
 
 The nightly branch records generated candidates and both source parents.
 Unchanged inputs reuse the candidate. Published candidates skip compilation.
@@ -20,7 +20,7 @@ Pass the previous nightly commit as the final argument for an incremental run.
 The script writes Git objects using a temporary index and prints the new SHA.
 
 The sync step uses Python 3.11 or later. Source conflicts require a reviewed
-Shinki integration of the adapter delta against a new attribution base. For the
+shinki integration of the adapter delta against a new attribution base. For the
 independent addition of zip 9.10.1, the replay accepts only the reviewed
 registry identity and dependency difference. It keeps upstream's Windows
 binding and the SDK's zopfli feature. Other lock conflicts fail closed.

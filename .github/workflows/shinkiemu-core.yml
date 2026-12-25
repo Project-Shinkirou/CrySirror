@@ -2,7 +2,7 @@ name: Build CrySirror for ShinkiEMU
 
 on:
   pull_request:
-    branches: [Shinki]
+    branches: [shinki]
     paths-ignore: ['docs/**', '**/*.md', '**/*.rst']
   workflow_dispatch:
     inputs:

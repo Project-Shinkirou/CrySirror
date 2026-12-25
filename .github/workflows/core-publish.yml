@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CORE_ATTRIBUTION: .shinki/attribution.json
-      CORE_BRANCH: Shinki
+      CORE_BRANCH: shinki
     outputs:
       attribution: ${{ steps.release.outputs.attribution }}
       matrix: ${{ steps.release.outputs.matrix }}
@@ -26,13 +26,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a release commit on Shinki and tracked attribution
+      - name: Require a release commit on shinki and tracked attribution
         id: release
         shell: bash
         run: |
           set -euo pipefail
           if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/$CORE_BRANCH"; then
-            echo '::error::The tagged commit must be on the canonical Shinki branch'
+            echo '::error::The tagged commit must be on the canonical shinki branch'
             exit 1
           fi
           if [[ ! -f "$CORE_ATTRIBUTION" || -L "$CORE_ATTRIBUTION" ]] ||
@@ -77,9 +77,9 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@25a25540aeda6428fdb636bf2aef7814b140cf5d
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@c612e75901bfaba6ba1ab543f3eb254d337e7c32
     with:
-      corekit-rev: 25a25540aeda6428fdb636bf2aef7814b140cf5d
+      corekit-rev: c612e75901bfaba6ba1ab543f3eb254d337e7c32
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: ${{ matrix.mobile && 'signed-input' || 'standalone' }}
@@ -97,9 +97,9 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@25a25540aeda6428fdb636bf2aef7814b140cf5d
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@c612e75901bfaba6ba1ab543f3eb254d337e7c32
     with:
-      corekit-rev: 25a25540aeda6428fdb636bf2aef7814b140cf5d
+      corekit-rev: c612e75901bfaba6ba1ab543f3eb254d337e7c32
       plugin-id: CrySirror
       attribution: ${{ needs.preflight.outputs.attribution }}
       targets: ${{ needs.preflight.outputs.targets }}
