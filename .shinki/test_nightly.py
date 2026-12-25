@@ -1,4 +1,4 @@
-"""Regression tests for the reviewed lock-only nightly replay."""
+"""Regression tests for the reviewed nightly replay rules."""
 import json
 import tomllib
 import unittest
@@ -47,3 +47,21 @@ class ZipReplay(unittest.TestCase):
         self.locks["tree"] += '[[package]]\n<<<<<<< unrelated\n'
         with self.assertRaises(ValueError):
             self.merge()
+
+
+class PsdReplay(unittest.TestCase):
+    def test_only_reviewed_blobs_preserve_the_neutral_assertion(self):
+        white = "        assert_eq!(op.apply([255; 3]), [255; 3]);"
+        gray = "        assert_eq!(op.apply([128; 3]), [128; 3]);"
+        source = "before\n" + white + "\nafter"
+        with patch.object(nightly, "git", side_effect=[*nightly.PSD_BLOBS, source]):
+            result = nightly.merge_psd_color("base", "adapter", "upstream")
+        self.assertEqual(result, "before\n" + white + "\n" + gray + "\nafter\n")
+
+    def test_each_unreviewed_input_fails_closed(self):
+        for index in range(3):
+            changed = list(nightly.PSD_BLOBS)
+            changed[index] = "0" * 40
+            with self.subTest(index=index), patch.object(nightly, "git", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    nightly.merge_psd_color("base", "adapter", "upstream")

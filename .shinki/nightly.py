@@ -44,6 +44,29 @@ def merge_zip_features(base, adapter, upstream, tree):
     return result
 
 
+PSD_COLOR = "crates/crysirror-image/src/psd/adjust/color.rs"
+# Run 12. Pin the three reviewed file versions, independently of commit IDs.
+PSD_BLOBS = (
+    "2ead4592f026a6ea4a2315c5e383e0d69271f59e",  # attribution base
+    "c963bfd1f37818b9a804ea51c55960e50c0f27de",  # Shinki neutral guard + test
+    "4a723262484da39a7e551658b760d1548cf5057c",  # upstream chroma weighting
+)
+
+
+def merge_psd_color(base, adapter, upstream):
+    blobs = tuple(git("rev-parse", ref + ":" + PSD_COLOR) for ref in (base, adapter, upstream))
+    if blobs != PSD_BLOBS:
+        raise ValueError("review PSD selective-color changes before replay")
+    # Chroma weighting already gives grays zero hue opacity. Keep the
+    # upstream red seam correction and gradient dithering, plus our gray test.
+    source = git("show", upstream + ":" + PSD_COLOR)
+    white = "        assert_eq!(op.apply([255; 3]), [255; 3]);"
+    gray = "        assert_eq!(op.apply([128; 3]), [128; 3]);"
+    if source.count(white) != 1 or gray in source:
+        raise ValueError("review PSD neutral regression fixture")
+    return source.replace(white, white + "\n" + gray) + "\n"
+
+
 def replay(adapter, upstream, previous):
     adapter, upstream = (git("rev-parse", "--verify", ref + "^{commit}") for ref in (adapter, upstream))
     path = ".shinki/attribution.json"
@@ -60,16 +83,19 @@ def replay(adapter, upstream, previous):
             return previous
         git("merge-base", "--is-ancestor", old["upstream"], upstream)
         sequence += json.loads(git("show", previous + ":" + path))["release_sequence"]
-    resolved = None
+    resolved = {}
     try:
         tree = git("merge-tree", "--write-tree", "--name-only", "--no-messages",
                    "--merge-base=" + base, adapter, upstream)
     except subprocess.CalledProcessError as error:
         tree, *conflicts = error.output.decode().splitlines()
-        if error.returncode != 1 or conflicts != ["Cargo.lock"]:
+        if error.returncode != 1 or not conflicts or set(conflicts) - {"Cargo.lock", PSD_COLOR}:
             sys.stderr.buffer.write(error.output)
             raise
-        resolved = merge_zip_features(base, adapter, upstream, tree)
+        if PSD_COLOR in conflicts:
+            resolved[PSD_COLOR] = merge_psd_color(base, adapter, upstream)
+        if "Cargo.lock" in conflicts:
+            resolved["Cargo.lock"] = merge_zip_features(base, adapter, upstream, tree)
     git("read-tree", tree)
     # Never import upstream workflow definitions into the organization fork.
     git("restore", "--source=" + adapter, "--staged", "--", ".github")
@@ -77,9 +103,9 @@ def replay(adapter, upstream, previous):
         blob = git("hash-object", "-w", "--stdin", data=content.encode())
         git("update-index", "--add", "--cacheinfo", mode + "," + blob + "," + name)
 
-    if resolved is not None:
-        mode = git("ls-tree", adapter, "--", "Cargo.lock").split()[0]
-        put("Cargo.lock", resolved, mode)
+    for name, content in resolved.items():
+        mode = git("ls-tree", adapter, "--", name).split()[0]
+        put(name, content, mode)
 
     evidence.update(adapter_branch="nightly", release_sequence=sequence)
     evidence["upstream_identity"]["commit"] = upstream

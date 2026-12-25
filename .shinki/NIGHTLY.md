@@ -27,3 +27,9 @@ binding and the SDK's zopfli feature. Other lock conflicts fail closed.
 Run `python -m unittest discover -s .shinki -p test_nightly.py` before
 changing that rule. Validate the candidate with Cargo's locked metadata
 in a separate worktree before adopting another dependency resolution.
+
+The PSD selective-color exception is limited to three reviewed file blobs.
+Upstream chroma weighting supersedes the neutral guard. Replay retains the
+Shinki gray regression assertion and upstream gradient dithering. A change
+to any of the three files during a conflict requires review. Remove this
+exception once the attribution base includes the upstream correction.
