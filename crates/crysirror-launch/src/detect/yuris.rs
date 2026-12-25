@@ -123,7 +123,19 @@ const YBN_CONFIG: &str = "ysbin/yscfg.ybn";
 /// accepted as a YU-RIS project.
 fn detect_compiled(dir: &SourcePath, name: &str) -> Result<Option<Plan>> {
     let root = dir.canonicalize()?;
+    // A development-layout release keeps `ysbin` in the project folder named
+    // by `system/ysconfig.txt` (usually `data`); that folder is the engine's
+    // asset root, so the client's asset view is scoped to it.
+    let mut prefix = String::new();
+    if !dir.join(YBN_LIST).is_file() && dir.join("system/ysconfig.txt").is_file() {
+        let folder = yuris::project_folder(&bounded(dir, "system/ysconfig.txt")?)?;
+        if !folder.is_empty() && dir.join(&folder).join(YBN_LIST).is_file() {
+            prefix = folder;
+        }
+    }
     let read_loose = |path: &str| -> Result<Option<Vec<u8>>> {
+        let path = if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") };
+        let path = path.as_str();
         if !dir.join(path).is_file() {
             return Ok(None);
         }
@@ -137,14 +149,14 @@ fn detect_compiled(dir: &SourcePath, name: &str) -> Result<Option<Plan>> {
     let mut mounts = Vec::new();
     let mut list = read_loose(YBN_LIST)?;
     let mut config = read_loose(YBN_CONFIG)?;
-    let mut evidence = list.as_ref().map(|_| YBN_LIST.to_owned());
+    let mut evidence = list.as_ref().map(|_| if prefix.is_empty() { YBN_LIST.to_owned() } else { format!("{prefix}/{YBN_LIST}") });
     let format = crysirror_formats_arc::legacy_archive("yuris/ypf")
         .context("YU-RIS YPF shared format unavailable")?;
     let cx = DecodeContext::new(crysirror_core::state::ClientId(0));
     // Later mounts shadow earlier ones: base packages first, then the
     // engine's update1.ypf .. update9.ypf patches in ascending order.
     let update = |n: &str| {
-        let n = n.to_ascii_lowercase();
+        let n = n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
         n.strip_prefix("update")
             .and_then(|r| r.strip_suffix(".ypf"))
             .and_then(|d| d.parse::<u8>().ok())
@@ -152,21 +164,39 @@ fn detect_compiled(dir: &SourcePath, name: &str) -> Result<Option<Plan>> {
     };
     let exe_format = crysirror_formats_arc::legacy_archive("yuris/ypf-exe")
         .context("YU-RIS executable YPF shared format unavailable")?;
+    // The engine mounts every `.ypf` in the project root and in `pac/`
+    // (the only subdirectory it scans). A package-less release carries
+    // its base package in the program; installers and setup tools are
+    // themselves YU-RIS programs with their own packages and are skipped.
     let mut packages = Vec::new();
-    for n in listing(dir)? {
-        let lower = n.to_ascii_lowercase();
-        if lower.ends_with(".ypf") {
-            packages.push((n, false));
-        } else if lower.ends_with(".exe") && dir.join(&n).is_file() {
-            // Self-contained releases carry the base package in the program.
-            let full = dir.join(&n).canonicalize()?;
-            ensure!(full.starts_with(&root), "executable escapes game directory");
-            if has_embedded_ypf(&Reader(Mutex::new(SourceFile::open(full)?)))? {
-                packages.push((n, true));
+    for folder in ["", "pac"] {
+        let at = if folder.is_empty() { dir.to_path_buf() } else { dir.join(folder) };
+        if !at.is_dir() {
+            continue;
+        }
+        for n in listing(&at)? {
+            if n.to_ascii_lowercase().ends_with(".ypf") && at.join(&n).is_file() {
+                packages.push((if folder.is_empty() { n } else { format!("{folder}/{n}") }, false));
             }
         }
     }
-    packages.sort_by_key(|(n, exe)| (!exe, update(n), n.to_ascii_lowercase()));
+    let tool = |n: &str| {
+        let stem = n.to_ascii_lowercase();
+        let stem = stem.trim_end_matches(".exe");
+        ["inst", "install", "setup", "uninst", "unins000", "uninstall", "updchk"].contains(&stem)
+    };
+    if packages.is_empty() {
+        for n in listing(dir)? {
+            if n.to_ascii_lowercase().ends_with(".exe") && !tool(&n) && dir.join(&n).is_file() {
+                let full = dir.join(&n).canonicalize()?;
+                ensure!(full.starts_with(&root), "executable escapes game directory");
+                if has_embedded_ypf(&Reader(Mutex::new(SourceFile::open(full)?)))? {
+                    packages.push((n, true));
+                }
+            }
+        }
+    }
+    packages.sort_by_key(|(n, exe)| (!exe, update(n), n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase()));
     for (source, exe) in packages {
         let full = dir.join(&source).canonicalize()?;
         ensure!(full.starts_with(&root), "YPF escapes game directory");
@@ -211,9 +241,13 @@ fn detect_compiled(dir: &SourcePath, name: &str) -> Result<Option<Plan>> {
         compiled: Some("ysbin".into()),
     };
     config.validate()?;
+    let mut project = project(name, canvas, yuris::YST_ENGINE_ID, serde_json::to_value(config)?);
+    if !prefix.is_empty() {
+        project["clients"][0]["asset_prefix"] = json!(prefix);
+    }
     Ok(Some(Plan {
         engine: "YU-RIS (compiled ysbin)",
-        project: project(name, canvas, yuris::YST_ENGINE_ID, serde_json::to_value(config)?),
+        project,
         evidence: evidence
             .into_iter()
             .map(|path| FileEvidence { path, identity: None })

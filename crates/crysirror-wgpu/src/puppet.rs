@@ -37,6 +37,7 @@ struct Vertex {
     uv: [f32; 2],
     color: [f32; 4],
     screen: [f32; 3],
+    alpha_transfer: [f32; 2],
 }
 
 #[repr(C)]
@@ -73,7 +74,7 @@ struct LayerOutput {
     bind: wgpu::BindGroup,
 }
 
-pub struct PuppetRenderer {
+pub(super) struct PuppetPipelines {
     parts: HashMap<(PartBlend, ClipMode, bool), wgpu::RenderPipeline>,
     mask: wgpu::RenderPipeline,
     coverage_writer: wgpu::RenderPipeline,
@@ -81,6 +82,10 @@ pub struct PuppetRenderer {
     /// Resolves layers into `premul`-format outputs.
     resolve_layer: [wgpu::RenderPipeline; 2],
     premul: wgpu::TextureFormat,
+}
+
+pub struct PuppetRenderer {
+    pipelines: std::sync::Arc<PuppetPipelines>,
     targets: HashMap<String, Target>,
     /// Per layer depth (1-based, index `depth − 1`).
     layer_outputs: Vec<LayerOutput>,
@@ -118,7 +123,7 @@ fn blend_state(b: PartBlend) -> Option<wgpu::BlendState> {
     })
 }
 
-impl PuppetRenderer {
+impl PuppetPipelines {
     pub fn new(d: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout, output: wgpu::TextureFormat, premul: wgpu::TextureFormat) -> Self {
         let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("puppet"),
@@ -147,7 +152,7 @@ impl PuppetRenderer {
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 7 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 7 => Float32x3, 8 => Float32x2],
         };
         let face = |compare, pass_op| wgpu::StencilFaceState { compare, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op };
         let depth = |compare, pass_op| wgpu::DepthStencilState {
@@ -236,6 +241,14 @@ impl PuppetRenderer {
         let resolve_layer = resolve_to(premul);
         Self {
             parts, mask, coverage_writer, resolve, resolve_layer, premul,
+        }
+    }
+}
+
+impl PuppetRenderer {
+    pub(super) fn new(pipelines: std::sync::Arc<PuppetPipelines>) -> Self {
+        Self {
+            pipelines,
             targets: HashMap::new(), layer_outputs: Vec::new(), backdrop: None, coverage: None,
         }
     }
@@ -292,7 +305,7 @@ impl PuppetRenderer {
         anyhow::ensure!(depth <= crysirror_puppet::MAX_LAYER_DEPTH, "puppet layer nesting limit");
         // Depths grow one at a time from the frame's own (0).
         if self.layer_outputs.get(depth - 1).is_none_or(|o| o.size != size) {
-            let view = Self::layer_view(d, self.premul, size);
+            let view = Self::layer_view(d, self.pipelines.premul, size);
             let bind = Self::bind_view(d, texture_layout, sampler, &view);
             let output = LayerOutput { size, view, bind };
             if depth > self.layer_outputs.len() {
@@ -343,7 +356,7 @@ impl PuppetRenderer {
         bind: &dyn Fn(u32) -> Option<&'a wgpu::BindGroup>,
         output: &wgpu::TextureView,
     ) -> anyhow::Result<()> {
-        let premul_format = self.premul;
+        let premul_format = self.pipelines.premul;
         let target_key = if depth == 0 { key.to_owned() } else { format!("{key}#{depth}") };
         // Owned while drawing: nested layers borrow the renderer mutably.
         let target = match self.targets.remove(&target_key) {
@@ -396,7 +409,7 @@ impl PuppetRenderer {
         target: &Target,
     ) -> anyhow::Result<()> {
         let stored_channels = frame.is_some_and(|frame| frame.stored_rgb);
-        let premul_format = self.premul;
+        let premul_format = self.pipelines.premul;
         let textures = frame.map_or(0, |f| f.textures.len());
         let layer_of = |texture: u32| (texture as usize).checked_sub(textures);
         // Fit the puppet canvas into the target.
@@ -437,6 +450,7 @@ impl PuppetRenderer {
                         // A layer is sampled where the fragment lies.
                         uv: if layer { [tx, ty] } else { p.uvs[i] },
                         color: p.colors[i],
+                        alpha_transfer: p.alpha_transfer.unwrap_or([1., 0.]),
                         screen: p.screen.get(i).copied().unwrap_or_default(),
                     });
                 }
@@ -512,7 +526,7 @@ impl PuppetRenderer {
                     depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
                 });
                 if let (Some(vb), Some(ib)) = (&vb, &ib) {
-                    pass.set_pipeline(&self.coverage_writer);
+                    pass.set_pipeline(&self.pipelines.coverage_writer);
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     for &source in &p.masks {
@@ -603,7 +617,7 @@ impl PuppetRenderer {
                     }
                     reference += 1;
                     pass.set_stencil_reference(reference);
-                    pass.set_pipeline(&self.mask);
+                    pass.set_pipeline(&self.pipelines.mask);
                     for m in &p.masks {
                         let mp = &parts[*m];
                         let Some(mt) = bind(mp.texture) else { anyhow::bail!("puppet mask texture {} not loaded", mp.texture) };
@@ -612,7 +626,7 @@ impl PuppetRenderer {
                     }
                     if p.invert_mask { ClipMode::Outside } else { ClipMode::Inside }
                 };
-                pass.set_pipeline(&self.parts[&(pipeline_blend(p.blend), mode, stored_channels)]);
+                pass.set_pipeline(&self.pipelines.parts[&(pipeline_blend(p.blend), mode, stored_channels)]);
                 pass.set_bind_group(0, tex, &[]);
                 if p.blend.reads_destination() {
                     pass.set_bind_group(1, &self.backdrop.as_ref().unwrap().bind, &[]);
@@ -642,7 +656,7 @@ impl PuppetRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            let resolve = if depth == 0 { &self.resolve } else { &self.resolve_layer };
+            let resolve = if depth == 0 { &self.pipelines.resolve } else { &self.pipelines.resolve_layer };
             pass.set_pipeline(&resolve[usize::from(stored_channels)]);
             pass.set_bind_group(0, &target.premul_bind, &[]);
             pass.draw(0..3, 0..1);

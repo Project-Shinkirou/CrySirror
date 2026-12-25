@@ -4,7 +4,7 @@
 //! each CanvasRenderer. Keys are instance ids.
 use crate::managed::{self, Fields};
 use glam::{Vec2, Vec3, Vec4};
-use std::collections::HashMap;
+use crysirror_dotnet::clr::fast_hash::HashMap;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SubMesh {
@@ -62,6 +62,8 @@ pub(crate) struct MeshData {
     pub colors: Vec<[f32; 4]>,
     pub uv: [Vec<Vec4>; 8],
     pub submeshes: Vec<SubMesh>,
+    /// Retain degenerate stitch indices only when the caller supplied a strip.
+    pub legacy_strips: HashMap<usize, std::sync::Arc<[u32]>>,
     pub bounds: (Vec3, Vec3),
 }
 
@@ -123,11 +125,15 @@ pub(crate) struct LegacyMaterial55Transient {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MaterialData {
+    /// Constant buffers by name.
+    pub constant_buffers: HashMap<String, BufferRange>,
     pub shader: Option<i32>,
     pub floats: HashMap<String, f32>,
     pub colors: HashMap<String, Vec4>,
     pub textures: HashMap<String, TexEnv>,
     pub matrices: HashMap<String, glam::Mat4>,
+    /// Non-owning ComputeBuffer IDs. Zero is an explicit unbinding.
+    pub compute_buffers: HashMap<i32, isize>,
     /// Float/vector/matrix array properties as flat components.
     pub arrays: HashMap<String, Vec<f32>>,
     /// Typed CPU property slots of a Unity 5.5.6f1 MaterialPropertyBlock.
@@ -135,6 +141,23 @@ pub(crate) struct MaterialData {
     pub legacy_material55_transient: Option<Box<LegacyMaterial55Transient>>,
     pub keywords: Vec<String>,
     pub render_queue: i32,
+    pub instancing: bool,
+    pub double_sided_gi: bool,
+}
+
+/// A range of a compute or graphics buffer, by its handle (0 for none); a
+/// size of 0 reaches the buffer's end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BufferRange {
+    pub buffer: isize,
+    pub offset: usize,
+    pub size: usize,
+}
+
+impl BufferRange {
+    pub fn whole(buffer: isize) -> Self {
+        Self { buffer, ..Self::default() }
+    }
 }
 
 /// Decoded pixels of a texture, top-down RGBA8, and its upload.
@@ -154,9 +177,14 @@ pub(crate) struct CanvasRendererState {
     pub materials: Vec<Option<i32>>,
     pub pop_materials: Vec<Option<i32>>,
     pub texture: Option<i32>,
+    /// Shader properties of a sprite's secondary textures, for custom
+    /// materials; the built-in UI shaders sample none.
+    pub secondary: Vec<(String, Option<i32>)>,
     pub color: [f32; 4],
     pub alpha: f32,
     pub clip: Option<[f32; 4]>,
+    /// Feather width inside the clip rectangle.
+    pub clip_softness: [f32; 2],
     pub cull: bool,
     pub is_mask: bool,
     pub has_pop: bool,
@@ -170,9 +198,11 @@ impl Default for CanvasRendererState {
             materials: Vec::new(),
             pop_materials: Vec::new(),
             texture: None,
+            secondary: Vec::new(),
             color: [1.0; 4],
             alpha: 1.0,
             clip: None,
+            clip_softness: [0.0; 2],
             cull: false,
             is_mask: false,
             has_pop: false,
@@ -183,6 +213,9 @@ impl Default for CanvasRendererState {
 
 #[derive(Default)]
 pub(crate) struct Gfx {
+    pub terrain_data: HashMap<i32, super::bind::terrain::Data>,
+    pub(crate) early_director: super::bind::playables::LegacyDirector,
+    pub early_terrain: super::bind::terrain::early::State,
     // The last completed world and projected 2D passes. A frame with no
     // submission replaces the corresponding set with an empty one.
     pub visible_world: std::collections::HashSet<i32>,
@@ -193,21 +226,34 @@ pub(crate) struct Gfx {
     pub sprites: super::bind::sprite_data::Storage,
     pub shapes: HashMap<i32,std::sync::Arc<super::bind::sprite_shape::Shape>>,
     pub shape_buffers: HashMap<i32, super::bind::sprite_shape::Buffers>,
+    pub tilemaps: super::bind::tilemap::State,
+    /// `NativeLeakDetectionMode` set by the game.
+    pub leak_detection: Option<i32>,
     pub registered_atlases: Vec<i32>,
     pub splash: super::bind::splash::Splash,
     pub srp: super::bind::srp::Pipeline,
     pub pages: super::bind::material::pages::State,
     pub movies: HashMap<i32, super::bind::video::legacy::Movie>,
     /// Native copies behind `Mesh.GetAllBoneWeights`/`GetBonesPerVertex`
-    /// (Allocator.None arrays the mesh owns): skin identity, weights and
+    /// (Allocator.None arrays the mesh owns): content hash, weights and
     /// per-vertex count addresses.
-    pub skin_views: HashMap<i32, (usize, usize, usize)>,
+    pub skin_views: HashMap<i32, (u64, usize, usize)>,
+    /// Native bind pose arrays handed out by `Mesh.GetBindposes`.
+    pub bind_pose_views: HashMap<i32, (u64, usize)>,
+    // Only requested plugin buffer views occupy guest storage.
+    pub plugin_mesh_views: HashMap<(i32, Option<i32>), (u64, usize)>,
+    pub plugin_events: Vec<(crysirror_dotnet::clr::heap::RootedObject, i32)>,
     pub mesh_buffers: HashMap<i32, super::bind::mesh::Buffers>,
+    /// `Mesh.MeshData` storage by its guest handle.
+    pub staged_meshes: HashMap<usize, super::bind::mesh::Staged>,
     pub meshes: HashMap<i32, std::sync::Arc<MeshData>>,
     pub materials: HashMap<i32, std::sync::Arc<MaterialData>>,
     pub textures: HashMap<i32, Pixels>,
     pub temporary_textures: HashMap<i32, crate::native::bind::rendertexture::Temporary>,
     pub retired_uploads: std::collections::BTreeSet<String>,
+    /// Counts texture uploads, so a presenter can resend layers whose
+    /// image path was reused for new pixels.
+    pub upload_epoch: u64,
     /// CPU edits that have not yet been uploaded by Texture2D.Apply.
     pub texture_edits: HashMap<i32, Pixels>,
     pub texture_updates: HashMap<i32,u32>,
@@ -229,16 +275,31 @@ pub(crate) struct Gfx {
     pub moon_programs: HashMap<i32, Option<crate::native::bind::graphics::offscreen::Program>>,
     pub offscreen_mips: Option<(i32, std::sync::Arc<Vec<crysirror_image::ImageSurface>>)>,
     pub sky_samples: Option<super::render::static_world::programs::sky::ambient::SkySamples>,
+    pub texture_borders: HashMap<i32, [f32; 4]>,
     pub offscreen_depth: HashMap<i32, Vec<f32>>,
     pub global_floats: HashMap<String, f32>,
     pub global_vectors: HashMap<String, Vec4>,
     pub global_textures: HashMap<String, i32>,
+    pub global_texgen: HashMap<String, i32>,
+    pub global_texture_matrices: HashMap<String, String>,
+    pub material_buffers: HashMap<(i32, String), isize>,
+    pub global_buffers: HashMap<String, isize>,
+    pub material_constants: HashMap<(i32, String), BufferRange>,
+    pub global_constants: HashMap<String, BufferRange>,
+    pub temporary_render_texture_depth: i32,
+    pub display_modes: HashMap<isize, crate::native::bind::runtime::DisplayMode>,
+    pub active_displays: std::collections::HashSet<isize>,
     pub global_matrices: HashMap<String, glam::Mat4>,
     /// Global float/vector/matrix arrays as flat components.
     pub global_arrays: HashMap<String, Vec<f32>>,
     pub(crate) legacy55_shader_projected_array: HashMap<String, usize>,
     pub(crate) legacy55_shader_extra_arrays: [HashMap<String, Vec<f32>>; 3],
     pub global_keywords: Vec<String>,
+    /// `Shader.maximumChunksOverride`; 0 keeps every chunk loaded.
+    pub shader_chunks_override: i32,
+    pub keyword_names: super::bind::shader_keywords::Globals,
+    /// Keywords enabled on ComputeShader objects.
+    pub compute_keywords: HashMap<i32, Vec<String>>,
     pub local_keywords_2019: HashMap<i32, std::sync::Arc<Vec<String>>>,
     pub keyword_registry_2019: super::bind::shader_variants::keywords2019::Registry,
     pub next_revision: u64,
@@ -335,6 +396,12 @@ impl Gfx {
     }
     /// Object.Destroy and AssetBundle.Unload(true) retire the same backing.
     pub(crate) fn forget_asset(&mut self, id: i32, class: i32) {
+        if class == 21 {
+            self.material_buffers.retain(|(owner,_),_| *owner != id);
+            self.material_constants.retain(|(owner, _), _| *owner != id);
+        }
+        self.terrain_data.remove(&id);
+        self.early_terrain.release(id);
         self.renderer_bounds.remove(&id);
         self.property_block_owners.forget_renderer(&mut self.property_blocks, id);
         use super::bind::{material, mesh, rendertexture};
@@ -369,6 +436,7 @@ impl Gfx {
             self.sky_samples = None;
         }
         self.movies.remove(&id);
+        self.texture_borders.remove(&id);
         self.offscreen_depth.remove(&id);
         if self.offscreen_mips.as_ref().is_some_and(|(tex, _)| *tex == id) {
             self.offscreen_mips = None;
@@ -430,6 +498,8 @@ impl Gfx {
 /// Initial material state from a serialized Material (`m_SavedProperties`).
 pub(crate) fn material_from_fields(f: &Fields, resolve: &mut dyn FnMut(crate::PPtr) -> Option<i32>) -> MaterialData {
     let mut m = MaterialData { render_queue: f.int("m_CustomRenderQueue").unwrap_or(-1) as i32, ..MaterialData::default() };
+    m.instancing = f.bool("m_EnableInstancingVariants").unwrap_or(false);
+    m.double_sided_gi = f.bool("m_DoubleSidedGI").unwrap_or(false);
     if let Some(p) = f.pptr("m_Shader") {
         m.shader = resolve(p);
     }
@@ -450,6 +520,11 @@ pub(crate) fn material_from_fields(f: &Fields, resolve: &mut dyn FnMut(crate::PP
     };
     for (k, v) in pairs("m_Floats") {
         if let managed::Value::Float(x) = v {
+            m.floats.insert(k, x as f32);
+        }
+    }
+    for (k, v) in pairs("m_Ints") {
+        if let managed::Value::Int(x) = v {
             m.floats.insert(k, x as f32);
         }
     }

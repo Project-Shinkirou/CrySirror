@@ -442,7 +442,7 @@ pub(crate) fn candidates(e: &Engine) -> Result<Vec<(i32, i32)>> {
         let Kind::Component(c) = &o.kind else {
             continue;
         };
-        if !matches!(o.class, 23 | renderer::CLASS_SKINNED_MESH_RENDERER)
+        if !matches!(o.class, 23 | 161 | renderer::CLASS_SKINNED_MESH_RENDERER)
             || !c.fields.bool("m_Enabled").unwrap_or(c.enabled)
             || !w.active_in_hierarchy(c.go)
             || c.fields.bool("m_ForceRenderingOff") == Some(true)
@@ -578,6 +578,49 @@ enum WorldOp {
         id: u32,
         program: Box<crysirror_scene::program::ProgramSpec>,
     },
+    Block {
+        op: &'static str,
+        block: u32,
+        words: Option<std::sync::Arc<Vec<u32>>>,
+    },
+}
+
+/// Bytes and commands of one submission; the host refuses larger batches.
+const BATCH_BYTES: usize = 3 << 20;
+const BATCH_COMMANDS: usize = 4096;
+
+/// `CRYSIRROR_UNITY_PROGRAM_TRACE`: print which members of a retained
+/// program changed, two levels deep.
+fn trace_program_change(id: u32, prev: &crysirror_scene::program::ProgramSpec, next: &crysirror_scene::program::ProgramSpec) {
+    if std::env::var_os("CRYSIRROR_UNITY_PROGRAM_TRACE").is_none() {
+        return;
+    }
+    let (Ok(a), Ok(b)) = (serde_json::to_value(prev), serde_json::to_value(next)) else { return };
+    fn walk(path: &str, a: &Value, b: &Value, depth: usize, out: &mut Vec<String>) {
+        if a == b {
+            return;
+        }
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) if depth > 0 => {
+                for (k, v) in y {
+                    walk(&format!("{path}.{k}"), x.get(k).unwrap_or(&Value::Null), v, depth - 1, out);
+                }
+            }
+            (Value::Array(x), Value::Array(y)) if depth > 0 && x.len() == y.len() => {
+                for (i, (v, w)) in x.iter().zip(y).enumerate() {
+                    walk(&format!("{path}[{i}]"), v, w, depth - 1, out);
+                }
+            }
+            _ => out.push(format!("{path}: {} -> {}", short(a), short(b))),
+        }
+    }
+    fn short(v: &Value) -> String {
+        let s = v.to_string();
+        if s.len() > 80 { format!("{}...", &s[..80]) } else { s }
+    }
+    let mut out = Vec::new();
+    walk("", &a, &b, 4, &mut out);
+    eprintln!("program {id} {}", out.join(" | "));
 }
 
 #[derive(Default, serde::Serialize)]
@@ -590,12 +633,51 @@ impl WorldBatch {
         self.world.push(WorldOp::Other(value));
     }
 
+    /// The commands in order as encoded batches within the host's limits.
+    fn encode(&self) -> Result<Vec<Vec<u8>>> {
+        const HEAD: &[u8] = br#"{"world":["#;
+        let mut out = Vec::new();
+        let mut batch = HEAD.to_vec();
+        let mut commands = 0;
+        for op in &self.world {
+            let start = batch.len();
+            if commands > 0 {
+                batch.push(b',');
+            }
+            serde_json::to_writer(&mut batch, op)?;
+            if commands > 0 && (batch.len() > BATCH_BYTES || commands == BATCH_COMMANDS) {
+                let mut next = HEAD.to_vec();
+                next.extend_from_slice(&batch[start + 1..]);
+                batch.truncate(start);
+                batch.extend_from_slice(b"]}");
+                out.push(std::mem::replace(&mut batch, next));
+                commands = 0;
+            }
+            commands += 1;
+        }
+        if commands > 0 {
+            batch.extend_from_slice(b"]}");
+            out.push(batch);
+        }
+        Ok(out)
+    }
+
     fn update(&mut self, id: u32, program: &crysirror_scene::program::ProgramSpec) {
         self.world.push(WorldOp::Program {
             op: "set_program",
             id,
             program: Box::new(program.clone()),
         });
+    }
+
+    /// Bring a retained program from `prev` to `next`, sending only the
+    /// constant blocks when nothing else changed.
+    fn revise(&mut self, id: u32, prev: &crysirror_scene::program::ProgramSpec, next: &crysirror_scene::program::ProgramSpec) {
+        trace_program_change(id, prev, next);
+        match prev.uniform_delta(next) {
+            Some(blocks) => self.push(json!({"op":"set_program_uniforms","id":id,"blocks":blocks})),
+            None => self.update(id, next),
+        }
     }
 }
 
@@ -926,7 +1008,7 @@ impl Presentation {
                                 let eid = 0x6000_0000 + index as u32;
                                 match self.program_entities.get(&eid) {
                                     None => ops.push(json!({"op":"spawn","entity":{"id":eid,"name":format!("sky#{index}"),"geometry":crysirror_scene::model::Geometry::Program(spec.clone())}})),
-                                    Some(prev) if *prev != spec => ops.update(eid, &spec),
+                                    Some(prev) if *prev != spec => ops.revise(eid, prev, &spec),
                                     Some(_) => {}
                                 }
                                 next_programs.insert(eid, spec);
@@ -1133,16 +1215,31 @@ impl Presentation {
                             Some((first, n)) => (first..first + n).collect(),
                             None => (0..count).collect(),
                         };
+                        let modes = {
+                            let gfx = e.gfx()?;
+                            if gfx.srp.active { gfx.srp.submitted.modes_of(view.camera, id) } else { Vec::new() }
+                        };
                         let mut specs = Vec::new();
-                        for (k, &s) in subs.iter().enumerate() {
-                            let Some(mat) = ids.get(k).or(ids.last()).copied().flatten() else { break };
-                            match programs::draw(&mut self.programs, e, vm, host, client, frame, mid, s, mat, object, deformation.as_ref().map(|(d, _)| d), fields.bool("m_ReceiveShadows").unwrap_or(true), (id, k), local_probe, layer, &reflections, fields.int("m_ReflectionProbeUsage").unwrap_or(1)) {
-                                Ok(Some(spec)) => specs.push((k, spec)),
-                                Ok(None) => break,
+                        // Draws wanted: a pipeline may run several passes of
+                        // a material, or none.
+                        let mut wanted = 0;
+                        'submeshes: for (k, &s) in subs.iter().enumerate() {
+                            let mat = ids.get(k).or(ids.last()).copied().flatten();
+                            let passes = match mat {
+                                Some(mat) => programs::material_passes(e, vm, mat, &modes)?,
+                                None => vec![programs::PassChoice::Forward],
+                            };
+                            wanted += passes.len();
+                            let Some(mat) = mat else { break };
+                            for choice in passes {
+                            match programs::draw(&mut self.programs, e, vm, host, client, frame, mid, s, mat, object, deformation.as_ref().map(|(d, _)| d), fields.bool("m_ReceiveShadows").unwrap_or(true), (id, k), local_probe, layer, &reflections, fields.int("m_ReflectionProbeUsage").unwrap_or(1), choice) {
+                                Ok(Some(spec)) => specs.push((specs.len(), spec)),
+                                Ok(None) => break 'submeshes,
                                 Err(err) => {
                                     self.warn_once(e, format!("renderer {id} {name}: program draw: {err:#}"));
-                                    break;
+                                    break 'submeshes;
                                 }
+                            }
                             }
                         }
                         if skinned && report && self.lighting_report.len() < 16384 {
@@ -1150,12 +1247,12 @@ impl Presentation {
                             let _ = writeln!(self.lighting_report, "Skin id={id} name={name:?} layer={layer} mesh={mid} programs={}/{} materials={ids:?} probe={:?}",
                                 specs.len(), subs.len(), local_probe.map(|sh| [sh[0], sh[9], sh[18]]));
                         }
-                        if !specs.is_empty() && specs.len() == subs.len() {
+                        if specs.len() == wanted && !subs.is_empty() && program_ready {
                             for (k, spec) in specs {
                                 let eid = 0x4000_0000u32 | ((id as u32 & 0x00ff_ffff) << 5) | (k as u32 & 31);
                                 match self.program_entities.get(&eid) {
                                     None => ops.push(json!({"op":"spawn","entity":{"id":eid,"name":format!("{name}#{k}"),"geometry":serde_json::to_value(crysirror_scene::model::Geometry::Program(spec.clone()))?}})),
-                                    Some(prev) if *prev != spec => ops.update(eid, &spec),
+                                    Some(prev) if *prev != spec => ops.revise(eid, prev, &spec),
                                     Some(_) => {}
                                 }
                                 next_programs.insert(eid, spec);
@@ -1298,16 +1395,71 @@ impl Presentation {
                 // have no renderer component, so they use synthetic keys
                 // and their per-instance values as the key's property block.
                 let mut transient = Vec::new();
+                let mut tree_shadows = Vec::new();
                 {
                     let g = e.gfx()?;
                     for d in g.draw_queue.iter().filter(|d| d.camera.is_none_or(|c| c == view.camera)) {
-                        if let Some(m) = d.material {
-                            transient.push((d.mesh, d.submesh, m, d.matrix, d.layer, true, None));
+                        if let Some(renderer) = d.shadow_prototype {
+                            if layer_matches(*mask, d.layer) {
+                                tree_shadows.push((Some(renderer), d.clone()));
+                            }
+                        } else if let Some(m) = d.material {
+                            let instance = d.instance.as_ref();
+                            if instance.is_some_and(|i| i.casting != 0) && layer_matches(*mask,d.layer) {
+                                tree_shadows.push((None,d.clone()));
+                            }
+                            if !instance.is_some_and(|i| i.casting == 3) {
+                                transient.push((d.mesh, d.submesh, m, d.matrix, d.layer,
+                                    instance.is_none_or(|i| i.receive), instance.and_then(|i| i.block.clone())));
+                            }
                         }
                     }
                 }
+                // Program meshes alone never enter the scene shadow pass.
+                // Reuse a retained alpha-cutout caster for each prototype instance.
+                for (i, (renderer, draw)) in tree_shadows.into_iter().enumerate() {
+                    let (mid,matrix)=(draw.mesh,draw.matrix);
+                    let Some((transform, residual)) = split_transform(matrix) else { continue };
+                    let id = 0x6e00_0000_i32.checked_add(i32::try_from(i)?).context("tree entity index")?;
+                    let decoded = mesh::mesh(e, mid)?;
+                    let (mut materials,batch) = if let Some(renderer) = renderer {
+                        (model::materials(e,vm,renderer)?,None)
+                    } else {
+                        let Some(mat)=draw.material else {continue};
+                        let block=draw.instance.as_ref().and_then(|i|i.block.as_deref());
+                        (vec![Some(model::draw_material(e,vm,mat,block)?)],Some((draw.submesh as usize,1)))
+                    };
+                    for m in materials.iter_mut().flatten() { model::shadow_inputs(m)?; }
+                    let textures = texture_revisions(e, &materials, None)?;
+                    let geometry = Geometry { mesh: mid, revision: decoded.revision, batch,
+                        materials, atlas: None, rig: None, textures, residual };
+                    let prev = self.retained.get(&id);
+                    let asset = if let Some(p) = prev.filter(|p| p.geometry == geometry) {
+                        p.asset.clone()
+                    } else {
+                        let mut images = model::ModelImages::embedded(&mut self.encoded);
+                        let glb = model::build("tree shadow", &decoded, &geometry, None,
+                            |tex| Ok(material::model_pixels(e, tex)?), &mut images)?;
+                        let Some(glb) = glb else { continue };
+                        let asset = host.upload_model(client, id as u32, &glb)?;
+                        uploads.push(asset.clone());
+                        Some(asset)
+                    };
+                    let Some(path) = asset.as_ref() else { continue };
+                    if prev.and_then(|p| p.asset.as_ref()) != Some(path) {
+                        if prev.is_some() { ops.push(json!({"op":"despawn","id":id as u32})); }
+                        ops.push(json!({"op":"spawn","entity":{"id":id as u32,"name":"tree shadow",
+                            "geometry":{"kind":"scene","asset":path.relative()},"transform":transform,
+                            "shadow_casting":ShadowCasting::Only}}));
+                    } else if prev.is_some_and(|p| p.transform != transform) {
+                        ops.push(json!({"op":"set_transform","id":id as u32,"transform":transform}));
+                    }
+                    shadow_only += 1;
+                    next.insert(id, Retained {geometry, image_leases:Default::default(), transform, asset,
+                        animation:None, casting:ShadowCasting::Only, program_materials:None});
+                }
                 for i in crate::native::bind::batch_renderer_group::visible(e, vm, view.camera)? {
-                    transient.push((i.mesh, i.submesh, i.material, i.matrix, i.layer, i.receive, Some(i.values)));
+                    transient.push((i.mesh, i.submesh, i.material, i.matrix, i.layer, i.receive, Some(std::sync::Arc::new(i.values))));
                 }
                 if frame.is_none() && !transient.is_empty() {
                     self.warn_once(e, "script mesh draws are presented only by the program renderer".into());
@@ -1321,16 +1473,20 @@ impl Presentation {
                         {
                             let mut g = e.gfx()?;
                             match values {
-                                Some(v) => { g.property_blocks.insert((key, -1), std::sync::Arc::new(v)); }
+                                Some(v) => { g.property_blocks.insert((key, -1), v); }
                                 None => { g.property_blocks.remove(&(key, -1)); }
                             }
                         }
-                        match programs::draw(&mut self.programs, e, vm, host, client, frame, mesh_id, sub.max(0) as usize, mat, matrix, None, receive, (key, 0), None, layer, &reflections, 1) {
+                        let modes: Vec<String> = if e.gfx()?.srp.active {
+                            ["SRPDefaultUnlit", "UniversalForward", "UniversalForwardOnly", "LightweightForward"].map(String::from).into()
+                        } else { Vec::new() };
+                        for (pass, choice) in programs::material_passes(e, vm, mat, &modes)?.into_iter().enumerate() {
+                        match programs::draw(&mut self.programs, e, vm, host, client, frame, mesh_id, sub.max(0) as usize, mat, matrix, None, receive, (key, 0), None, layer, &reflections, 1, choice) {
                             Ok(Some(spec)) => {
-                                let eid = 0x7000_0000 | (n as u32 & 0x0fff_ffff);
+                                let eid = 0x7000_0000 | (pass as u32 & 7) << 25 | (n as u32 & 0x01ff_ffff);
                                 match self.program_entities.get(&eid) {
                                     None => ops.push(json!({"op":"spawn","entity":{"id":eid,"name":format!("draw#{n}"),"geometry":crysirror_scene::model::Geometry::Program(spec.clone())}})),
-                                    Some(prev) if *prev != spec => ops.update(eid, &spec),
+                                    Some(prev) if *prev != spec => ops.revise(eid, prev, &spec),
                                     Some(_) => {}
                                 }
                                 next_programs.insert(eid, spec);
@@ -1339,6 +1495,8 @@ impl Presentation {
                             Ok(None) => {}
                             Err(err) => self.warn_once(e, format!("script mesh draw {mesh_id}: {err:#}")),
                         }
+                        }
+                        e.gfx()?.property_blocks.remove(&(key,-1));
                     }
                 }
                 for &(ps, renderer_id, layer) in &systems {
@@ -1350,7 +1508,7 @@ impl Presentation {
                     if let Some((_,spec))=draw {
                         match self.program_entities.get(&eid) {
                             None => ops.push(json!({"op":"spawn","entity":{"id":eid,"name":format!("billboards:{ps}"),"geometry":crysirror_scene::model::Geometry::Program(spec.clone())}})),
-                            Some(prev) if *prev != spec => ops.update(eid, &spec),
+                            Some(prev) if *prev != spec => ops.revise(eid, prev, &spec),
                             Some(_) => {}
                         }
                         next_programs.insert(eid,spec);
@@ -1451,6 +1609,10 @@ impl Presentation {
                     ops.push(json!({"op":"despawn","id":id}));
                 }
             }
+            let (set, removed) = self.programs.block_changes(next_programs.values());
+            let block = |(block, words)| WorldOp::Block { op: "set_program_block", block, words };
+            ops.world.splice(0..0, set.into_iter().map(block));
+            ops.world.extend(removed.into_iter().map(block));
             if !ops.world.is_empty() {
                 if std::env::var_os("CRYSIRROR_BATCH_TRACE").is_some() {
                     let mut kinds = std::collections::BTreeMap::<String, (usize, usize)>::new();
@@ -1458,6 +1620,7 @@ impl Presentation {
                         let k = match op {
                             WorldOp::Other(v) => v.get("op").and_then(|v| v.as_str()).unwrap_or("?").to_owned(),
                             WorldOp::Program { op, .. } => format!("program:{op}"),
+                            WorldOp::Block { op, .. } => (*op).to_owned(),
                         };
                         let n = serde_json::to_vec(op).map_or(0, |b| b.len());
                         let e = kinds.entry(k).or_default();
@@ -1466,7 +1629,9 @@ impl Presentation {
                     }
                     eprintln!("world {kinds:?}");
                 }
-                host.submit_engine(client, 1, &serde_json::to_vec(&ops)?)?;
+                for batch in ops.encode()? {
+                    host.submit_engine(client, 1, &batch)?;
+                }
             }
             Ok(())
         })();
@@ -1501,6 +1666,7 @@ impl Presentation {
         }
         self.particles = next_particles;
         self.program_entities = next_programs;
+        self.programs.blocks_sent(self.program_entities.values());
         self.programs.release_unused_images(host, client, &self.program_entities)?;
         self.programs.release_unused_cubes(host, client, &self.program_entities)?;
         self.environment = env;

@@ -36,8 +36,20 @@ impl Clock {
                 .map(|v| v as f32)
                 .with_context(|| format!("TimeManager {key}"))
         };
-        clock.fixed_delta = read("Fixed Timestep")?;
-        clock.maximum_delta = read("Maximum Allowed Timestep")?;
+        clock.fixed_delta = match data.fields("Fixed Timestep") {
+            // From Unity 6 the step is a count of ticks at a rational rate.
+            Some(ticks) => (|| {
+                let rate = ticks.fields("m_Rate")?;
+                let seconds = ticks.int("m_Count")? as f64 * rate.int("m_Denominator")? as f64 / rate.int("m_Numerator")? as f64;
+                seconds.is_finite().then_some(seconds as f32)
+            })()
+            .context("TimeManager Fixed Timestep")?,
+            None => read("Fixed Timestep")?,
+        };
+        // The original format-5 TimeManager stores only fixed step and scale.
+        if files.files[index].file.format > 6 || data.get("Maximum Allowed Timestep").is_some() {
+            clock.maximum_delta = read("Maximum Allowed Timestep")?;
+        }
         clock.time_scale = read("m_TimeScale")?;
         anyhow::ensure!(
             clock.fixed_delta > 0.0
@@ -48,7 +60,7 @@ impl Clock {
         Ok(clock)
     }
 
-    pub(super) fn advance_frame(&mut self, elapsed_ms: u64, realtime_ms: u64) {
+    pub(crate) fn advance_frame(&mut self, elapsed_ms: u64, realtime_ms: u64) {
         self.realtime = realtime_ms as f64 / 1000.0;
         self.frame += 1;
         self.unscaled_delta = if self.capture_delta > 0.0 {

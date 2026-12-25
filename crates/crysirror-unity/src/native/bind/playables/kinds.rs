@@ -95,10 +95,7 @@ fn create(vm: &mut Runtime, graph: &Value, out: &Value, kind: &'static str, prop
 }
 
 fn set_inputs(h: isize, n: i32) -> R<()> {
-    if let Some(p) = tables()?.playables.get_mut(&h) {
-        p.inputs.resize(n.max(0) as usize, (0, 0.0));
-    }
-    Ok(())
+    tables()?.resize_ports(h, n, true)
 }
 
 /// The managed type of a typed playable.
@@ -210,6 +207,12 @@ fn animation(vm: &mut Runtime, e: &Shared) {
         let normalize = bool_arg(&a[2])?;
         let h = create(vm, &a[0], &a[3], MIXER, vec![("normalize", Prop::Bool(normalize))])?;
         set_inputs(h, a[1].as_i32()?)?;
+        Ok(boolean(true))
+    });
+
+    // Weights are not normalized once the option is gone.
+    on(vm, e, MIXER, &["CreateHandleInternal_Injected"], 2, true, |_, vm, a| {
+        create(vm, &a[0], &a[1], MIXER, vec![("normalize", Prop::Bool(false))])?;
         Ok(boolean(true))
     });
 

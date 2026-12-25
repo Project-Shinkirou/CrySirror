@@ -77,6 +77,7 @@ pub struct LayerState {
     pub major: i32,
     pub dirty: bool,
     pub presented: Option<(i32, [i64; 2])>,
+    ps_screen_presented: bool,
 }
 
 impl LayerState {
@@ -138,6 +139,7 @@ pub enum Batch {
 pub(crate) struct BitmapWorkSlice {
     started: Option<web_time::Instant>,
     probe_started: Option<web_time::Instant>,
+    first_skip_tag: Option<web_time::Instant>,
     probes: u32,
     pub parked: bool,
 }
@@ -160,8 +162,10 @@ pub struct KrkrHost {
     pub executable: Option<String>,
     /// Configured user locale for getLangName.dll.
     pub locale: Option<String>,
+    pub(crate) steam_startup: crate::offline_plugins::SteamStartup,
     /// KAGParserEx linked: new parsers use the extended format.
     pub kag_ex: bool,
+    pub(crate) kag_exb: bool,
     /// Decoder capability names validated against this client's shared host.
     pub(crate) audio_codecs: BTreeSet<String>,
     pub(crate) ext_kag: bool,
@@ -177,8 +181,10 @@ pub struct KrkrHost {
     pub image_job: Option<(usize, crysirror_core::image_processing::ImageJob, [bool; 2], bool)>,
     pub composite_pending: Vec<crate::image_api::PendingComposite>,
     pub(crate) bitmap_batch: Option<crate::image_api::BitmapBatch>,
+    pub(crate) piled_copy_completion: Option<[ObjectHandle; 4]>,
     pub(crate) bitmap_redraw_pending: bool,
     pub(crate) image_pair:Option<crate::image_api::PairPreparation>,
+    pub(crate) image_encoders:Option<crysirror_tasks::TaskPool>,
     pub(crate) image_save:Option<crate::image_api::LayerImageSave>,
     /// End publication caller ownership after ordered Canvas edits commit.
     /// Engine retained draws and frozen copies then own the resource lease.
@@ -196,7 +202,35 @@ pub struct KrkrHost {
     pub(crate) get_sample: crate::get_sample::GetSample,
     pub(crate) wave_data: crate::wv_decoder::State,
     pub(crate) multitrack: crate::multitrack::Registry,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) sql: crate::sqlite_plugin::State,
+    pub(crate) scripts: crate::script_plugins::State,
+    pub(crate) clipboard: crate::clipboard::State,
+    #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+    pub(crate) flash: crate::flash_player::State,
+    pub(crate) ole_dom: crate::ole::DomState,
+    pub(crate) ole_text: std::collections::BTreeMap<usize, crate::ole::TextFile>,
+    pub(crate) ole_streams: std::collections::BTreeMap<usize, crate::ole::Stream>,
+    pub(crate) progress: crate::progress::State,
+    pub(crate) visuals: crate::visual_plugins::State,
+    pub(crate) richtext: crate::richtext_plugin::State,
+    pub(crate) gles: crate::gles::State,
+    pub(crate) gpu: crate::gpu_canvas::State,
+    pub(crate) temporary_files: BTreeMap<usize, crate::storage_plugins::TemporaryFiles>,
+    pub(crate) resource_files: BTreeMap<usize, crate::resource_rw::File>,
+    pub(crate) messenger: crate::messenger::State,
+    pub(crate) httpserv: crate::httpserv::State,
     pub(crate) http: crate::http_plugin::Http,
+    pub(crate) system_ex: crate::system_ex::State,
+    pub(crate) binary_stream: crate::binary_stream::State,
+    pub(crate) memfile: crate::memfile_plugin::State,
+    pub(crate) minizip: crate::minizip_plugin::State,
+    pub(crate) sigcheck: crate::sigcheck_plugin::State,
+    pub(crate) layer_save: crate::layer_ex_save::State,
+    pub(crate) record: crate::record_plugins::State,
+    pub(crate) fps_limit: crate::host_plugins::FpsLimit,
+    pub(crate) expat: BTreeMap<usize, crate::expat_plugin::Outcome>,
+    pub(crate) exposures: BTreeMap<usize, crysirror_image::exposure::Exposure>,
     pub videos: crate::video::Videos,
     pub alpha_movies: crate::alpha_movie::AlphaMovies,
     pub layer_movies: crate::layer_movie::LayerMovies,
@@ -212,6 +246,7 @@ pub struct KrkrHost {
     pub(crate) hint_hover: Option<usize>,
     pub(crate) mouse: crate::native_mouse::MouseState,
     pub input: crysirror_core::service::InputFrame,
+    pub(crate) controllers: Vec<crysirror_core::service::ControllerInputSample>,
     /// Latest host key levels, independent of an older queued event callback.
     pub(crate) held_buttons: u64,
     pub(crate) pressed_since_query: u64,
@@ -236,7 +271,7 @@ pub struct KrkrHost {
     pub parsers: BTreeMap<usize, crate::kag::ParserState>,
     pub menus: BTreeMap<usize, crate::menus::MenuState>,
     pub menus_last: Option<Value>,
-    pub menu_popups: Vec<(usize, [f32; 2])>,
+    pub(crate) popup: Option<crate::menus::Popup>,
     /// Bumped by every menu state change; `menus::sync` rebuilds specs only
     /// when it (or a menu window's visibility/canvas) changed.
     pub menus_revision: u64,
@@ -276,8 +311,27 @@ pub struct KrkrHost {
 }
 
 impl KrkrHost {
+    pub(crate) fn before_scenario_tag(&mut self) -> TjsResult<()> {
+        if self.held_buttons & crysirror_core::service::buttons::CTRL == 0 || !self.can_suspend {
+            return Ok(());
+        }
+        if let Some(work) = &mut self.bitmap_work {
+            // A skipped page may contain dozens of tags. Give ordinary pages
+            // time to finish; a long conductor run returns control to the host
+            // before consuming the next tag. The host resets this clock per tick.
+            let start = work.first_skip_tag.get_or_insert_with(web_time::Instant::now);
+            if start.elapsed() >= std::time::Duration::from_millis(28) {
+                work.parked = true;
+                self.bitmap_redraw_pending = true;
+                return Err(TjsError::resource_pending("continue skipped scenario on the next host tick"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn before_image_work(&mut self) -> TjsResult<()> {
         if self.can_suspend && self.bitmap_work.as_mut().is_some_and(BitmapWorkSlice::checkpoint) {
+            let _defer = crysirror_tasks::profile::span_current("krkr.bitmap.defer");
             self.bitmap_redraw_pending = true;
             return Err(TjsError::resource_pending("continue native image work on the next host tick"));
         }
@@ -306,7 +360,9 @@ impl KrkrHost {
             protect: Default::default(),
             executable: None,
             locale: None,
+            steam_startup: Default::default(),
             kag_ex: false,
+            kag_exb: false,
             audio_codecs: BTreeSet::new(),
             ext_kag: false,
             text_render: Default::default(),
@@ -319,8 +375,10 @@ impl KrkrHost {
             image_job: None,
             composite_pending: Vec::new(),
             bitmap_batch: None,
+            piled_copy_completion: None,
             bitmap_redraw_pending: false,
             image_pair:None,
+            image_encoders:None,
             image_save:None,
             retired_images: Vec::new(),
             draws:Default::default(),
@@ -333,10 +391,38 @@ impl KrkrHost {
             get_sample: Default::default(),
             wave_data: Default::default(),
             multitrack: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sql: Default::default(),
+            scripts: Default::default(),
+            clipboard: Default::default(),
+            #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+            flash: Default::default(),
+            ole_dom: Default::default(),
+            ole_text: Default::default(),
+            ole_streams: Default::default(),
+            progress: Default::default(),
+            visuals: Default::default(),
+            richtext: Default::default(),
+            gles: Default::default(),
+            gpu: Default::default(),
+            temporary_files: Default::default(),
+            resource_files: Default::default(),
+            messenger: Default::default(),
+            httpserv: Default::default(),
             http: Default::default(),
+            system_ex: Default::default(),
+            binary_stream: Default::default(),
+            memfile: Default::default(),
+            minizip: Default::default(),
+            exposures: Default::default(),
+            sigcheck: Default::default(),
+            layer_save: Default::default(),
+            fps_limit: Default::default(),
+            expat: Default::default(),
             videos: Default::default(),
             alpha_movies: Default::default(),
             layer_movies: Default::default(),
+            record: Default::default(),
             cursors: Default::default(),
             client: 1,
             storage: None,
@@ -348,6 +434,7 @@ impl KrkrHost {
             fonts:Default::default(),
             hint_hover: None,
             mouse: Default::default(),
+            controllers: Vec::new(),
             input: Default::default(),
             held_buttons: 0,
             pressed_since_query: 0,
@@ -369,7 +456,7 @@ impl KrkrHost {
                 .expect("fixed capacity"),
             menus: BTreeMap::new(),
             menus_last: None,
-            menu_popups: vec![],
+            popup: None,
             menus_revision: 0,
             dialog_pending: None,
             input_prompt: None,
@@ -398,13 +485,22 @@ impl KrkrHost {
     }
 
     fn begin_native_write(&mut self, name: &str, data: Vec<u8>) -> TjsResult<()> {
-        if !self.io_barrier || !self.can_suspend {
+        if !self.io_barrier {
             return Err(TjsError::runtime(
-                "native write requires a resumable saveStruct boundary",
+                "native write requires a saveStruct boundary",
             ));
         }
         if data.len() > 4 * 1024 * 1024 || self.writes.len() >= 64 {
             return Err(TjsError::runtime("native write budget"));
+        }
+        // Parser predicates/callbacks must return a value before KAG can
+        // continue. Preserve read-after-write and the synchronous error there.
+        if !self.can_suspend {
+            if !self.writes.is_empty() {
+                return Err(TjsError::runtime("native saveStruct write already pending"));
+            }
+            return self.storage()?.write_save_atomic(name, &data)
+                .map_err(|e| TjsError::runtime(format!("{e:#}")));
         }
         let write = self
             .storage()?
@@ -443,7 +539,7 @@ impl KrkrHost {
         }
         if matches!(
             op["op"].as_str(),
-            Some("clear" | "set" | "draw" | "copy" | "create")
+            Some("clear" | "set" | "draw" | "copy" | "transform_copy" | "copy_subtree" | "create")
         ) {
             if let Some(id) = op
                 .get("destination")
@@ -585,7 +681,7 @@ impl KrkrHost {
         if layer.constructed || layer.window != window {
             return Err(TjsError::runtime("invalid pending Layer binding"));
         }
-        if let Some(parent)=parent {
+        let absolute = if let Some(parent)=parent {
             let mut cursor=Some(parent);
             for _ in 0..64 {
                 let Some(id)=cursor else {break;};
@@ -595,9 +691,14 @@ impl KrkrHost {
                 cursor=node.parent;
             }
             if cursor.is_some() {return Err(TjsError::runtime("native parent depth"));}
-            self.layers.get_mut(&parent).unwrap().children.push(handle.0);
-        }
+            self.append_child(parent, handle.0)
+        } else {
+            None
+        };
         let layer=self.layer_mut(handle)?;
+        if let Some(absolute) = absolute {
+            layer.absolute = absolute;
+        }
         layer.parent=parent;
         layer.constructed=true;
         layer.dirty=true;
@@ -619,7 +720,7 @@ impl KrkrHost {
         };
         let primary = constructed && parent.is_none();
         let size = DEFAULT_LAYER_SIZE as i64;
-        let state = LayerState {
+        let mut state = LayerState {
             constructed,
             hint: String::new(),
             show_parent_hint: true,
@@ -657,19 +758,20 @@ impl KrkrHost {
             major: 0,
             dirty: true,
             presented: None,
+            ps_screen_presented: false,
             draw_clip: None,
         };
         let mut parent_container = None;
         if let Some(p) = parent {
             let parent_state = self
                 .layers
-                .get_mut(&p)
+                .get(&p)
                 .ok_or_else(|| TjsError::runtime("Layer parent is not a constructed Layer"))?;
             if !parent_state.attached {
                 return Err(TjsError::runtime("Layer parent was invalidated"));
             }
-            parent_state.children.push(handle.0);
             parent_container = Some(parent_state.container());
+            state.absolute = self.append_child(p, handle.0).unwrap_or_default();
         }
         let shown = self.windows.get(&window).is_some_and(|w| w.visible) || !primary;
         if window!=0{self.layer_op(
@@ -681,12 +783,29 @@ impl KrkrHost {
             json!({"op":"present","id":slot,"layer":state.presentation(),
             "order":0,"parent":state.container(),"position":[0,0]}),
         );}
-        let mut state = state;
         state.presented = (window!=0).then_some((0, [0, 0]));
         if self.slot_owners.len() <= slot as usize { self.slot_owners.resize(slot as usize + 1, None); }
         self.slot_owners[slot as usize] = Some(handle.0);
         self.layers.insert(handle.0, state);
         Ok(())
+    }
+
+    /// KiriKiri AddChild appends at the front of the sibling stack. In
+    /// absolute mode, the joining child takes the last sibling's index + 1.
+    pub(crate) fn append_child(&mut self, parent: usize, child: usize) -> Option<i64> {
+        let state = &self.layers[&parent];
+        let absolute = if state.absolute_order_mode {
+            state
+                .children
+                .iter()
+                .map(|id| self.layers[id].absolute)
+                .max()
+                .map(|index| index.saturating_add(1))
+        } else {
+            None
+        };
+        self.layers.get_mut(&parent).unwrap().children.push(child);
+        absolute
     }
 
     /// krkr image resize: contents stay anchored at the top-left.
@@ -885,6 +1004,7 @@ impl KrkrHost {
     /// Emit the commands that bring engine nodes up to date: painter order
     /// from a depth-first walk, container geometry and image placement.
     pub fn sync(&mut self) -> TjsResult<()> {
+        let _span = crysirror_tasks::profile::span_current("krkr.layers.sync");
         crate::menus::sync(self)?;
         crate::tooltip::sync_liveness(self)?;
         let mut roots = Vec::new();
@@ -908,6 +1028,7 @@ impl KrkrHost {
         }
         let mut containers = Vec::new();
         let mut presentations = Vec::new();
+        let mut blends = Vec::new();
         for (index, h) in order.into_iter().enumerate() {
             let major = index as i32 * 2;
             let Some(l) = self.layers.get_mut(&h) else {
@@ -953,11 +1074,22 @@ impl KrkrHost {
             // `case ltBinder: // no action`). Hiding is idempotent.
             let present = if l.kind == 0 {
                 l.presented = None;
+                l.ps_screen_presented = false;
                 Some(json!({"op":"hide","layer":l.presentation()}))
             } else {
                 (l.presented != Some(placement)).then(|| {
                     l.presented = Some(placement);
-                    json!({"op":"present","id":l.slot,"layer":l.presentation(),"order":placement.0,
+                    // Photoshop display modes keep the underlying layer's alpha
+                    // (krkrz LayerIntf.cpp:5243). Blend the completed bitmap as a
+                    // unit against that backdrop, also inside a frozen subtree.
+                    let screen = l.kind == 17;
+                    if screen || l.ps_screen_presented {
+                        let blend = if screen { "atop_screen" } else { "normal" };
+                        blends.push(json!({"op":"set_blend","id":l.presentation(),"blend":blend}));
+                        l.ps_screen_presented = screen;
+                    }
+                    let op = if screen { "present_target" } else { "present" };
+                    json!({"op":op,"id":l.slot,"layer":l.presentation(),"order":placement.0,
                         "parent":l.container(),"position":placement.1})
                 })
             };
@@ -972,6 +1104,7 @@ impl KrkrHost {
         // canvas batches exposes an invalid half-updated pair to validation.
         for op in containers { self.layer_op(op); }
         for op in presentations { self.canvas_op(op); }
+        for op in blends { self.layer_op(op); }
         Ok(())
     }
 
@@ -1030,15 +1163,34 @@ pub fn container_spec(l: &LayerState, major: i32, parent: Option<u32>, shown: bo
 }
 
 impl TjsHost for KrkrHost {
+    fn external_delete(rt: &mut crate::natives::Rt, h: ObjectHandle, key: &str) -> TjsResult<Option<bool>> {
+        crate::script_plugins::delete_js(rt, h, key)
+    }
+
+    fn external_entries(rt: &mut crate::natives::Rt, h: ObjectHandle) -> TjsResult<Option<Vec<(String, crysirror_tjs2::runtime::Variant)>>> {
+        crate::script_plugins::js_entries(rt, h)
+    }
+
     /// Actual owners and queued work. The Layer tree is a non-owning native
     /// index (krkrz AddChild/ObjectList::Add), not a reference to every script
     /// Layer ever constructed. Script fields and suspended frames trace theirs.
     fn gc_roots(&self, out: &mut Vec<ObjectHandle>) {
+        // Keep the cached macro table alive until the parser observes a replacement;
+        // the VM may reuse a reclaimed object's numeric handle.
+        out.extend(self.parsers.values().filter_map(|parser| parser.macro_table_root()));
         self.extra.roots(out);
         self.wave_data.roots(out);
         self.pads.roots(out);
         self.fftgraph.roots(out);
+        #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+        self.flash.roots(out);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sql.workers.roots(out);
         self.http.roots(out);
+        self.visuals.roots(out);
+        self.gles.roots(out);
+        self.gpu.roots(out);
+        self.record.roots(out);
         if let Some(pending)=&self.province_load {out.push(crate::province::target(pending));}
         let ids = self.windows.keys()
             .chain(self.timers.keys())
@@ -1046,12 +1198,12 @@ impl TjsHost for KrkrHost {
             .chain(self.menus.keys())
             .chain(self.transitions.0.keys())
             .chain(self.transitions.0.values())
-            .chain(self.menu_popups.iter().map(|(h, _)| h))
+            .chain(self.popup.iter().flat_map(|p| p.roots.iter()))
             .chain(self.image_job.iter().map(|(h, ..)| h));
         out.extend(ids.map(|h| ObjectHandle(*h)));
         for pending in &self.composite_pending { out.extend(pending.layers()); }
         if let Some(batch) = &self.bitmap_batch { out.push(ObjectHandle(batch.target)); }
-        if let Some(pair)=&self.image_pair{out.extend([ObjectHandle(pair.target),ObjectHandle(pair.source)]);}
+        if let Some(pair)=&self.image_pair{out.extend([pair.target,pair.source].into_iter().filter(|h|*h!=usize::MAX).map(ObjectHandle));}
         if let Some(save)=&self.image_save{out.push(ObjectHandle(save.layer));}
         if let Some(prompt) = &self.input_prompt { out.push(prompt.owner); }
         out.extend(self.mouse.hover.into_iter().chain(self.mouse.capture).map(ObjectHandle));
@@ -1066,8 +1218,13 @@ impl TjsHost for KrkrHost {
                 _ => {}
             }
         }
+        self.scripts.roots(out);
         self.csv.gc_roots(out);
+        out.extend(self.piled_copy_completion.into_iter().flatten());
         self.line_parser.gc_roots(out);
+        self.binary_stream.gc_roots(out);
+        self.sigcheck.gc_roots(out);
+        self.layer_save.gc_roots(out);
         self.text_render.gc_roots(out);
         self.psbfile.gc_roots(out);
         self.draws.gc_roots(out);
@@ -1076,15 +1233,50 @@ impl TjsHost for KrkrHost {
 
     fn object_collected(&mut self, handle: ObjectHandle) {
         if let Some(widget)=self.pads.remove(handle){self.ui_op(json!({"op":"remove","id":widget}));}
+        self.visuals.invalidate(handle);
+        self.richtext.invalidate(handle);
+        self.gles.invalidate(handle);
+        self.gpu.invalidate(handle);
+        self.temporary_files.remove(&handle.0);
+        self.resource_files.remove(&handle.0);
         self.layer_instances.remove(&handle.0);
         // Registries that do not root their instances (see gc_roots).
         if self.layers.contains_key(&handle.0) {
             self.invalidate_layer(handle.0);
         }
+        self.alpha_movies.retire(handle.0, &mut self.retired_images);
         self.psbfile.invalidate(handle.0);
         self.psd.invalidate(handle.0, self.storage.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sql.invalidate(handle.0);
+        self.scripts.invalidate(handle.0);
+        #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+        self.flash.invalidate(handle, &mut self.retired_images);
         self.csv.invalidate(handle.0);
         self.line_parser.invalidate(handle.0);
+        self.binary_stream.invalidate(handle.0);
+        self.ole_dom.remove(handle.0);
+        self.ole_streams.remove(&handle.0);
+        if let Some(file) = self.ole_text.remove(&handle.0) {
+            let flush = file.pending().and_then(|pending| {
+                if let Some((name, bytes)) = pending {
+                    let previous = std::mem::replace(&mut self.io_barrier, true);
+                    let result = self.begin_native_write(name, bytes);
+                    self.io_barrier = previous;
+                    result?;
+                }
+                Ok(())
+            });
+            if let Err(e) = flush {
+                self.push_log(format!("TextStream finalization failed: {e}"));
+            }
+        }
+        self.minizip.invalidate(handle.0);
+        self.exposures.remove(&handle.0);
+        self.sigcheck.invalidate(handle.0);
+        self.layer_save.invalidate(handle.0);
+        self.record.invalidate(handle.0, self.storage.as_ref(), &mut self.writes, &mut self.log);
+        self.expat.remove(&handle.0);
         self.text_render.invalidate(handle.0);
     }
 
@@ -1099,6 +1291,9 @@ impl TjsHost for KrkrHost {
         self.get_sample.invalidate(handle.0);
         self.wave_data.invalidate(handle.0);
         self.multitrack.retire(handle.0);
+        crate::progress::remove(self,handle);
+        self.messenger.invalidate(handle);
+        self.httpserv.invalidate(handle);
         self.http.invalidate(handle.0);
         self.draws.invalidate(handle.0);
         self.object_collected(handle);
@@ -1240,6 +1435,33 @@ pub(crate) fn encode_native_text(text:&str,mode:&str)->TjsResult<Vec<u8>> {
     };
     crysirror_resource::text_stream::encode(text,encoding,64*1024*1024).map_err(|e|TjsError::runtime(format!("text stream encoding: {e:#}")))
 }
+#[cfg(test)]
+mod scenario_skip_tests {
+    use super::{BitmapWorkSlice, KrkrHost};
+    use crysirror_core::service::buttons;
+
+    #[test]
+    fn long_skip_can_park_only_at_a_resumable_held_key_boundary() {
+        let mut host = KrkrHost::new([640, 480], String::new());
+        host.bitmap_work = Some(BitmapWorkSlice {
+            first_skip_tag: Some(web_time::Instant::now() - std::time::Duration::from_secs(1)),
+            ..Default::default()
+        });
+        host.can_suspend = true;
+        host.before_scenario_tag().unwrap();
+        host.held_buttons = buttons::CTRL;
+        host.can_suspend = false;
+        host.before_scenario_tag().unwrap();
+        assert!(!host.bitmap_work.as_ref().unwrap().parked);
+        host.can_suspend = true;
+        assert!(host.before_scenario_tag().is_err());
+        assert!(host.bitmap_work.as_ref().unwrap().parked);
+        host.bitmap_work = Some(BitmapWorkSlice::default());
+        host.before_scenario_tag().unwrap();
+        assert!(!host.bitmap_work.as_ref().unwrap().parked);
+    }
+}
+
 #[cfg(test)]
 mod stream_offset_tests {
     use super::split_stream_offset;

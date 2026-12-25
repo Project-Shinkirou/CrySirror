@@ -7,17 +7,37 @@ rust-version.workspace = true
 publish = false
 description = "KiriKiri TJS2/KAG semantic adapter onto CrySirror engine APIs"
 
+[features]
+flash = ["dep:crysirror-flash"]
+
+[target.'cfg(not(any(target_arch="wasm32",target_os="vita",target_os="horizon")))'.dependencies]
+crysirror-flash = { workspace = true, optional = true }
+
 [dependencies]
+blake2 = "0.10.6"
+boa_engine = "=0.21.1"
+regex = "1"
+roxmltree = "0.21.3"
+scoped-tls-hkt = "=0.1.5"
+crysirror-squirrel.workspace = true
 crysirror-core.workspace = true
+crysirror-audio.workspace = true
+crysirror-effekseer.workspace = true
 crysirror-runtime.workspace = true
 crysirror-resource.workspace = true
 crysirror-text.workspace = true
-crysirror-image.workspace = true
+crysirror-io = { workspace = true, features = ["sqlite"] }
+crysirror-richtext.workspace = true
+crysirror-image = { workspace = true, features = ["rusqlite"] }
 crysirror-video = { path = "../crysirror-video" }
 eluna = { package = "crysirror-codec-emote", path = "../crysirror-codec-emote" }
 crysirror-scene.workspace = true
+crysirror-tasks.workspace = true
+# GLSL reflection and the kzgpu built-in program sources (gpu_canvas).
+crysirror-shaders.workspace = true
 crysirror-puppet.workspace = true
 crysirror-puppet-eluna.workspace = true
+crysirror-puppet-live2d.workspace = true
 crysirror-tjs2.workspace = true
 crysirror-kag.workspace = true
 anyhow.workspace = true
@@ -27,10 +47,19 @@ lz4_flex = { version = "=0.11.6", default-features = false, features = ["safe-en
 encoding_rs = "0.8"
 base64 = "0.22"
 crc32fast = "1.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+adler2 = "2"
 web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { version = "=0.41.1", features = ["bundled", "hooks", "limits", "serialize"] }
 
 [dev-dependencies]
 lz4_flex = { version = "=0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }
 crysirror-formats-arc.workspace = true
 tempfile = "3.12"
 image.workspace = true
+# GPU program device for the Canvas integration tests.
+crysirror-wgpu.workspace = true
+wgpu.workspace = true
+pollster.workspace = true

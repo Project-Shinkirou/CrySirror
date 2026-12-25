@@ -209,6 +209,7 @@ fn a_long_ctrl_hold_ends_even_without_a_window_key_up() {
 struct WindowState {
     pending_snapshot: Option<crysirror_runtime::frame::PendingFrame>,
     render_snapshot: Option<crysirror_runtime::frame::RenderSnapshot>,
+    presented_bitmap: Option<(u64, [u32; 2], crysirror_core::service::PresentationScale)>,
     snapshot_store: u64,
     snapshot_restored: u64,
     surface: wgpu::Surface<'static>,
@@ -654,6 +655,7 @@ impl App {
         if std::env::var_os("CRYSIRROR_CPU_FRAME_HISTORY").is_none() {
             self.core.rt().host.mesh_frame_history = Some(renderer.mesh_frame_history_provider());
         }
+        self.core.rt().host.program_device = Some(renderer.program_device_provider());
         renderer.set_scene3d(self.core.rt().render_scene3d()?.as_ref())?;
         renderer.set_pbr_scene(self.core.rt().render_pbr()?)?;
         renderer.set_rendering_path(self.options.rendering_path)?;
@@ -661,6 +663,7 @@ impl App {
         self.window = Some(WindowState {
             pending_snapshot: None,
             render_snapshot: None,
+            presented_bitmap: None,
             snapshot_store: 0,
             snapshot_restored: 0,
             surface,
@@ -966,6 +969,7 @@ impl App {
         if w.snapshot_store != rt.assets.store_id() || w.snapshot_restored != rt.restored {
             w.pending_snapshot = None;
             w.render_snapshot = None;
+            w.presented_bitmap = None;
             w.snapshot_store = rt.assets.store_id();
             w.snapshot_restored = rt.restored;
         }
@@ -985,6 +989,23 @@ impl App {
         let Some(snapshot) = &w.render_snapshot else {
             return Ok(());
         };
+        let surface_size = [w.config.width, w.config.height];
+        let scale = rt.host.engine.ui.presentation_scale.map(|(_, mode)| mode).unwrap_or_default();
+        let bitmap = (snapshot.frame, surface_size, scale);
+        // A parked bitmap transaction keeps the previous complete frame.
+        // Windows already has that frame. Advance input and VM work above
+        // without preparing and presenting the same 2D picture again.
+        if cfg!(target_os = "windows")
+            && self.options.frames.is_none()
+            && rt.presentation_pending()
+            && snapshot.simple.is_none()
+            && snapshot.pbr.is_none()
+            && snapshot.transition.is_none()
+            && w.presented_bitmap == Some(bitmap)
+        {
+            let _held = profiler.span(profiler.frame(), "desktop.hold_presented_bitmap");
+            return Ok(());
+        }
         w.renderer.set_profiler(rt.profiler.clone(), snapshot.frame);
         let acquire_span = profiler.span(profiler.frame(), "desktop.acquire");
         if !w.repaint && rt.frame_schedule().is_some_and(|hint| !hint.redraw) {
@@ -997,11 +1018,13 @@ impl App {
                 w.repaint = true;
                 w.surface = self.instance.create_surface(w.window.clone())?;
                 w.surface.configure(&w.renderer.gpu.device, &w.config);
+                w.presented_bitmap = None;
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 w.repaint = true;
                 w.surface.configure(&w.renderer.gpu.device, &w.config);
+                w.presented_bitmap = None;
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -1014,7 +1037,8 @@ impl App {
         drop(acquire_span);
         let view = frame.texture.create_view(&Default::default());
         let rt = self.core.rt();
-        w.renderer.set_presentation_scale(rt.host.engine.ui.presentation_scale.map(|(_,mode)|mode).unwrap_or_default());
+        let render_span = profiler.span(profiler.frame(), "desktop.render");
+        w.renderer.set_presentation_scale(scale);
         w.renderer.set_scene3d(snapshot.simple.as_ref())?;
         w.renderer.set_pbr_scene(snapshot.pbr.clone())?;
         w.renderer.set_engine_frame(snapshot.layers.clone())?;
@@ -1026,12 +1050,13 @@ impl App {
                     assets,
                     RenderTarget {
                         view: &view,
-                        size: [w.config.width, w.config.height],
+                        size: surface_size,
                     },
                     rt.project.canvas,
                     rt.project.background,
                 )
             })?;
+        drop(render_span);
         if self.options.frames.is_some_and(|limit| self.presented + 1 >= limit) {
             if let Some(path) = std::env::var_os("CRYSIRROR_SURFACE_CAPTURE") {
                 w.renderer
@@ -1045,8 +1070,10 @@ impl App {
             w.renderer.gpu.queue.present(frame);
             w.repaint = false;
         }
+        w.presented_bitmap = Some(bitmap);
         if reconfigure {
             w.surface.configure(&w.renderer.gpu.device, &w.config);
+            w.presented_bitmap = None;
         }
         let now = Instant::now();
         w.fps_sample.1 += 1;
@@ -1113,6 +1140,8 @@ impl App {
                         self.frame_clock
                             .finish_active_interval(now, self.audio.device_opening_interval(now));
                     }
+
+                    w.presented_bitmap = None;
                     w.minimized = size.width == 0 || size.height == 0;
                     if !w.minimized
                         && (!cfg!(target_os = "windows")
@@ -1121,6 +1150,11 @@ impl App {
                     {
                         w.configure_size(size)?;
                     }
+                }
+            }
+            WindowEvent::Occluded(false) => {
+                if let Some(w) = self.window.as_mut() {
+                    w.presented_bitmap = None;
                 }
             }
             WindowEvent::ThemeChanged(theme) => {

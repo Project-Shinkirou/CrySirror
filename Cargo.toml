@@ -14,6 +14,7 @@ members = [
     "crates/crysirror-vfx",
     "crates/crysirror-dxbc",
     "crates/crysirror-flex",
+    "crates/crysirror-guest-x64",
     "crates/crysirror-core",
     "crates/crysirror-compat",
     "crates/crysirror-host",
@@ -45,6 +46,7 @@ members = [
     "crates/crysirror-physics",
     "crates/crysirror-siglus",
     "crates/crysirror-library",
+    "crates/crysirror-richtext",
     "crates/crysirror-text",
     "crates/crysirror-text-legacy",
     "crates/crysirror-translation",
@@ -54,10 +56,12 @@ members = [
     "crates/crysirror-puppet",
     "crates/crysirror-puppet-eluna",
     "crates/crysirror-puppet-live2d",
+    "crates/crysirror-puppet-physics",
     "crates/crysirror-siglus-vm",
     "crates/crysirror-siglus-integrated",
     "crates/crysirror-asset",
     "crates/crysirror-engine",
+    "crates/crysirror-api-reference",
     "crates/crysirror-script-js",
     "crates/crysirror-ue-import",
     "crates/crysirror-video",
@@ -93,6 +97,7 @@ members = [
     "crates/crysirror-bgi-vm",
     "crates/crysirror-bgi",
     "crates/crysirror-bgi-integrated",
+    "crates/crysirror-flash",
     "crates/crysirror-softpal",
     "crates/crysirror-circus",
     "crates/crysirror-catsystem2",
@@ -109,6 +114,7 @@ members = [
     "crates/crysirror-nsystem",
     "crates/crysirror-n2system",
     "crates/crysirror-malie",
+    "crates/crysirror-kid",
     "crates/crysirror-squirrel",
     "crates/crysirror-rscript",
     "crates/crysirror-willplus",
@@ -157,6 +163,7 @@ crysirror-nsystem = { path = "crates/crysirror-nsystem" }
 crysirror-n2system = { path = "crates/crysirror-n2system" }
 crysirror-squirrel = { path = "crates/crysirror-squirrel" }
 crysirror-malie = { path = "crates/crysirror-malie" }
+crysirror-kid = { path = "crates/crysirror-kid" }
 crysirror-rscript = { path = "crates/crysirror-rscript" }
 crysirror-qlie = { path = "crates/crysirror-qlie" }
 crysirror-network = { path = "crates/crysirror-network", default-features = false }
@@ -178,6 +185,7 @@ crysirror-formats-blackcyc = { path = "crates/crysirror-formats-blackcyc" }
 crysirror-system-nnn = { path = "crates/crysirror-system-nnn" }
 crysirror-physics = { path = "crates/crysirror-physics" }
 crysirror-siglus = { path = "crates/crysirror-siglus" }
+crysirror-richtext = { path = "crates/crysirror-richtext" }
 crysirror-text = { path = "crates/crysirror-text" }
 crysirror-text-legacy = { path = "crates/crysirror-text-legacy" }
 crysirror-translation = { path = "crates/crysirror-translation" }
@@ -197,6 +205,7 @@ crysirror-vita-io = { path = "crates/crysirror-vita-io" }
 crysirror-puppet = { path = "crates/crysirror-puppet" }
 crysirror-puppet-eluna = { path = "crates/crysirror-puppet-eluna" }
 crysirror-puppet-live2d = { path = "crates/crysirror-puppet-live2d" }
+crysirror-puppet-physics = { path = "crates/crysirror-puppet-physics" }
 crysirror-siglus-vm = { path = "crates/crysirror-siglus-vm" }
 crysirror-siglus-integrated = { path = "crates/crysirror-siglus-integrated" }
 crysirror-asset = { path = "crates/crysirror-asset" }
@@ -209,6 +218,7 @@ crysirror-yuris = { path = "crates/crysirror-yuris" }
 crysirror-bgi-vm = { path = "crates/crysirror-bgi-vm" }
 crysirror-library = { path = "crates/crysirror-library" }
 crysirror-bgi = { path = "crates/crysirror-bgi" }
+crysirror-flash = { path = "crates/crysirror-flash" }
 crysirror-bgi-integrated = { path = "crates/crysirror-bgi-integrated" }
 crysirror-softpal = { path = "crates/crysirror-softpal" }
 crysirror-circus = { path = "crates/crysirror-circus" }

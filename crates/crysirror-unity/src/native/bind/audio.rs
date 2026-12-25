@@ -545,6 +545,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     };
     on(vm, e, AS, &["PlayOneShotHelper"], 3, true, shot);
     on(vm, e, AS, &["PlayOneShotHelper"], 2, false, shot);
+    on(vm, e, AS, &["HasOneShots"], 1, true, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        Ok(Some(Value::I32(i32::from(e.audio()?.voices.get(&id).is_some_and(|v| v.outstanding_shots > 0)))))
+    });
     if legacy3::source_icall(vm, e, "PlayOneShot", false, |assembly| {
         use crysirror_dotnet::clr::metadata::TypeSig;
         Some(vec![TypeSig::Class(assembly.type_def_by_name("UnityEngine.AudioClip")?), TypeSig::R4])
@@ -769,6 +773,22 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         e.audio()?.listener_paused = bool_arg(&a[0])?;
         Ok(None)
     });
+    if e.unity_version.starts_with("3.") {
+        for (name, arity) in [("GetOutputData", 2), ("GetSpectrumData", 3)] {
+            on(vm, e, AL, &[name], arity, false, move |e, vm, a| {
+                let n = a[1].as_i32()?;
+                if !(64..=8192).contains(&n) || !(n as u32).is_power_of_two() {
+                    return Err(host("invalid listener sample count"));
+                }
+                let single = vm.builtin("System.Single");
+                let samples = Value::Object(vm.new_array(single, vec![Value::F32(0.); n as usize])?);
+                let ids: Vec<_> = e.audio()?.voices.iter().filter(|(_,v)| v.playing).map(|(&id,_)| id).collect();
+                let window = if arity == 3 { Some(a[3].as_i32()?) } else { None };
+                tap(e, vm, &ids, &samples, a[2].as_i32()?, window)?;
+                Ok(Some(samples))
+            });
+        }
+    }
     // The listener taps the sum of every playing source.
     for (arity, spectrum) in [(2usize, false), (3, true)] {
         on(vm, e, AL, &[if spectrum { "GetSpectrumDataHelper" } else { "GetOutputDataHelper" }], arity, true, move |e, vm, a| {
@@ -795,7 +815,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         vm,
         e,
         SET,
-        &["get_driverCapabilities", "get_speakerMode"],
+        &["get_driverCapabilities", "get_speakerMode", "get_driverCaps"],
         0,
         true,
         |_, _, _| Ok(Some(Value::I32(2))),

@@ -27,6 +27,7 @@ pub const MODE_RGB: u16 = 3;
 pub const MODE_CMYK: u16 = 4;
 
 /// Bound on one decoded plane and on the whole document's pixel count.
+mod adjust;
 const MAX_SIDE: u32 = 300_000;
 const MAX_PIXELS: u64 = 1 << 28;
 
@@ -129,10 +130,10 @@ pub struct Rect {
 }
 impl Rect {
     pub fn width(&self) -> i32 {
-        (self.right - self.left).max(0)
+        self.right.saturating_sub(self.left).max(0)
     }
     pub fn height(&self) -> i32 {
-        (self.bottom - self.top).max(0)
+        self.bottom.saturating_sub(self.top).max(0)
     }
 }
 
@@ -190,6 +191,8 @@ pub struct Layer {
     pub name: String,
     pub unicode_name: Option<String>,
     pub layer_type: LayerType,
+    adjustment: Option<adjust::Adjustment>,
+    styles: adjust::style::Styles,
     pub layer_id: i32,
     /// Index of the enclosing folder layer.
     pub parent: Option<usize>,
@@ -277,6 +280,7 @@ pub struct Document {
     pub color_mode: u16,
     pub palette: Vec<[u8; 3]>,
     pub resolution: [f64; 2],
+    global_angle: i32,
     pub grid_guides: Option<GridGuides>,
     pub slices: Option<Slices>,
     pub layer_comps: Vec<LayerComp>,
@@ -389,6 +393,7 @@ impl Document {
             color_mode,
             palette,
             resolution: [72.; 2],
+            global_angle: 120,
             grid_guides: None,
             slices: None,
             layer_comps: Vec::new(),
@@ -460,6 +465,7 @@ impl Document {
                 }
                 self.grid_guides = Some(GridGuides { horizontal_grid, vertical_grid, guides });
             }
+            1037 => self.global_angle = c.i32()?,
             1050 => self.slices = Some(parse_slices(&mut c)?),
             1065 => {
                 ensure!(c.u32()? == 16, "layer comp descriptor version");
@@ -596,6 +602,8 @@ impl Document {
             name: String::new(),
             unicode_name: None,
             layer_type: LayerType::Normal,
+            adjustment: None,
+            styles: Default::default(),
             layer_id: -1,
             parent: None,
             comps: BTreeMap::new(),
@@ -973,6 +981,7 @@ fn unpredict(raw: &mut [u8], w: u32, h: u32, depth: u16) {
 fn layer_info(layer: &mut Layer, key: &[u8; 4], body: &[u8]) -> Result<()> {
     let mut c = Cursor::new(body, 0);
     match key {
+        b"lrFX" | b"lfx2" | b"lfxs" | b"lmfx" => layer.styles.read(key, body),
         b"luni" => layer.unicode_name = Some(c.unicode()?),
         b"lyid" => layer.layer_id = c.i32()?,
         b"iOpa" => layer.fill_opacity = c.u8()?,
@@ -991,12 +1000,14 @@ fn layer_info(layer: &mut Layer, key: &[u8; 4], body: &[u8]) -> Result<()> {
         b"SoCo" | b"GdFl" | b"PtFl" => {
             if layer.layer_type == LayerType::Normal {
                 layer.layer_type = LayerType::Fill;
+                layer.adjustment = adjust::Adjustment::parse(key, body)?;
             }
         }
         b"brit" | b"levl" | b"curv" | b"expA" | b"vibA" | b"hue " | b"hue2" | b"blnc" | b"blwh" | b"phfl" | b"mixr"
         | b"clrL" | b"nvrt" | b"post" | b"thrs" | b"grdm" | b"selc" => {
             if layer.layer_type == LayerType::Normal {
                 layer.layer_type = LayerType::Adjust;
+                layer.adjustment = adjust::Adjustment::parse(key, body)?;
             }
         }
         b"shmd" => {
@@ -1213,6 +1224,7 @@ fn descriptor_depth(c: &mut Cursor, depth: u32) -> Result<Descriptor> {
 }
 
 fn item(c: &mut Cursor, depth: u32) -> Result<Item> {
+    ensure!(depth < 32, "descriptor list nesting");
     let kind = c.key()?;
     Ok(match &kind {
         b"Objc" | b"GlbO" => Item::Object(descriptor_depth(c, depth + 1)?),

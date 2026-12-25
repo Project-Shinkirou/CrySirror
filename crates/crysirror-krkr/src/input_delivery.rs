@@ -5,6 +5,9 @@ use super::*;
 use std::collections::VecDeque;
 type Hit = Option<(usize, i64, i64)>;
 
+const CTRL_REPEAT_DELAY_MS: u64 = 500;
+const CTRL_REPEAT_INTERVAL_MS: u64 = 32;
+
 pub(super) struct Delivery {
     posted: bool,
     frame: InputFrame,
@@ -19,6 +22,8 @@ pub(super) struct Delivery {
 }
 #[derive(Clone)]
 enum Action {
+    // The next count entries are the default handling of this message.
+    Hook { msg: i64, w: i64, l: i64, count: usize },
     Call(ObjectHandle, &'static str, Vec<Variant>),
     Hover {
         stage: u8,
@@ -36,7 +41,7 @@ enum Action {
     ClickTarget(i64, i64),
     UpTarget(i64),
     ReleaseCapture,
-    LayerKey(&'static str, i64),
+    LayerKey(&'static str, i64, i64),
     LayerWheel(i64),
     Finish,
 }
@@ -84,7 +89,7 @@ impl Delivery {
             hit_candidates: None,
             actions: VecDeque::from([
                 Action::Call(window, method, args),
-                Action::LayerKey(method, key),
+                Action::LayerKey(method, key, flags),
                 Action::Finish,
             ]),
         }
@@ -146,6 +151,7 @@ impl KrkrVm {
                         .map(|(id, _)| ObjectHandle(*id))
                 });
             if rt.host().event_disabled || window.is_none() {
+                self.ctrl_repeat_at = None;
                 self.last_down = frame.buttons_down;
                 self.last_pointer = [frame.pointer_x, frame.pointer_y];
                 return Ok(Some(receipt));
@@ -167,7 +173,10 @@ impl KrkrVm {
             }
             let mut actions = VecDeque::new();
             let (x, y) = (i64::from(frame.pointer_x), i64::from(frame.pointer_y));
+            let point = (x & 0xffff) | ((y & 0xffff) << 16);
+            let mk = ((flags >> 3) & 3) | ((flags & 1) << 2) | ((flags & 4) << 1);
             if moved {
+                actions.push_back(Action::Hook { msg: 0x200, w: mk, l: point, count: 2 });
                 rt.set_object_member(window, "__temporary_cursor_hide", Variant::Integer(0));
                 self.last_pointer = [frame.pointer_x, frame.pointer_y];
                 actions.push_back(Action::Call(
@@ -190,10 +199,17 @@ impl KrkrVm {
                 let down = frame.buttons_down & bit != 0;
                 let was = self.last_down & bit != 0;
                 if (down || frame.buttons_pressed & bit != 0) && !was {
+                    actions.push_back(Action::Hook {
+                        msg: 0x201 + 3 * button, w: mk | (1 << button), l: point, count: 1,
+                    });
                     actions.push_back(Action::Down(button));
                 }
                 if !down && (was || frame.buttons_pressed & bit != 0) {
                     actions.push_back(Action::ReleaseBit(bit));
+                    actions.push_back(Action::Hook {
+                        msg: 0x202 + 3 * button, w: mk & !(1 << button), l: point,
+                        count: if button == 0 { 3 } else { 2 },
+                    });
                     if button == 0 {
                         actions.push_back(Action::ClickWindow);
                     }
@@ -205,22 +221,51 @@ impl KrkrVm {
                     actions.push_back(Action::UpTarget(button));
                 }
             }
+            // The shared frame reports levels and press edges. Synthesize the
+            // native Ctrl repeat at delivery so a parked callback cannot build
+            // a backlog of repeats. Check the latest level as well as the
+            // queued sample: release can arrive while a callback is waiting.
+            let ctrl_held = frame.buttons_down & rt.host().held_buttons & buttons::CTRL != 0;
+            let ctrl_pressed = frame.buttons_pressed & buttons::CTRL != 0;
+            let now = rt.host().now;
+            let repeat_ctrl = if !ctrl_held {
+                self.ctrl_repeat_at = None;
+                false
+            } else if ctrl_pressed {
+                self.ctrl_repeat_at = Some(now.saturating_add(CTRL_REPEAT_DELAY_MS));
+                false
+            } else if self.ctrl_repeat_at.is_some_and(|due| now >= due) {
+                self.ctrl_repeat_at = Some(now.saturating_add(CTRL_REPEAT_INTERVAL_MS));
+                true
+            } else {
+                false
+            };
             for &(bit, key) in crate::pointer::KEYS {
-                let args = vec![Variant::Integer(key), Variant::Integer(flags)];
-                if frame.buttons_pressed & bit != 0 {
-                    actions.push_back(Action::Call(window, "onKeyDown", args.clone()));
-                    actions.push_back(Action::LayerKey("onKeyDown", key));
+                let repeated = bit == buttons::CTRL && repeat_ctrl;
+                if frame.buttons_pressed & bit != 0 || repeated {
+                    let key_flags = if repeated { flags | crate::constants::SS_REPEAT } else { flags };
+                    let args = vec![Variant::Integer(key), Variant::Integer(key_flags)];
+                    actions.push_back(Action::Hook {
+                        msg: 0x100, w: key, l: 1 | (i64::from(repeated) << 30), count: 2,
+                    });
+                    actions.push_back(Action::Call(window, "onKeyDown", args));
+                    actions.push_back(Action::LayerKey("onKeyDown", key, key_flags));
                 }
                 if frame.buttons_down & bit == 0
                     && (self.last_down | frame.buttons_pressed) & bit != 0
                 {
                     actions.push_back(Action::ReleaseBit(bit));
+                    let args = vec![Variant::Integer(key), Variant::Integer(flags)];
+                    actions.push_back(Action::Hook { msg: 0x101, w: key, l: 0xc0000001, count: 2 });
                     actions.push_back(Action::Call(window, "onKeyUp", args));
-                    actions.push_back(Action::LayerKey("onKeyUp", key));
+                    actions.push_back(Action::LayerKey("onKeyUp", key, flags));
                 }
             }
             for (bit, delta) in [(buttons::WHEEL_UP, 120), (buttons::WHEEL_DOWN, -120)] {
                 if frame.buttons_pressed & bit != 0 {
+                    actions.push_back(Action::Hook {
+                        msg: 0x20a, w: mk | (delta << 16), l: point, count: 2,
+                    });
                     actions.push_back(Action::Call(
                         window,
                         "onMouseWheel",
@@ -259,6 +304,17 @@ impl KrkrVm {
             );
             let mut pending = false;
             match action.clone() {
+                Action::Hook { msg, w, l, count } => {
+                    let rt = self.rt.as_mut().unwrap();
+                    if crate::plugin_ports::window_ex::dispatch_message(rt, delivery.window, msg, w, l)? {
+                        delivery.actions.drain(..count);
+                        if matches!(msg, 0x202 | 0x205)
+                            && delivery.frame.buttons_down & (buttons::MOUSE_LEFT | buttons::MOUSE_RIGHT) == 0
+                        {
+                            crate::native_mouse::release(rt);
+                        }
+                    }
+                }
                 Action::Call(h, m, args) => {
                     self.input_delivery = Some(delivery);
                     let old = self.rt.as_ref().unwrap().host().can_suspend;
@@ -451,13 +507,13 @@ impl KrkrVm {
                     }
                 }
                 Action::ReleaseCapture => crate::native_mouse::release(self.rt.as_mut().unwrap()),
-                Action::LayerKey(event, key) => {
+                Action::LayerKey(event, key, flags) => {
                     self.input_delivery = Some(delivery);
                     self.layer_key(
                         self.input_delivery.as_ref().unwrap().window,
                         event,
                         key,
-                        self.input_delivery.as_ref().unwrap().flags,
+                        flags,
                     )?;
                     continue;
                 }

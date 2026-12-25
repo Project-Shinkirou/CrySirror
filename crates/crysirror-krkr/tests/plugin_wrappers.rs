@@ -9,6 +9,56 @@ use serde_json::json;
 use std::io::Write;
 
 fn run(files: &[(&str, Vec<u8>)], config: serde_json::Value, marker: &str) {
+    run_with(files, config, marker, false)
+}
+
+/// `presenter` enables the shared canvas capture so layer pixels drawn by
+/// canvas operations can be read back.
+/// Test presenter: straight-alpha source-over of solid and nearest-sampled
+/// image layers, in request order (no transforms, clips or opacity).
+fn raster(
+    request: &crysirror_scene::canvas::MaterializeRequest,
+    assets: &mut crysirror_runtime::assets::Assets,
+) -> std::sync::Arc<dyn crysirror_core::service::AssetReader> {
+    use crysirror_scene::layer::Paint;
+    let [w, h] = request.size;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for layer in request.layers.iter() {
+        let [x0, y0, rw, rh] = layer.rect;
+        let (image, solid) = match &layer.paint {
+            Paint::Solid { color } => (None, *color),
+            Paint::Image { asset, .. } => {
+                (Some(assets.surface(crysirror_core::state::ClientId(request.client), asset).unwrap().clone()), [0; 4])
+            }
+            other => panic!("test presenter paint {other:?}"),
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 + 0.5 - x0, y as f32 + 0.5 - y0);
+                if fx < 0. || fy < 0. || fx >= rw || fy >= rh {
+                    continue;
+                }
+                let src = match &image {
+                    None => solid,
+                    Some(s) => {
+                        let (sx, sy) = ((fx / rw * s.width as f32) as u32, (fy / rh * s.height as f32) as u32);
+                        let i = ((sy * s.width + sx) * 4) as usize;
+                        s.rgba[i..i + 4].try_into().unwrap()
+                    }
+                };
+                let d = &mut out[((y * w + x) * 4) as usize..][..4];
+                let a = u32::from(src[3]);
+                for c in 0..3 {
+                    d[c] = ((u32::from(src[c]) * a + u32::from(d[c]) * (255 - a)) / 255) as u8;
+                }
+                d[3] = (a + u32::from(d[3]) * (255 - a) / 255) as u8;
+            }
+        }
+    }
+    std::sync::Arc::new(crysirror_core::service::MemoryAssetReader(std::sync::Arc::from(out)))
+}
+
+fn run_with(files: &[(&str, Vec<u8>)], config: serde_json::Value, marker: &str, presenter: bool) {
     let temp = tempfile::tempdir().unwrap();
     let assets = temp.path().join("game");
     for (name, bytes) in files {
@@ -25,9 +75,13 @@ fn run(files: &[(&str, Vec<u8>)], config: serde_json::Value, marker: &str) {
     let mut registry = AdapterRegistry::default();
     crysirror_krkr::register(&mut registry).unwrap();
     let mut rt = Runtime::with_asset_root(project, &assets, &temp.path().join("state"), registry).unwrap();
+    rt.set_canvas_image_presenter(presenter);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         rt.tick(1, InputFrame::default()).unwrap();
+        if presenter {
+            rt.prepare_canvas_images(|request, assets| Ok(Some(raster(request, assets)))).unwrap();
+        }
         let info = rt.inspect();
         if info["sessions"][0]["native"]["log_tail"].to_string().contains(marker) {
             return;
@@ -67,6 +121,20 @@ fn lzfs_serves_frames_decoded_and_other_files_raw() {
         json!({}),
         "lzfs passed",
     );
+}
+
+#[test]
+fn local_steam_startup_requires_the_selected_application() {
+    run(&[("startup.tjs", br#"
+        Plugins.link("krkrsteam.dll");
+        if (Steam.initialized !== 0 || Steam.initializeSteamAPI() !== 0) throw "early init";
+        if (Steam.restartAppIfNecessary(-1) !== 0 || Steam.initializeSteamAPI() !== 0) throw "invalid app";
+        if (Steam.restartAppIfNecessary(100) !== 0 || Steam.initializeSteamAPI() !== 0) throw "wrong app";
+        if (Steam.restartAppIfNecessary(101) !== 0) throw "local restart";
+        if (Steam.initializeSteamAPI() !== 1 || Steam.initialized !== 1) throw "local init";
+        if (Steam.initializeSteamAPI() !== 1 || Steam.cloudEnabled !== 0) throw "local state";
+        Debug.message("local Steam initialized");
+    "#.to_vec())], json!({"offline_steam_app_id": 101}), "local Steam initialized");
 }
 
 #[test]
@@ -183,6 +251,14 @@ fn launcher_draw_device_and_compat_plugins_report_their_profiles() {
             "startup.tjs",
             br#"
             var w = new Window();
+            w.visible = false;
+            w.fullScreen = true;
+            if (!w.visible) throw "entering fullscreen must show the output window";
+            w.visible = false;
+            w.fullScreen = true;
+            if (w.visible) throw "assigning the same mode must preserve visibility";
+            w.fullScreen = false;
+            if (!w.visible) throw "leaving fullscreen must show the output window";
             Plugins.link("k2compat.dll");
             var hits = 0;
             w.onMouseDown = function(x, y, b, s) { if (x == 3 && y == 4) hits++; };
@@ -199,6 +275,7 @@ fn launcher_draw_device_and_compat_plugins_report_their_profiles() {
             if ((new DMMCloud()).open_store("x") !== 0) throw "dmm";
             Plugins.link("krkrsteam.dll");
             if (Steam.requestInitialize() !== 0 || Steam.initialized !== 0) throw "steam";
+            if (Steam.restartAppIfNecessary(1234) !== 0 || Steam.initializeSteamAPI() !== 0) throw "steam offline startup";
             if (Steam.getLanguage() !== "japanese") throw "steam language";
             if (Steam.getAchievement("A").achieved !== 0) throw "achievement record";
             var refused = false; try { new Steam(); } catch(e) { refused = true; }
@@ -220,6 +297,11 @@ fn launcher_draw_device_and_compat_plugins_report_their_profiles() {
             w.drawDevice = new DrawDeviceD2D();
             w.drawDevice.recreate();
             w.drawDevice = new DualDrawDevice_Z();
+            Plugins.link("DrawDeviceForSteam.dll");
+            w.drawDevice = new DrawDeviceForSteam();
+            w.drawDevice.recreate();
+            Plugins.link("krglhwebp.dll");
+            if (Plugins.getStatus("krglhwebp.dll").kind !== "engine_facade") throw "WebP registration";
             Plugins.link("win32ole.dll");
             var voice = new WIN32OLE("SAPI.SpVoice");
             var voices;
@@ -243,7 +325,7 @@ fn http_request_reaches_only_authorized_origins() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for stream in listener.incoming().take(2) {
+        for stream in listener.incoming().take(3) {
             let mut stream = stream.unwrap();
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
@@ -260,6 +342,25 @@ fn http_request_reaches_only_authorized_origins() {
             r#"
             var w = new Window();
             Plugins.link("httprequest.dll");
+            Plugins.link("xmlhttprequest.dll");
+            global.xhr = new XMLHttpRequest();
+            var early=false;
+            try {{ var forbidden=xhr.status; }} catch(e) {{ early=true; }}
+            if(!early) throw "premature response";
+            xhr.open("GET","http://127.0.0.1:{port}/sync",false);
+            xhr.send();
+            if(xhr.status!=200||xhr.readyState!=4||xhr.responseText.length!=15)throw "sync xhr";
+            xhr.open("GET","http://127.0.0.1:{port}/async");
+            global.callbackCount=0;
+            xhr.onreadystatechange=function(req){{
+                global.callbackCount++;
+                if(req.readyState==4 && req.status==200 && req.getResponseHeader("X-test")=="yes")
+                    Debug.message("xhr passed");
+            }};
+            xhr.send();
+            System.addContinuousHandler(function(t) {{
+                if(global.xhr.readyState==4 && !global.callbackCount) global.xhr.executeCallback();
+            }});
             global.states = [];
             global.ok = new HttpRequest(w);
             var ok = global.ok;
@@ -298,7 +399,7 @@ fn http_request_reaches_only_authorized_origins() {
     loop {
         rt.tick(1, InputFrame::default()).unwrap();
         let log = rt.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-        if log.contains("http passed 1,2,3,4") {
+        if log.contains("http passed 1,2,3,4") && log.contains("xhr passed") {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "{}", rt.inspect());
@@ -308,7 +409,7 @@ fn http_request_reaches_only_authorized_origins() {
 
 /// A 4x2 RGB document: folder "Chara" (id 9) holding "Face" (id 7, 2x2 at
 /// x=1, multiply, opacity 200) and its closing divider, one vertical guide.
-fn psd_fixture() -> Vec<u8> {
+fn psd_fixture(adjust: bool) -> Vec<u8> {
     fn be16(v: &mut Vec<u8>, x: u16) {
         v.extend(x.to_be_bytes());
     }
@@ -376,25 +477,33 @@ fn psd_fixture() -> Vec<u8> {
     let face: Vec<Vec<u8>> = vec![raw([255, 255, 255, 128]), raw([10, 20, 30, 40]), raw([50, 60, 70, 80]), raw([90, 100, 110, 120])];
     let empty = vec![0u8, 0];
     let mut info = Vec::new();
-    be16(&mut info, 3);
-    let mut divider = Vec::new();
-    divider.extend(block(b"lsct", &3u32.to_be_bytes()));
-    record(&mut info, [0; 4], &[(-1, 2), (0, 2), (1, 2), (2, 2)], b"norm", 255, "</Layer group>", &divider);
-    let mut face_extra = block(b"lyid", &7u32.to_be_bytes());
-    face_extra.extend(block(b"luni", &[0, 0, 0, 4, 0, b'F', 0, b'a', 0, b'c', 0, b'e']));
-    let ids: Vec<(i16, usize)> = [-1i16, 0, 1, 2].iter().zip(&face).map(|(id, d)| (*id, d.len())).collect();
-    record(&mut info, [0, 1, 2, 3], &ids, b"mul ", 200, "face", &face_extra);
-    let mut folder = block(b"lsct", &1u32.to_be_bytes());
-    folder.extend(block(b"lyid", &9u32.to_be_bytes()));
-    record(&mut info, [0; 4], &[(-1, 2), (0, 2), (1, 2), (2, 2)], b"norm", 255, "Chara", &folder);
-    for _ in 0..4 {
-        info.extend(&empty);
-    }
-    for d in &face {
-        info.extend(d);
-    }
-    for _ in 0..4 {
-        info.extend(&empty);
+    if adjust {
+        be16(&mut info, 2);
+        let ids: Vec<_> = [-1i16,0,1,2].into_iter().zip(&face).map(|(id,d)|(id,d.len())).collect();
+        record(&mut info, [0,1,2,3], &ids, b"norm", 255, "face", &[]);
+        record(&mut info, [0;4], &[], b"norm", 255, "invert", &block(b"nvrt",&[]));
+        for data in &face {info.extend(data);}
+    } else {
+        be16(&mut info, 3);
+        let mut divider = Vec::new();
+        divider.extend(block(b"lsct", &3u32.to_be_bytes()));
+        record(&mut info, [0; 4], &[(-1, 2), (0, 2), (1, 2), (2, 2)], b"norm", 255, "</Layer group>", &divider);
+        let mut face_extra = block(b"lyid", &7u32.to_be_bytes());
+        face_extra.extend(block(b"luni", &[0, 0, 0, 4, 0, b'F', 0, b'a', 0, b'c', 0, b'e']));
+        let ids: Vec<(i16, usize)> = [-1i16, 0, 1, 2].iter().zip(&face).map(|(id, d)| (*id, d.len())).collect();
+        record(&mut info, [0, 1, 2, 3], &ids, b"mul ", 200, "face", &face_extra);
+        let mut folder = block(b"lsct", &1u32.to_be_bytes());
+        folder.extend(block(b"lyid", &9u32.to_be_bytes()));
+        record(&mut info, [0; 4], &[(-1, 2), (0, 2), (1, 2), (2, 2)], b"norm", 255, "Chara", &folder);
+        for _ in 0..4 {
+            info.extend(&empty);
+        }
+        for d in &face {
+            info.extend(d);
+        }
+        for _ in 0..4 {
+            info.extend(&empty);
+        }
     }
     let mut section = Vec::new();
     be32(&mut section, info.len() as u32);
@@ -402,6 +511,7 @@ fn psd_fixture() -> Vec<u8> {
     be32(&mut section, 0);
     be32(&mut f, section.len() as u32);
     f.extend(section);
+    if adjust {return f;}
     be16(&mut f, 0);
     for c in 0..3u8 {
         f.extend([c * 10 + 1; 8]);
@@ -413,7 +523,7 @@ fn psd_fixture() -> Vec<u8> {
 fn psd_class_reads_layers_into_krkr_layers_and_serves_psd_media() {
     run(
         &[
-            ("art.psd", psd_fixture()),
+            ("art.psd", psd_fixture(false)),
             (
                 "startup.tjs",
                 br#"
@@ -510,9 +620,8 @@ fn wave_filter_plugins_prepare_filtered_resources() {
                 r.open("voice.wav");
                 if (r.totalSamples != 44100 + 44100) throw "verb tail " + r.totalSamples;
                 r.filters.clear();
-                bad = false;
-                try { r.play(); } catch (x) { bad = true; }
-                if (!bad) throw "filter change after open accepted";
+                r.play();
+                if (r.totalSamples != 44100 || r.status != "play") throw "filter removal before play";
                 var pv = new WaveSoundBuffer.PhaseVocoder();
                 if (pv.window != 4096 || pv.overlap != 0) throw "vocoder defaults";
                 pv.window = 1024;
@@ -851,5 +960,958 @@ fn multitrack_descriptions_open_register_and_mask() {
         ],
         json!({}),
         "multitrack passed",
+    );
+}
+
+#[test]
+fn javascript_inherited_tjs_members_override_and_identity() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("javascript.dll");
+        class BridgeParent {
+            var value=0;
+            function BridgeParent(n) { value=n; }
+            function readValue() { return value; }
+        }
+        class BridgeChild extends BridgeParent {
+            function BridgeChild(n) { super.BridgeParent(n); }
+            function onChange(n) { return n; }
+        }
+        var obj=Scripts.execStorageJS("derived.js");
+        if(obj.value!=40 || obj.readValue()!=40)throw "base field";
+        if(obj.onChange(2)!=42 || obj.extra()!=80)throw "JS override and missing";
+        obj.value=12;
+        if(!Scripts.execJS("derived.readValue()===12 && derived.extra()===24 && derived.tjsIsValid()"))throw "prototype forwarding";
+        if(!Scripts.execJS("o=>o===derived")(obj))throw "receiver identity";
+        invalidate obj;
+        if(Scripts.execJS("derived.tjsIsValid()"))throw "stale TJS instance";
+        Debug.message("derived-ok");
+    "#.to_vec()),("derived.js",br#"
+        const Base=createTJSClass("BridgeChild","BridgeParent");
+        function Derived(n) {
+            Base.call(this,n);
+            this.tjsOverride("onChange");
+        }
+        Derived.prototype=Object.create(Base.prototype);
+        Derived.prototype.onChange=function(n){return this.readValue()+n};
+        Derived.prototype.extra=function(){return 2*this.value};
+        const derived=new Derived(40);
+        derived
+    "#.to_vec())],json!({}),"derived-ok");
+}
+
+#[test]
+fn javascript_context_returns_values_functions_and_scoped_storage() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("javascript.dll");
+        var x=Scripts.execStorageJS("script.js");
+        if(x.list[0]!=42||x.list[1]!="ok"||!x.good)throw "JS value";
+        jsglobal.base=29;
+        if(Scripts.execJS("base+1")!=30||jsglobal.plus(13)!=42)throw "JS global";
+        var obj=Scripts.execJS("var o={v:1,inner:[3],inc(n){this.v+=n;return this}};o.self=o;o");
+        if(obj.self!==obj||obj.inc(4)!==obj||obj.v!=5)throw "receiver";
+        obj.inner[0]=9;obj.more=obj;
+        if(!Scripts.execJS("o.inner[0]===9 && o.more===o"))throw "proxy write";
+        Scripts.execJS("o.newKey=42");
+        if(obj.newKey!=42||obj.inner.count!=1)throw "live read";
+        var copied=%[];
+        (Dictionary.assign incontextof copied)(obj);
+        if(copied.newKey!=42 || copied.self!==obj)throw "JS enumeration";
+        delete obj.newKey;
+        obj.extra=2;
+        delete obj["extra"];
+        if(!Scripts.execJS("!('newKey' in o) && !('extra' in o)"))throw "JS deletion";
+        var same=Scripts.execJS("(v=>v===o)");
+        if(!same(obj))throw "proxy argument";
+        var twice=Scripts.execJS("(x=>2*x)");
+        if(twice(7)!=14)throw "JS callback";
+        var caught=false;try{Scripts.execJS("throw new Error('guest')");}catch(e){caught=true;}
+        if(!caught)throw "JS exception";
+        var plusOne=function(n){return n+1;};
+        var apply=Scripts.execJS("(fn,n)=>fn(n)");
+        if(apply(plusOne,41)!=42)throw "TJS callback";
+        global.bridgeBox=%[n:39, inc:function(x){this.n+=x;return this;}];
+        if(!Scripts.execJS("let b=krkr.bridgeBox; b.inc(3)===b && b.n===42"))throw "bound TJS method";
+        Scripts.execJS("b.tag='ok'; b.extra=2; delete b.extra; log(b.tag)");
+        if(bridgeBox.tag!="ok"||!Scripts.execJS("Object.keys(b).includes('tag') && !('extra' in b)"))throw "TJS data";
+        var recurse=function(n){return Scripts.execJS("21+19")+n;};
+        if(apply(recurse,2)!=42)throw "nested JS";
+        var raises=function(n){throw "expected";};
+        if(!Scripts.execJS("fn=>{try{fn(0)}catch(e){return true}return false}")(raises))throw "TJS exception";
+        if(apply(plusOne,9)!=10)throw "bridge did not recover";
+        Debug.message("boa-ok");
+    "#.to_vec()),("script.js",br#"var base=40;function plus(n){return base+n;}({list:[plus(2),"ok"],good:true})"#.to_vec())],json!({}),"boa-ok");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn squirrel_context_compiles_calls_and_returns_arrays() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("squirrel.dll");
+        Scripts.execStorageSQ("script.nut");
+        var answer=Scripts.callSQ("sum",20,22);
+        if(answer[0]!=42||answer[1]!="ok")throw "SQ result";
+        var f=Scripts.loadSQ("return vargv[0].x * 2;");
+        if(f(%[x:3])!=6 || Scripts.execSQ("return 2+3;")!=5)throw "SQ args";
+        var done=0;
+        Scripts.registerSQ("entry",%[n:2]);
+        if(Scripts.execSQ("return entry.n;")!=2||Scripts.compareSQ(3,4)>=0)throw "register";
+        Scripts.unregisterSQ("entry");
+        Scripts.saveSQ("savedata/state.nut",%[a:[10,"hello"]],true);
+        if(Scripts.execStorageSQ("savedata/state.nut").a[1]!="hello")throw "saved table";
+        var job=Scripts.forkSQ("local n=vargv[0];wait(2);local s=wait(\"go\");return s==\"go\" ? n+1 : 0;",41);
+        if(Scripts.driveSQ(0)!=1||job.getStatus()!=5)throw "initial wait";
+        Scripts.driveSQ(3);
+        if(Scripts.threadCountSQ!=1||job.getStatus()!=5)throw "trigger wait";
+        Scripts.triggerSQ("go");
+        Scripts.driveSQ(0,function(t){done=t.getExitCode();});
+        if(done!=42||Scripts.getThreadCountSQ()!=0)throw "completion";
+        var producer=Scripts.forkSQ("wait(3);return 9;");
+        var consumer=Scripts.forkSQ("local t=vargv[0];return wait(t,100)==t ? 7 : 0;",producer);
+        Scripts.driveSQ(0);
+        if(consumer.getStatus()!=5)throw "thread dependency";
+        Scripts.driveSQ(4);
+        if(consumer.getExitCode()!=7||Scripts.threadCountSQ)throw "thread wake";
+        var blocker=Scripts.forkSQ("wait(100);");
+        var queued=Scripts.forkSQ("return 12;");
+        queued.wait(blocker);
+        Scripts.driveSQ(0);
+        blocker.exit();
+        Scripts.driveSQ(0);
+        if(queued.getExitCode()!=12 || Scripts.threadCountSQ)throw "explicit exit";
+        Scripts.execSQ("::signal <- Object();");
+        var later=Scripts.forkSQ("wait(1);return wait(signal,50)==signal ? 1 : 0;");
+        var first=Scripts.forkSQ("return wait(signal,50)==signal ? 2 : 0;");
+        Scripts.driveSQ(0);
+        Scripts.driveSQ(2);
+        Scripts.execSQ("signal.notify();");
+        if(first.getStatus()!=4||later.getStatus()!=5)throw "notify order";
+        Scripts.driveSQ(0);
+        if(first.getExitCode()!=2)throw "notify identity";
+        var both=Scripts.forkSQ("return wait(signal,50)==signal ? 3 : 0;");
+        var named=Scripts.forkSQ("return wait(\"ready\");");
+        var sender=Scripts.forkSQ("signal.notifyAll();notify(\"ready\");");
+        Scripts.driveSQ(0);
+        Scripts.driveSQ(0);
+        if(later.getExitCode()!=1||both.getExitCode()!=3||named.getExitCode()!="ready"||Scripts.threadCountSQ)throw "broadcast";
+        Debug.message("sq-ok");
+    "#.to_vec()),("script.nut",br#"function sum(a,b){return [a+b,"ok"];}"#.to_vec())],json!({}),"sq-ok");
+}
+
+#[test]
+fn clipboard_snapshots_structured_values_and_layer_pixels_without_a_presenter() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("clipboardEx.dll");
+        Plugins.link("clipboardExFixAsText.dll");
+        var w=new Window(), root=new Layer(w,null), l=new Layer(w,root);
+        l.setImageSize(4,3);l.fillRect(0,0,4,3,0xff112233);
+        var v=%[type:"test",body:[42]];
+        Clipboard.setMultipleData(%[text:"abc",tjs:v,layer:l]);
+        v.body[0]=8;
+        if(!Clipboard.hasFormat(cbfText)||Clipboard.asText!="abc"||!Clipboard.hasFormat(cbfTJS)||
+           Clipboard.asTJS.body[0]!=42||!Clipboard.hasFormat(cbfBitmap))throw "clipboard formats";
+        var l2=new Layer(w,root);
+        if(!Clipboard.getAsBitmap(l2)||l2.width!=4||l2.imageHeight!=3||l2.getMainPixel(0,0)!=0x112233)throw "clipboard image";
+        Clipboard.asText="new";
+        if(Clipboard.hasFormat(cbfBitmap)||Clipboard.asTJS!==void||Clipboard.asText!="new")throw "stale formats";
+        Debug.message("clipboard-ok");
+    "#.to_vec())],json!({}),"clipboard-ok");
+}
+
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[test]
+#[ignore = "needs a wgpu offscreen adapter"]
+fn flash_player_draws_authored_swf_and_releases_the_session() {
+    // FWS v7, 16x16 stage, 24 fps, one frame with an opaque red background.
+    let swf = vec![70,87,83,7,27,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0,64,0,0,0];
+    run(&[("startup.tjs",br#"
+        Plugins.link("flashPlayer.dll");
+        Plugins.link("krflash.dll");
+        var overlay=new VideoOverlay(new Window());
+        overlay.open("test.swf");overlay.prepare();
+        if(overlay.numberOfAudioStream!=0)throw "selectable streams";
+        overlay.loop=true;overlay.play();overlay.pause();overlay.rewind();overlay.play();
+        var p=new FlashPlayer(16,16);
+        var w=new Window(),l=new Layer(w,null);
+        l.setImageSize(16,16);
+        if(p.initMovie("missing.swf"))throw "missing";
+        if(!p.initMovie("test.swf") || p.readyState!=4 || p.totalFrames!=1)throw "init";
+        p.stop();p.draw(l);
+        if(p.isPlaying()||l.getMainPixel(2,2)!=0xff0000)throw "frame";
+        overlay.stop();overlay.close();
+        p.clearMovie();
+        if(p.readyState!=0||p.totalFrames!=0)throw "retirement";
+        Debug.message("flash-ok");
+    "#.to_vec()),("test.swf",swf)],json!({}),"flash-ok");
+}
+
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[test]
+#[ignore = "needs a wgpu offscreen adapter"]
+fn krflash_overlay_delivers_fscommand_as_callback_command() {
+    // FWS v7, 16x16, one frame: SetBackgroundColor, DoAction with
+    // getURL("FSCommand:Go", "*label"), ShowFrame.
+    let mut swf = vec![70,87,83,7,0,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0];
+    let mut action = vec![0x83, 0, 0];
+    action.extend_from_slice(b"FSCommand:Go\0*label\0");
+    let n = (action.len() - 3) as u16;
+    action[1..3].copy_from_slice(&n.to_le_bytes());
+    action.push(0);
+    swf.extend_from_slice(&((12u16 << 6) | action.len() as u16).to_le_bytes());
+    swf.extend(action);
+    swf.extend_from_slice(&[64,0,0,0]);
+    let len = swf.len() as u32;
+    swf[4..8].copy_from_slice(&len.to_le_bytes());
+    run(&[("startup.tjs",br#"
+        Plugins.link("krflash.dll");
+        class Movie extends VideoOverlay {
+            function Movie(w) { super.VideoOverlay(w); }
+            function onCallbackCommand(cmd, arg) { if(cmd=="Go" && arg=="*label") Debug.message("fscommand-ok"); }
+        }
+        var m=new Movie(new Window());
+        m.visible=true;
+        m.open("go.swf");m.play();
+    "#.to_vec()),("go.swf",swf)],json!({}),"fscommand-ok");
+}
+
+/// FWS v6, 16x16 stage at 24 fps, three frames. Frame one places an 8x8
+/// green square at the origin over a red stage background.
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+fn square_swf() -> Vec<u8> {
+    struct Bits(Vec<u8>, u32);
+    impl Bits {
+        fn put(&mut self, n: u32, v: i64) {
+            for i in (0..n).rev() {
+                if self.1 % 8 == 0 { self.0.push(0); }
+                if (v >> i) & 1 != 0 { *self.0.last_mut().unwrap() |= 0x80 >> (self.1 % 8); }
+                self.1 += 1;
+            }
+        }
+    }
+    let mut shape = vec![1, 0]; // character id
+    let mut b = Bits(vec![], 0);
+    for (n, v) in [(5, 9), (9, 0), (9, 160), (9, 0), (9, 160)] { b.put(n, v); } // bounds
+    shape.extend(b.0);
+    shape.extend([1, 0x00, 0, 255, 0, 0, 0x10]); // one solid green fill, no lines, 1/0 bits
+    let mut b = Bits(vec![], 0);
+    b.put(6, 0b000011); // style change: fill style 0 and move to
+    b.put(5, 1); b.put(1, 0); b.put(1, 0); b.put(1, 1);
+    for (vertical, d) in [(false, 160), (true, 160), (false, -160), (true, -160)] {
+        b.put(2, 0b11); b.put(4, 7); b.put(1, 0); b.put(1, vertical as i64); b.put(9, d);
+    }
+    b.put(6, 0); // end of shape
+    shape.extend(b.0);
+    let mut swf = vec![70,87,83,6,0,0,0,0,80,0,160,0,10,0,0,24,3,0, 67,2,255,0,0];
+    swf.extend_from_slice(&((2u16 << 6) | 63).to_le_bytes());
+    swf.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+    swf.extend(shape);
+    swf.extend_from_slice(&((26u16 << 6) | 5).to_le_bytes());
+    swf.extend([0x02, 1, 0, 1, 0]); // PlaceObject2: character 1 at depth 1
+    swf.extend([64, 0, 64, 0, 64, 0, 0, 0]); // three ShowFrame, End
+    let len = swf.len() as u32;
+    swf[4..8].copy_from_slice(&len.to_le_bytes());
+    swf
+}
+
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[test]
+#[ignore = "needs a wgpu offscreen adapter"]
+fn gameswf_movie_steps_on_the_script_clock_and_draws_without_background() {
+    run_with(&[("startup.tjs",br#"
+        Plugins.link("gameswf.dll");
+        var m=new SWFMovie();
+        if(m.update(100))throw "unloaded update";
+        m.load("missing.swf");
+        var bad=false;try{m.load("data.xp3>anim.swf");}catch(e){bad=true;}
+        if(!bad)throw "archive member";
+        m.load("anim.swf");
+        if(!m.update(0))throw "first update";
+        if(m.update(10))throw "partial frame";
+        if(!m.update(40))throw "frame step";
+        if(!m.update(1000)||!m.update(1000))throw "one frame per update";
+        m.gotoFrame(9);
+        if(!m.update(1000)||m.update(1000))throw "goto clamps and stops";
+        m.back();
+        if(!m.update(0))throw "back";
+        m.play();
+        if(!m.update(1000))throw "play";
+        m.restart();
+        m.notifyMouse(4,4,1);m.update(0);m.notifyMouse(4,4,0);m.update(0);
+        var w=new Window(),l=new Layer(w,null);
+        l.setImageSize(40,32);l.fillRect(0,0,40,32,0xff0000ff);
+        l.drawSWF(m);
+        if(l.getMainPixel(4,4)!=0x00ff00||l.getMainPixel(20,20)!=0x0000ff||l.getMainPixel(36,4)!=0x0000ff)throw "draw";
+        Debug.message("gameswf-ok");
+    "#.to_vec()),("anim.swf",square_swf())],json!({}),"gameswf-ok",true);
+}
+
+#[test]
+fn ole_xml_local_load_navigation_and_retained_nodes() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("win32ole.dll");
+        var dom = new WIN32OLE("Msxml2.DOMDocument.6.0");
+        dom.set("async", false);
+        if(!dom.load("books.xml") || dom.parseError.errorCode)throw "load";
+        var root = dom.documentElement;
+        var all = root.getElementsByTagName("book");
+        if(all.length!=2 || all.nextNode().text!="A&B")throw "list";
+        if(all.item(1).getAttribute("id")!="b" || all.item(2)!=null)throw "attributes";
+        if(dom.selectSingleNode("/books/book[2]/@id").nodeValue!="b")throw "attr";
+        if(dom.selectNodes("//book[@id='b']").item(0).text!="Title")throw "filter";
+        if(dom.loadXML("<a>") || !dom.parseError.errorCode || !dom.parseError.line)throw "bad xml";
+        if(dom.loadXML("<!DOCTYPE x><x/>"))throw "DTD";
+        if(!dom.invoke("loadXML","<new/>") || dom.documentElement.nodeName!="new")throw "reload";
+        all.reset();
+        if(all.nextNode().nextSibling.text!="Title" || root.childNodes.length!=2)throw "retention";
+        Debug.message("xml-ok");
+    "#.to_vec()),("books.xml",br#"<books> <book id="a">A&amp;B</book><book id="b"><t>Title</t></book></books>"#.to_vec())],json!({}),"xml-ok");
+}
+
+#[test]
+fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("win32ole.dll");
+        var d = new WIN32OLE("Scripting.Dictionary");
+        d.CompareMode=1;
+        d.Add("Key", [42]);
+        if(d.Count!=1 || d.get("ITEM","key")[0]!=42 || !d.Exists("KEY"))throw "lookup";
+        var duplicate=false;
+        try{d.invoke("Add","key",6);}catch(e){duplicate=true;}
+        if(!duplicate)throw "duplicate";
+        d.set("Key","key","next");
+        d.set("Item","NEXT",9);
+        if(d.Keys()[0]!="next" || d.Items()[0]!=9)throw "replace";
+        d.RemoveAll();
+        if(d.Count)throw "clear";
+        Plugins.link("oleclass.dll");
+        var Stream=Scripts.createOleClass("ADODB.Stream");
+        var s=new Stream();
+        s.Charset="utf-8";s.Open();s.WriteText("abc");
+        if(s.Size!=6||!s.EOS)throw "write";
+        s.Position=0;s.Type=1;s.Position=3;
+        if(s.Read()!=<% 61 62 63 %>)throw "read";
+        s.Position=0;s.Type=2;
+        if(s.ReadText()!="abc")throw "charset";
+        s.SaveToFile("savedata/stream.dat",2);s.Close();s.Open();
+        s.LoadFromFile("savedata/stream.dat");
+        if(s.ReadText()!="abc")throw "save";
+        s.Position=0;s.SetEOS();s.LineSeparator=10;
+        s.WriteText("hello",1);s.WriteText("skip",1);s.WriteText("end");
+        s.Position=0;
+        if(s.ReadText(2)!="he"||s.Position!=5||s.ReadText(-2)!="llo")throw "text position";
+        s.SkipLine();
+        var target=new Stream();target.Open();target.WriteText("...!");
+        target.Position=0;s.CopyTo(target,3);target.Position=0;
+        if(!s.EOS||target.ReadText()!="end!"||s.ReadText()!=null)throw "charset copy";
+        target.Close();
+        s.Close();
+        var fs=new WIN32OLE("Scripting.FileSystemObject");
+        var txt="savedata/stream.txt", f=fs.CreateTextFile(txt,true,true);
+        f.WriteLine("one");f.WriteBlankLines(1);f.Write("two");f.Close();
+        f=fs.OpenTextFile(txt,8,false,-1);f.Write("!");f.Close();
+        f=fs.OpenTextFile(txt,1,false,-1);
+        if(f.Read(3)!="one"||!f.AtEndOfLine||f.Column!=4)throw "read span";
+        f.SkipLine();if(f.ReadLine()!=""||f.Line!=3)throw "blank line";
+        f.Skip(1);if(f.ReadAll()!="wo!"||!f.AtEndOfStream)throw "append";
+        f.Close();
+        var dst=fs.BuildPath("savedata","copy.bin");
+        fs.CopyFile("savedata/stream.dat",dst,false);
+        if(!fs.FileExists(dst)||fs.GetBaseName(dst)!="copy")throw "copy";
+        fs.DeleteFile(dst);
+        if(fs.FileExists(dst))throw "delete";
+        var re=new WIN32OLE("VBScript.RegExp");
+        re.Pattern="(ab)";re.Global=true;re.IgnoreCase=true;
+        var found=re.Execute("xABab");
+        if(found.Count!=2||found.Item(1).FirstIndex!=3||found.Item(0).SubMatches.Item(0)!="AB")throw "matches";
+        if(re.Replace("abAB","[$1]")!="[ab][AB]")throw "replace";
+        var xhr=new WIN32OLE("Msxml2.XMLHTTP.6.0");
+        if(xhr.get("readystate")!=0)throw "xmlhttp";
+        Debug.message("portable-ole-ok");
+    "#.to_vec())],json!({}),"portable-ole-ok");
+}
+
+#[test]
+fn loopback_server_requires_a_separate_grant_and_dispatches_on_the_vm() {
+    use std::net::{TcpListener,TcpStream};
+    use std::io::Read;
+    use std::time::{Instant,Duration};
+    run(&[("startup.tjs",br#"
+        Plugins.link("httpserv.dll");
+        var s=new SimpleHTTPServer(),denied=false;
+        try{s.start();}catch(e){denied=true;}
+        if(!denied)throw "unexpected grant";
+        Debug.message("listener-denied");
+    "#.to_vec())],json!({}),"listener-denied");
+    let tmp=tempfile::tempdir().unwrap();
+    let assets=tmp.path().join("game");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("startup.tjs"),br#"
+        Plugins.link("httpserv.dll");
+        var s=new SimpleHTTPServer(0,4,SimpleHTTPServer.cpUTF8);
+        s.onRequest=function(r){
+            if(r.method!="POST" || r.path!="/test now" || r.form.q!="x y") throw "request";
+            return %[text:r.form.name+"!",content_type:"text/plain; charset=UTF-8",status:201];
+        };
+        var port=s.start();
+        if(!port || port!=s.port || s.timeout!=4)throw "port";
+        Debug.message("listening="+port);
+    "#).unwrap();
+    let project=serde_json::from_value(json!({"schema":2,"name":"local",
+        "content_revision":"1","assets":"game","canvas":[64,64],
+        "clients":[{"name":"game","game":"authored","adapter":"krkr","config":{"canvas":[64,64]}}]})).unwrap();
+    let mut registry=AdapterRegistry::default();
+    crysirror_krkr::register(&mut registry).unwrap();
+    let mut rt=Runtime::with_asset_root(project,&assets,&tmp.path().join("state"),registry).unwrap();
+    rt.host.grant_loopback_http_port(crysirror_core::state::ClientId(1),0).unwrap();
+    let end=Instant::now()+Duration::from_secs(10);
+    let port=loop{
+        rt.tick(1,InputFrame::default()).unwrap();
+        let log=rt.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+        if let Some((_,s))=log.split_once("listening="){
+            break s.split(|c:char|!c.is_ascii_digit()).next().unwrap().parse::<u16>().unwrap();
+        }
+        assert!(Instant::now()<end,"{log}");
+    };
+    let task=std::thread::spawn(move||{
+        let mut sock=TcpStream::connect(("127.0.0.1",port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(sock,"POST /test%20now?q=x+y HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\nname=abc").unwrap();
+        let mut answer=String::new();sock.read_to_string(&mut answer).unwrap();answer
+    });
+    while !task.is_finished(){
+        rt.tick(1,InputFrame::default()).unwrap();
+        assert!(Instant::now()<end);
+        std::thread::yield_now();
+    }
+    let reply=task.join().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 201")&&reply.ends_with("abc!"),"{reply} {:?}",rt.inspect()["sessions"][0]["native"]["log_tail"]);
+    drop(rt);
+    assert!(TcpListener::bind(("127.0.0.1",port)).is_ok());
+}
+
+#[test]
+fn window_messenger_routes_direct_broadcast_and_deferred_messages() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("messenger.dll");Plugins.link("msgreceiver.dll");
+        var a=new Window(),b=new Window(),calls=0;
+        if(!a.HWND||a.HWND==b.HWND)throw "ids";
+        b.messageEnable=true;
+        b.receive=function(data,w,l){global.calls+=data+w+l;};
+        b.registerUserMessageReceiver(0,123,"receive",4);
+        a.sendUserMessage(123,1,2);
+        if(calls!=7)throw "broadcast";
+        b.sendUserMessage(123,1,2);
+        if(calls!=7)throw "self";
+        b.registerUserMessageReceiver(1,123);
+        a.sendUserMessageDirect(b.HWND,123,2,3);
+        if(calls!=7)throw "unregister";
+        b.onCopyData=function(s){if(s=="value")global.calls++;};
+        b.onMessageReceived=function(k,s){if(k=="K"&&s=="value")global.calls++;};
+        wmrStart(b);a.sendMessageDirect(b.HWND,"K","value");wmrStop(b);
+        a.sendMessage("K","value");
+        if(calls!=10)throw "copydata";
+        b.registerUserMessageReceiver(0,"test",function(d,w,l){
+            if(d+w+l==6 && global.calls==11)Debug.message("messenger-ok");
+        },1);
+        a.postUserMessageDirect(b.HWND,"test",2,3);
+        calls++;
+    "#.to_vec())],json!({}),"messenger-ok");
+}
+
+#[test]
+fn live_wave_filter_replacement_preserves_the_playing_voice() {
+    let samples=vec![200i16;44100];
+    run(&[("voice.wav",wav(&samples,44100)),("startup.tjs",br#"
+        Plugins.link("wfBasicEffect.dll");
+        Plugins.link("wfTypicalDSP.dll");
+        var w=new WaveSoundBuffer(null);
+        var v=new WaveSoundBuffer.StkFreeVerb();
+        var f=new WaveSoundBuffer.WaveDSPFilter("LowPass","Butterworth");
+        w.filters.add(v);w.filters.add(f);
+        w.open("voice.wav");w.looping=true;w.play();
+        if(w.totalSamples!=88200)throw "initial tail";
+        v.extend=500;f.setParams(void,2,3000);
+        var timer=new Timer(function(){
+            if(global.w.totalSamples==66150 && global.w.status=="play"){
+                global.timer.enabled=false;
+                Debug.message("live-parameters");
+            }
+        },"");
+        timer.interval=10;timer.enabled=true;
+    "#.to_vec())],json!({}),"live-parameters");
+}
+
+#[test]
+fn progress_window_runs_across_owner_steps_and_releases_its_widgets(){
+    run(&[("startup.tjs",br#"
+        Plugins.link("windowExProgress.dll");
+        var w=new Window();
+        w.startProgress(%[progressBarStyle:Window.PBS_VERTICAL,progressBarHeight:42,cancelButtonEnable:false]);
+        var duplicate=false;
+        try{w.startProgress(%[]);}catch(e){duplicate=true;}
+        if(!duplicate||w.doProgress(25)||w.doProgress(100))throw "progress";
+        w.endProgress();
+        var stale=false;
+        try{w.doProgress(42);}catch(e){stale=true;}
+        if(!stale)throw "stale";
+        w.startProgress(%[cancelButtonWidth:56,cancelButtonTop:38]);
+        w.doProgress(50);
+        w.endProgress();
+        Debug.message("progress-ok");
+    "#.to_vec())],json!({}),"progress-ok");
+}
+
+#[test]
+fn psd_adjustments_compose_without_a_stored_preview_and_crop(){
+    run(&[("art.psd",psd_fixture(true)),("startup.tjs",br#"
+        Plugins.link("psd.dll");
+        var doc=new PSD();doc.load("art.psd");
+        if(!doc.getLayerInfo(1).adjustment_valid)throw "missing adjustment";
+        var w=new Window(),root=new Layer(w,null),l=new Layer(w,root);
+        if(!doc.getBlend(l,1,0,2,2)||l.imageWidth!=2)throw "crop";
+        if(l.getMainPixel(0,0)!=0xf5cda5 || l.getMaskPixel(1,1)!=128)throw "adjustment";
+        Debug.message("psd-adjust-ok");
+    "#.to_vec())],json!({}),"psd-adjust-ok");
+}
+
+#[test]
+fn gamepad_port_samples_physical_controllers_and_observes_disconnect(){
+    use crysirror_core::service::{ControllerInputSample,InputSourcesFrame};
+    let tmp=tempfile::tempdir().unwrap();
+    let assets=tmp.path().join("game");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("startup.tjs"),br#"
+        Plugins.link("gamepad.dll");
+        var p=new GamepadPort();p.initialize(0);
+        var pad=p.getController(0);
+        if(p.count!=1||pad.id!=7||pad.buttons[0]!=1||pad.axes[0]!=-0.5||p.getController(1)!==null)throw "snapshot";
+        Debug.message("controller-connected");
+        var timer=new Timer(function(){
+            global.p.update();
+            if(!global.p.count && global.p.getController(0)===null){
+                global.timer.enabled=false;
+                Debug.message("controller-disconnected");
+            }
+        },"");
+        timer.interval=10;timer.enabled=true;
+    "#).unwrap();
+    let project=serde_json::from_value(json!({"schema":2,"name":"pad","content_revision":"1","assets":"game","canvas":[64,64],
+        "clients":[{"name":"game","game":"authored","adapter":"krkr","config":{"canvas":[64,64]}}]})).unwrap();
+    let mut registry=AdapterRegistry::default();
+    crysirror_krkr::register(&mut registry).unwrap();
+    let mut rt=Runtime::with_asset_root(project,&assets,&tmp.path().join("state"),registry).unwrap();
+    let mut sample=ControllerInputSample{id:7,..Default::default()};
+    sample.buttons[0]=1.;sample.axes[0]=-0.5;
+    let mut controllers=vec![sample];
+    for _ in 0..100{
+        rt.host.publish_input_sources(InputSourcesFrame{controller_backend:true,controllers:controllers.clone(),..Default::default()}).unwrap();
+        rt.tick(16,InputFrame::default()).unwrap();
+        let log=rt.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+        if log.contains("controller-connected"){controllers.clear();}
+        if log.contains("controller-disconnected"){return;}
+    }
+    panic!("no disconnect callback");
+}
+
+#[test]
+fn gles_capture_uses_texture_snapshot_and_clips_in_layer_coordinates() {
+    run(
+        &[(
+            "startup.tjs",
+            br#"
+        Plugins.link("krkrgles.dll");
+        var w=new Window(), root=new Layer(w,null), src=new Layer(w,root), dest=new Layer(w,root);
+        var gl=new GLESAdaptor(w), tex=new GLESTexture();
+        src.setImageSize(2,1); src.fillRect(0,0,2,1,0xff112233);
+        tex.load(src);
+        src.fillRect(0,0,2,1,0xffabcdef);
+        if(tex.width!=2 || tex.height!=1 || gl.screenWidth!=32) throw "texture";
+        gl.setScreenSize(3,1);
+        gl.capture(dest,function(width,height,texture) {
+            if(width!=3 || height!=1) throw "dimensions";
+            gl.setClipRect(2,0,1,1);
+            gl.copyLayer(texture,1,0);
+            gl.clearClipRect();
+        },tex,0xff010203);
+        if(dest.width!=3 || dest.getMainPixel(1,0)!=0x010203 ||
+           dest.getMainPixel(2,0)!=0x112233) throw "clip or snapshot";
+        gl.unpremultiply=true;
+        src.fillRect(0,0,1,1,0x80000000);
+        var mask=new GLESTexture(); mask.load(src);
+        gl.capture(dest,function(width,height,texture) {
+            gl.beginMaskClip();
+            gl.beginEffect();
+            gl.copyLayer(texture,0,0);
+            gl.endEffect([%[cmd:"grayscale"]],128);
+            gl.endMaskClip(mask,0,0);
+            gl.beginStencilClip(mask,1,0,129);
+            gl.copyLayer(texture,1,0);
+            gl.endStencilClip();
+        },tex,0);
+        if(dest.getMaskPixel(0,0)!=64 || dest.getMaskPixel(1,0)!=128 ||
+           dest.getMaskPixel(2,0)!=255 || dest.getMainPixel(2,0)!=0x112233) throw "effect mask";
+        var gray=dest.getMainPixel(1,0);
+        if((gray&255)!=((gray>>8)&255))throw "grayscale";
+        Debug.message("gles-ok");
+    "#
+            .to_vec(),
+        )],
+        json!({}),
+        "gles-ok",
+    );
+}
+
+#[test]
+fn threepp_capture_keeps_the_nearer_textured_box_when_a_farther_box_is_drawn_last() {
+    run(
+        &[(
+            "startup.tjs",
+            br#"
+        Plugins.link("krkrgles.dll");
+        Plugins.link("krkrthreepp.dll");
+        var w=new Window(), root=new Layer(w,null), dest=new Layer(w,root), src=new Layer(w,root);
+        src.setImageSize(2,2);
+        src.fillRect(0,0,2,2,0xff3366ee);
+        var gl=new GLESAdaptor(w);
+        gl.setScreenSize(32,32);
+        gl.unpremultiply=true;
+        var renderer=new Threepp.GLRenderer(gl,32,32), scene=new Threepp.Scene();
+        var cam=new Threepp.PerspectiveCamera(50,1,0.1,100);
+        cam.setPosition(0,0,3);
+        cam.lookAt(0,0,0);
+        var geom=new Threepp.BoxGeometry(1,1,1), group=new Threepp.Group();
+        var front=new Threepp.MeshBasicMaterial(), back=new Threepp.MeshBasicMaterial();
+        front.setMap(textureFromLayer(src));
+        back.color=0xff0000;
+        group.add(new Threepp.Mesh(geom,front));
+        scene.add(group);
+        var farBox=new Threepp.Mesh(geom,back);
+        farBox.setPosition(0,0,-2);
+        scene.add(farBox);
+        var rejected=false;
+        try { group.add(scene); } catch(e) { rejected=true; }
+        if(!rejected) throw "cycle accepted";
+        gl.capture(dest,function(width,height,p) {
+            renderer.onBeginScene(width,height);
+            renderer.render(scene,cam);
+            renderer.onEndScene();
+        },null,0);
+        if((dest.getMainPixel(16,16)&0xffffff)!=0x3366ee) throw "texture or depth";
+        var material=new Threepp.MeshStandardMaterial();
+        material.metalness=1;
+        material.roughness=0.3;
+        material.emissive=0x00cc22;
+        var mesh=new Threepp.Mesh(new Threepp.PlaneGeometry(2,2),material);
+        scene=new Threepp.Scene();
+        scene.add(mesh);
+        function drawMaterial(width,height,p) {
+            renderer.onBeginScene(width,height);
+            renderer.render(scene,cam);
+            renderer.onEndScene();
+        }
+        gl.capture(dest,drawMaterial,null,0);
+        if((dest.getMainPixel(13,19)&0xffffff)!=0x00cc22) throw "emissive";
+        var phong=new Threepp.MeshPhongMaterial();
+        phong.emissive=0xcc4400;
+        phong.wireframe=true;
+        phong.wireframeLinewidth=2;
+        mesh.setMaterial(phong);
+        gl.capture(dest,drawMaterial,null,0);
+        if(dest.getMaskPixel(13,19)!=0 || (dest.getMainPixel(16,16)&0xffffff)!=0xcc4400) throw "wireframe";
+        Debug.message("scene-depth-ok");
+    "#
+            .to_vec(),
+        )],
+        json!({}),
+        "scene-depth-ok",
+    );
+}
+
+#[test]
+fn visual_plugin_properties_and_livliv_clone_state() {
+    let png = crysirror_image::encode_png_pixels(1, 1, &[230, 20, 60, 255]).unwrap();
+    let model = br#"{
+        "format":"livliv-model","version":4,"name":"red","canvas":[256,256],
+        "anchors":{"head":{"cx":128,"cy":80,"rx":40,"ry":48},"face":[88,40,168,130],
+            "neck_y":130,"top_y":20,"bottom_y":250,"hair_root_y":40},
+        "expressions":[{"id":"happy","label":{"en":"Happy"}}],
+        "layers":[
+            {"id":"body","name":"body","group":"body","texture":"textures/red.png","x":64,"y":120,"w":128,"h":130},
+            {"id":"face","name":"face","group":"head","texture":"textures/red.png","x":88,"y":40,"w":80,"h":90},
+            {"id":"smile","name":"smile","group":"head","role":"expr","expression":"happy",
+                "texture":"textures/red.png","x":120,"y":100,"w":16,"h":8}]
+    }"#;
+    run(
+        &[
+            ("avatar/model.json", model.to_vec()),
+            ("avatar/textures/red.png", png),
+            (
+                "startup.tjs",
+                br#"
+            Plugins.link("krkrgles.dll");
+            Plugins.link("krkrlive2d.dll");
+            Plugins.link("krkreffekseer.dll");
+            Plugins.link("krkrlivliv.dll");
+            var w=new Window(), root=new Layer(w,null), dest=new Layer(w,root), gl=new GLESAdaptor(w);
+            var ld=new Live2DDevice(gl), live=new Live2DPlayer(ld);
+            if(live.isMosaicModel() || live.isPlaying() || live.getParameterCount()!=0) throw "empty Live2D model";
+            var ed=new EffekseerDevice(gl), effect=new EffekseerPlayer(ed);
+            effect.setCoord(5,7);
+            effect.setRotate(1,2,3);
+            if(effect.playing || effect.getCoord().y!=7 || effect.getRotate().z!=3 ||
+               effect.getRenderMatrix().m22!=1) throw "particle defaults";
+            var p=new LivLivPlayer();
+            if(p.loaded || p.actions.count!=32 || p.parameters.count==0) throw "empty player";
+            p.load("avatar/model.json");
+            if(!p.loaded || p.name!="red" || p.width!=256 || p.storage!="avatar/model.json") throw "load";
+            p.setMatrix(1,0,0,0,1,0);
+            if(p.hitTest(128,104).find("smile")>=0 || p.hitTest(128,60)[0]!="face") throw "expression off";
+            if(!p.setExpression("happy",1,0) || p.setExpression("nope")) throw "set expression";
+            p.progress(16);
+            if(p.expression!="happy" || p.hitTest(128,104).find("smile")<0) throw "expression on";
+            var other=p.clone();
+            other.setMatrix(1,0,0,0,1,0);
+            other.setLayerVisible("face",false);
+            if(other.hitTest(128,60).find("face")>=0 || p.hitTest(128,60).find("face")<0) throw "shared pose";
+            if(other.expression!="" || other.layers[1].visible) throw "own face";
+            if(!p.setTuning("hair_back",0.5) || p.setTuning("unknown",1) || p.getTuning("hairBack")!=0.5) throw "set tuning";
+            p.physicsScale=0.5;
+            p.progress(16); p.resetPhysics();
+            var third=p.clone();
+            if(third.getTuning("hairBack")!=0.5 || third.physicsScale!=1) throw "cloned tuning";
+            p.setParameter("angleX",20); p.progress(500);
+            if(p.getParameter("angleX")!=20 || p.getShownParameter("angleX")<=0) throw "parameters";
+            gl.setScreenSize(64,64);
+            gl.capture(dest,function(width,height) { p.fit(0,0,width,height); if(!p.render()) throw "render"; },null,0);
+            var lit=0;
+            for(var y=0;y<64;y++) for(var x=0;x<64;x++) if(dest.getMainPixel(x,y)&0xff0000) lit++;
+            if(lit<100) throw "drawn "+lit;
+            Debug.message("visual-state-ok");
+        "#
+                .to_vec(),
+            ),
+        ],
+        json!({}),
+        "visual-state-ok",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clip_load_returns_false_on_malformed_input_and_clear_resets_error() {
+    run(
+        &[(
+            "startup.tjs",
+            br#"
+        Plugins.link("clipfile.dll");
+        var doc=new CLIP();
+        if(doc.loadOctet(<% 43 53 46 %>) || doc.is_loaded || doc.error=="") throw "bad CLIP";
+        doc.clearData();
+        if(doc.error!="" || doc.layer_count!=-1) throw "CLIP clear";
+        Debug.message("clip-error-ok");
+    "#
+            .to_vec(),
+        )],
+        json!({}),
+        "clip-error-ok",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clip_media_exposes_named_readers_and_masked_layer_pixels() -> anyhow::Result<()> {
+    let mut db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE Canvas AS SELECT 2 CanvasWidth, 1 CanvasHeight, 1 CanvasRootFolder, 72 CanvasResolution;
+         CREATE TABLE Mipmap AS SELECT 4 MainId, 5 BaseMipmapInfo;
+         CREATE TABLE MipmapInfo AS SELECT 5 MainId, 6 Offscreen;
+         CREATE TABLE Offscreen(MainId, Attribute, BlockData);
+         CREATE TABLE Layer(MainId, LayerName, LayerType, LayerFolder, LayerVisibility,
+            LayerOpacity, LayerComposite, LayerClip, LayerFirstChildIndex, LayerNextIndex,
+            LayerRenderMipmap, LayerLayerMaskMipmap);
+         INSERT INTO Layer VALUES(1,'root',0,1,1,256,0,0,2,0,0,0);
+         INSERT INTO Layer VALUES(2,'Group',0,1,1,256,0,0,3,0,0,0);
+         INSERT INTO Layer VALUES(3,'Color/A',3,0,1,256,0,0,0,0,4,7);
+         INSERT INTO Mipmap VALUES(7,8);
+         INSERT INTO MipmapInfo VALUES(8,9);"
+    )?;
+    let mut attr = vec![0u8; 194];
+    for (p, name) in [(16, "Parameter"), (118, "InitColor"), (160, "BlockSize")] {
+        attr[p..p + 4].copy_from_slice(&9u32.to_be_bytes());
+        for (i, ch) in name.encode_utf16().enumerate() {
+            attr[p + 4 + 2 * i..p + 6 + 2 * i].copy_from_slice(&ch.to_be_bytes());
+        }
+    }
+    for (p, n) in [
+        (38, 2u32),
+        (42, 1),
+        (46, 1),
+        (50, 1),
+        (62, 4),
+        (94, 256),
+        (98, 256),
+        (140, 20),
+        (144, 1),
+        (148, 0x3366eeff),
+        (182, 12),
+    ] {
+        attr[p..p + 4].copy_from_slice(&n.to_be_bytes());
+    }
+    db.execute("INSERT INTO Offscreen VALUES(6,?1,NULL)", [&attr])?;
+    attr[62..66].fill(0);
+    attr[151] = 128;
+    db.execute("INSERT INTO Offscreen VALUES(9,?1,NULL)", [&attr])?;
+    let data = db.serialize(rusqlite::MAIN_DB)?;
+    let mut clip = b"CSFCHUNK".to_vec();
+    clip.extend_from_slice(&(data.len() as u64 + 56).to_be_bytes());
+    clip.extend_from_slice(&24u64.to_be_bytes());
+    clip.extend_from_slice(b"CHNKSQLi");
+    clip.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    clip.extend_from_slice(&data);
+    clip.extend_from_slice(b"CHNKFoot");
+    clip.extend_from_slice(&0u64.to_be_bytes());
+    run(&[
+        ("sub/art.clip",clip),
+        ("startup.tjs",br#"
+            Plugins.link("clipfile.dll");
+            Plugins.link("fstat.dll");
+            var doc=new CLIP();
+            if(!doc.load("sub/art.clip")) throw doc.error;
+            var byName="clip://art.clip/root/group/color_a.bmp", byId="clip://ART.CLIP/id/3.bmp";
+            if(!Storages.isExistentStorage(byName) || Storages.getPlacedPath(byId)!=byId)
+                throw "clip media lookup";
+            if(Storages.dirlist("clip://art.clip/id/")[0]!="3.bmp") throw "clip listing";
+            var w=new Window(), root=new Layer(w,null), dest=new Layer(w,root);
+            dest.loadImages(byName);
+            if((dest.getMainPixel(0,0)&0xffffff)!=0x3366ee || dest.getMaskPixel(0,0)!=128) throw "masked layer";
+            Debug.message("clip-media-ok");
+        "#.to_vec()),
+    ], json!({}), "clip-media-ok");
+    Ok(())
+}
+
+#[test]
+fn resource_rw_icon_and_version_helpers_roundtrip() {
+    run(&[("startup.tjs",br#"
+        Plugins.link("resourceRW.dll");
+        var i=new ResourceIconImage(<% 00 00 01 00 01 00 10 10 00 00 01 00 20 00 01 00 00 00 16 00 00 00 44 %>);
+        if(i.count!=1||i.isCursor||i.getImage(0)!=<% 44 %>)throw "image";
+        i.setID(0,12);i.setHotSpot(0,4,5);
+        var group=new ResourceIconGroup(i);
+        var j=(new ResourceIconGroup(group.toOctet())).toIcon();
+        if(!j.isCursor||j.getID(0)!=12||j.getHotSpot(0)[1]!=5)throw "group";
+        j.setImage(0,i.getImage(0));
+        if(j.toOctet()!=i.toOctet())throw "cursor";
+        var a=new ResourceVersionInfo(0x041104b0);
+        if(!a.changeString("Title","Test",0x041104b0)||!a.copyLang(0x041104b0,0x040904b0))throw "translation";
+        var b=new ResourceVersionInfo();
+        if(!b.fromOctet(a.toOctet())||b.getLangList()[1]!=0x040904b0)throw "version";
+        if(!b.removeLang(0x041104b0)||!b.addLang(0x041104b0))throw "language";
+        Debug.message("resources-ok");
+    "#.to_vec())],json!({}),"resources-ok");
+}
+
+#[test]
+fn gpu_canvas_draws_fills_textures_offscreens_and_stencil_clips() {
+    run(
+        &[(
+            "startup.tjs",
+            br#"
+        var w=new Window(), root=new Layer(w,null), dest=new Layer(w,root);
+        dest.setImageSize(8,8);
+        var b=new Bitmap(2,2), k=new Bitmap(2,2);
+        var px=[0xff0000,0x00ff00,0x0000ff,0xffffff];
+        for(var i=0;i<4;i++){
+            b.setPixel(i%2,i\2,0xff000000|px[i]); b.setMaskPixel(i%2,i\2,255);
+            k.setPixel(i%2,i\2,0xff0000ff); k.setMaskPixel(i%2,i\2,255);
+        }
+        var t=new Texture(b), blue=new Texture(k), off=new Offscreen(2,2), shot=new Bitmap(2,2);
+        if(t.width!=2 || t.memoryWidth!=2 || t.isGray || !t.isPowerOfTwo) throw "texture";
+        var m=new Matrix32(); m.setTranslate(4,0); m.scale(2,2);
+        if(m.m11!=2 || m.m31!=4) throw "matrix32 "+m.m11+" "+m.m31;
+        var m4=new Matrix44(); m4.setTranslate(1,2,3);
+        if(m4.m41!=1 || m4.m43!=3) throw "matrix44";
+        var gc=new GLCompositor(w), c=gc.canvas;
+        gc.capture(dest,function(width,height){
+            if(width!=8 || height!=8 || c.width!=8) throw "size";
+            c.fill(2,2,0xff102030);
+            c.matrix.setTranslate(4,0);
+            c.drawTexture(t);
+            c.renderTarget=off;
+            c.matrix.reset();
+            c.fill(2,2,0xff00ff00);
+            c.renderTarget=void;
+            c.matrix.setTranslate(0,4);
+            c.drawTexture(off);
+            c.matrix.setTranslate(2,4);
+            c.drawTransition(t,blue,0.5);
+            c.matrix.reset();
+            c.capture(shot,4,0,2,2);
+            c.beginStencilClip(t,6,6);
+            c.fill(8,8,0xffaabbcc);
+            c.endStencilClip();
+        },void,0xff000000);
+        var at=function(x,y){return dest.getMainPixel(x,y)&0xffffff;};
+        if(at(0,0)!=0x102030 || at(1,1)!=0x102030 || at(2,2)!=0) throw "fill "+at(0,0);
+        if(at(4,0)!=0xff0000 || at(5,0)!=0x00ff00 || at(4,1)!=0x0000ff || at(5,1)!=0xffffff) throw "texture "+at(4,0)+" "+at(5,0);
+        if(at(0,4)!=0x00ff00 || at(1,5)!=0x00ff00) throw "offscreen "+at(0,4);
+        var x=at(2,4);
+        // The crossfade program weights the second image b/a/(1-b+b/a): 2/3 at phase 0.5.
+        if(((x>>16)&255)<84 || ((x>>16)&255)>86 || (x&255)<169 || (x&255)>171) throw "transition "+x;
+        if((shot.getPixel(1,0)&0xffffff)!=0x00ff00 || (shot.getPixel(0,1)&0xffffff)!=0x0000ff) throw "capture";
+        if(at(6,6)!=0xaabbcc || at(7,7)!=0xaabbcc || at(5,6)!=0 || at(6,5)!=0) throw "stencil "+at(6,6)+" "+at(5,6);
+        Debug.message("gpu-canvas-ok");
+    "#
+            .to_vec(),
+        )],
+        json!({}),
+        "gpu-canvas-ok",
+    );
+}
+
+#[test]
+fn gpu_canvas_hosts_mesh_plugins_and_effects() {
+    let png = crysirror_image::encode_png_pixels(1, 1, &[230, 20, 60, 255]).unwrap();
+    let model = br#"{
+        "format":"livliv-model","version":4,"name":"red","canvas":[256,256],
+        "anchors":{"head":{"cx":128,"cy":80,"rx":40,"ry":48},"face":[88,40,168,130],
+            "neck_y":130,"top_y":20,"bottom_y":250,"hair_root_y":40},
+        "layers":[{"id":"body","name":"body","group":"body","texture":"textures/red.png","x":64,"y":120,"w":128,"h":130}]
+    }"#;
+    run(
+        &[
+            ("avatar/model.json", model.to_vec()),
+            ("avatar/textures/red.png", png),
+            (
+                "startup.tjs",
+                br#"
+            Plugins.link("krkrlivliv.dll");
+            var w=new Window(), root=new Layer(w,null), dest=new Layer(w,root);
+            dest.setImageSize(64,64);
+            var p=new LivLivPlayer();
+            p.load("avatar/model.json");
+            p.progress(16);
+            var gc=new GLCompositor(w), c=gc.canvas;
+            gc.capture(dest,function(width,height) {
+                p.fit(0,0,32,64);
+                // The plug-in mesh takes the Canvas matrix.
+                c.matrix.setTranslate(32,0);
+                if(!p.render()) throw "render";
+                c.matrix.reset();
+                c.beginEffect();
+                c.fill(8,8,0xff4080c0);
+                c.endEffect([%[cmd:"grayscale"]]);
+            },null,0);
+            var lit=0, left=0;
+            for(var y=0;y<64;y++) for(var x=0;x<64;x++) if(dest.getMainPixel(x,y)&0xff0000) { lit++; if(x<32 && y>=8) left++; }
+            if(lit<100 || left!=0) throw "mesh "+lit+" "+left;
+            var g=dest.getMainPixel(2,2)&0xffffff;
+            if(g==0 || (g&255)!=((g>>8)&255) || (g&255)!=((g>>16)&255)) throw "effect "+g;
+            Debug.message("gpu-mesh-ok");
+        "#
+                .to_vec(),
+            ),
+        ],
+        json!({}),
+        "gpu-mesh-ok",
     );
 }

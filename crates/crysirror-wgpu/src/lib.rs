@@ -16,6 +16,7 @@ pub mod probes;
 mod nd_title_glow;
 mod nd_title_transfer;
 mod program;
+pub mod program_device;
 mod profile;
 mod projected_mesh;
 mod stored_blend;
@@ -152,11 +153,14 @@ impl Gpu {
                 .context("no suitable GPU adapter")?
         };
         let rt = path == RenderingPath::HardwareRaytrace;
-        let limits = if rt {
+        let mut limits = if rt {
             rt_capabilities::negotiate_limits(&adapter.limits())?
         } else {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
+        // Direct3D programs may declare constant buffers of 64 KiB.
+        let uniform = adapter.limits().max_uniform_buffer_binding_size.min(64 << 10);
+        limits.max_uniform_buffer_binding_size = limits.max_uniform_buffer_binding_size.max(uniform);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("CrySirror"),
@@ -343,6 +347,9 @@ fn filter_sampling(record:&mut FilterGpu,sampling:crysirror_scene::layer::ImageS
 /// format. Isolated subtree renderers share these objects with their parent.
 /// Render targets, uniforms, texture caches and temporal state stay per renderer.
 struct DrawPipelines {
+    composite: composite::CompositePipeline,
+    puppet: Arc<puppet::PuppetPipelines>,
+    transition: Arc<transition::TransitionPipelines>,
     camera_layout: wgpu::BindGroupLayout,
     quad_shader: wgpu::ShaderModule,
     quad_pipelines: Vec<wgpu::RenderPipeline>,
@@ -398,6 +405,7 @@ pub struct Renderer {
     /// 七人 boot, 2026-12-09).
     texture_budget: u64,
     textures: BTreeMap<String, Texture>,
+    recent_snapshots: texture_cache::RecentSnapshots,
     /// Explicit capture-only generations are bounded even in a headless host
     /// that prepares images without submitting a normal display frame.
     snapshot_readbacks: std::collections::VecDeque<String>,
@@ -827,7 +835,16 @@ impl DrawPipelines {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
         });
+        let puppet = Arc::new(puppet::PuppetPipelines::new(
+            d,
+            &texture_layout,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            puppet::premultiplied_format(&gpu.adapter),
+        ));
         Self {
+            composite: composite::CompositePipeline::new(d, format),
+            puppet,
+            transition: Arc::new(transition::TransitionPipelines::new(d, &gpu.queue, format)),
             camera_layout, texture_layout, filter_layout, coverage_layout,
             quad_shader: quad_shader.clone(), quad_pipelines, filtered_pipelines, rgba_add_pipeline, rgba_subtract_pipeline,
             mesh_pipeline, ray_composite_pipeline, stored_pipeline, coverage_white,
@@ -872,8 +889,8 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let puppets =
-            puppet::PuppetRenderer::new(d, &draw_pipelines.texture_layout, wgpu::TextureFormat::Rgba8UnormSrgb, puppet::premultiplied_format(&gpu.adapter));
+        let puppets = puppet::PuppetRenderer::new(draw_pipelines.puppet.clone());
+        let transitions = transition::Transitions::new(draw_pipelines.transition.clone(), encode);
         Self {
             movie_capture: false,
             movie_warmed: false,
@@ -900,6 +917,7 @@ impl Renderer {
             backdrop_mips: None,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
             textures: BTreeMap::new(),
+            recent_snapshots: Default::default(),
             snapshot_readbacks: Default::default(),
             scene_texture_keys: Default::default(),
             capture_texture_keys: Default::default(),
@@ -921,7 +939,7 @@ impl Renderer {
             ray_lite: None,
             hardware_rt: None,
             pbr: None,
-            transitions: transition::Transitions::new(&gpu.device, &gpu.queue, format, encode),
+            transitions,
             transition: None,
             gpu,
         }
@@ -1115,6 +1133,11 @@ impl Renderer {
         };
         self.scene3d = scene.cloned();
         Ok(())
+    }
+    /// Install before VM boot: client-scoped GPU program devices (script
+    /// GLSL Canvas programs) on this renderer's device.
+    pub fn program_device_provider(&self) -> Arc<dyn crysirror_core::service::ProgramDeviceProvider> {
+        program_device::ProgramDevices::new(self.gpu.clone())
     }
     /// Install before VM boot; capabilities contain logical layer IDs only.
     pub fn mesh_frame_history_provider(&self) -> Arc<dyn MeshFrameHistoryProvider> {
@@ -1325,7 +1348,7 @@ impl Renderer {
         );
         let bytes = u64::from(width) * u64::from(height) * 4;
         ensure!(bytes == rgba.len() as u64, "invalid RGBA length");
-        let held: u64 = self.textures.values().map(|t| t.bytes).sum();
+        let held = self.trim_recent_snapshots_for(bytes);
         ensure!(
             held + bytes <= self.texture_budget,
             "GPU texture cache exceeds the budget: `{key}` adds {bytes} bytes ({}x{}) over {held} held of {} and {} textures",
@@ -1405,7 +1428,7 @@ impl Renderer {
     /// An empty sRGB texture the GPU renders into (puppet layers).
     fn render_texture(&mut self, key: String, size: [u32; 2]) -> Result<()> {
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
-        let held: u64 = self.textures.values().map(|t| t.bytes).sum();
+        let held = self.trim_recent_snapshots_for(bytes);
         ensure!(
             held + bytes <= 256 * 1024 * 1024,
             "GPU texture cache exceeds 256 MiB: render target `{key}` adds {bytes} bytes ({}x{}) over {held} held and {} textures",
@@ -1741,7 +1764,7 @@ impl Renderer {
             used.insert(c.clone());
         }
         self.preserve_capture_textures(&mut used);
-        self.textures.retain(|key, _| used.contains(key.as_str()));
+        self.retain_frame_textures(&used);
         self.glyph_cells.retain(|key, _| used.contains(key));
         if filter_keys.iter().any(Option::is_some) {
             if !self.textures.contains_key("solid:white") {

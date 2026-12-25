@@ -51,6 +51,8 @@ mod font;
 pub use font::*;
 mod frame_history;
 pub use frame_history::*;
+mod program_device;
+pub use program_device::*;
 mod input_observation;
 pub use input_observation::*;
 mod text_input;
@@ -78,11 +80,19 @@ pub const UNWRAPPED_TEXT_LAYOUT: &str = "simple-horizontal-unwrapped-v1";
 pub trait AssetReader: Send + Sync {
     fn len(&self) -> Result<u64>;
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize>;
+    /// The bytes and length cannot change while this reader is alive.
+    /// Read-only access alone does not imply an immutable backing source.
+    fn is_immutable(&self) -> bool {
+        false
+    }
 }
 
 /// Bounded fallback for in-memory/provider assets; disk hosts can stream.
 pub struct MemoryAssetReader(pub Arc<[u8]>);
 impl AssetReader for MemoryAssetReader {
+    fn is_immutable(&self) -> bool {
+        true
+    }
     fn len(&self) -> Result<u64> {
         Ok(self.0.len() as u64)
     }
@@ -723,6 +733,12 @@ pub enum WaveFilter {
     /// DSPFilters-style cascade. `params[0]` is replaced by the stream rate;
     /// the rest follow the design's parameter order.
     Iir { kind: IirKind, family: IirFamily, structure: IirStructure, params: [f64; 8] },
+    /// A parameter change on a connected filter. The design is updated
+    /// once per source frame, sharing coefficients across channels.
+    IirRamp {
+        kind: IirKind, family: IirFamily, structure: IirStructure,
+        from: [f64; 8], params: [f64; 8], start: u64, frames: u32,
+    },
     /// Linear gain, then by `mode`: 0 nothing, 1..=4 a sigmoid soft limit
     /// above `threshold` (x/(1+|x|), 2·atan(πx/2)/π, x/√(1+x²), tanh), any
     /// other value a hard clip to ±`threshold`.
@@ -814,6 +830,9 @@ impl WaveFilter {
             }
             Self::GraphicEq { gains } => gains.iter().all(|g| g.is_finite()),
             Self::Iir { params, .. } => params.iter().all(|v| v.is_finite()),
+            Self::IirRamp { from, params, frames, .. } => {
+                (1..=65536).contains(frames) && from.iter().chain(params).all(|v| v.is_finite())
+            }
             Self::GainLimit { gain, threshold, .. } => gain.is_finite() && threshold.is_finite(),
             Self::PhaseVocoder { pitch, time, window, overlap } => {
                 pitch.is_finite() && *pitch > 0. && time.is_finite() && *time > 0.
@@ -1136,6 +1155,16 @@ pub enum MediaRequest {
         audio: bool,
         gain: f32,
     },
+    /// Decode colour in the left half and alpha from the blue channel of
+    /// the right half of each picture (KiriKiri layerExMovie alpha movies).
+    /// Geometry is half the encoded width.
+    PlaySideAlpha {
+        id: u32,
+        asset: String,
+        looping: bool,
+        audio: bool,
+        gain: f32,
+    },
     Stop {
         id: u32,
     },
@@ -1170,6 +1199,8 @@ pub enum MediaRequest {
         id: u32,
         position_ms: u64,
     },
+    /// Change the AVI audio ordinal without moving the presentation clock.
+    SelectAudioStream { id: u32, stream: u32 },
     /// Scale the presentation clock from the current position on: `rate`
     /// stream milliseconds per clock millisecond, finite 0..=16 (0 holds the
     /// picture and silences audio). Audio follows at the same rate, keeping
@@ -1185,6 +1216,7 @@ impl MediaRequest {
         match self {
             Self::Play { id, .. }
             | Self::PlayAlpha { id, .. }
+            | Self::PlaySideAlpha { id, .. }
             | Self::SetGain { id, .. }
             | Self::Stop { id }
             | Self::Remove { id }
@@ -1192,6 +1224,7 @@ impl MediaRequest {
             | Self::Pause { id }
             | Self::Resume { id }
             | Self::Seek { id, .. }
+            | Self::SelectAudioStream { id, .. }
             | Self::SetRate { id, .. } => *id,
         }
     }
@@ -1378,6 +1411,8 @@ pub enum EngineQuery {
     UiSubtreeEvents(u32),
     UiEvents,
     MenuEvents,
+    /// Optional visibility of this client’s retained context menu.
+    ContextMenuOpen(u32),
     /// Only `dialog_result` events (modal message dialog choices).
     DialogEvents,
 }
@@ -1684,7 +1719,12 @@ pub trait ImageMetadata: Send + Sync {
     /// opacity and fingerprint can be read as one decoded metadata record.
     /// Synchronous-only providers retain their normal size lookup.
     fn prepare_metadata(&self, _asset: &str) -> Result<bool> { Ok(true) }
+    /// Hint that a small PNG UI tree will soon require image metadata.
+    /// Optional and nonblocking. Missing assets still fail on demand.
+    fn prefetch_ui_metadata(&self, _directories: &[&str]) {}
     fn size(&self, asset: &str) -> Result<[u32; 2]>;
+    /// Physical density declared by the encoded image, in pixels per inch.
+    fn image_dpi(&self, _asset: &str) -> Result<Option<[f32; 2]>> { Ok(None) }
     /// True only when every decoded texel has alpha 255.
     fn opaque(&self, _asset: &str) -> Result<bool> {
         Err(crate::Error::Unsupported("image alpha metadata"))
@@ -1918,6 +1958,8 @@ pub trait HostServices: FileSystem {
         Err(crate::Error::Unsupported("host civil timezone policy"))
     }
 
+    /// Optional client-specific inbound HTTP capability, independent of outbound origins.
+    fn loopback_http(&self, _client: ClientId) -> Option<Arc<dyn LoopbackHttpGrant>> { None }
     /// Observe an exact-origin grant installed by the host owner. VM/project
     /// data cannot install grants. The request still requires separate admission.
     fn http_origin_allowed(&self, _client: ClientId, _origin: &str) -> Result<bool> {
@@ -2007,6 +2049,10 @@ pub trait HostServices: FileSystem {
         Ok(false)
     }
     fn mesh_frame_history(&self, _client: ClientId) -> Result<Option<Arc<dyn MeshFrameHistory>>> {
+        Ok(None)
+    }
+    /// The host's program device for this client, if it installed one.
+    fn program_device(&self, _client: ClientId) -> Result<Option<Arc<dyn ProgramDevice>>> {
         Ok(None)
     }
     fn capture_audio_sequence(

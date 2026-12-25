@@ -40,8 +40,12 @@ fn metrics(e: &Engine, vm: &mut Runtime, style: isize) -> R<(Value, i32, u8)> {
     Ok((font, size, flags))
 }
 
-fn content_text(vm: &mut Runtime, content: &Value) -> R<Vec<u16>> {
+/// The text of a GUIContent, or the plain string 2.x and 3.x pass instead.
+pub(super) fn content_text(vm: &mut Runtime, content: &Value) -> R<Vec<u16>> {
     let Value::Object(o) = content else { return Ok(Vec::new()) };
+    if let Ok(units) = vm.string_value(content) {
+        return Ok(units);
+    }
     let t = vm.get_field(*o, "m_Text")?;
     Ok(if t.is_null() { Vec::new() } else { vm.string_value(&t)? })
 }
@@ -236,6 +240,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             .values
             .insert((style, "font".into()), (a[1].clone(), root));
         Ok(None)
+    });
+    on(vm, e, STYLE, &["GetDefaultFont"], 0, true, |e, _, _| {
+        Ok(Some(e.bags()?.default_font.as_ref().map_or(Value::Null, |f| Value::Object(f.object()))))
     });
     on(vm, e, STYLE, &["SetDefaultFont"], 1, true, |e, vm, a| {
         e.bags()?.default_font = if let Value::Object(o) = a[0] {

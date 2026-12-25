@@ -40,7 +40,7 @@ fn class_by_managed(name: &str) -> Option<i32> {
     static MAP: OnceLock<HashMap<String, i32>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut m = HashMap::new();
-        for id in (0..2000).chain([1971053207, 2058629509, 2083052967, 2083778819]) {
+        for id in (0..2000).chain(classes::HASHED.iter().copied()) {
             if let Some(n) = classes::managed(id) {
                 m.entry(n).or_insert(id);
             }
@@ -213,6 +213,20 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
     let class = if is_script {
         lifecycle::register_script_order(e, vm, ty, 0)?;
         world::CLASS_MONO_BEHAVIOUR
+    } else if classes::early_component(&e.unity_version, 320) == Some(name.as_str()) {
+        320
+    } else if name == "UnityEngine.Experimental.VFX.VisualEffect"
+        && classes::early_component(&e.unity_version, 2083052967) == Some(name.as_str())
+    {
+        2083052967
+    } else if e.unity_version.starts_with("1.") && name == "UnityEngine.LodMeshFilter" {
+        // 1.6.1 0xc0232 registers MeshFilter with class 0x21 and
+        // redirects the old LodMesh property and pointer type.
+        33
+    } else if e.unity_version.starts_with("1.")
+        && let Some(&(id, _)) = classes::EARLY_COMPONENTS.iter().find(|row| row.1 == name)
+    {
+        id
     } else {
         class_by_managed(&name).ok_or_else(|| host(format!("AddComponent: {name} is not a component class")))?
     };
@@ -225,7 +239,8 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
         let kind = if is_script {
             Kind::Script(Script { go: Some(go), enabled: true, ..Script::default() })
         } else {
-            Kind::Component(Component { go, enabled: true, fields: Default::default(), file: None })
+            let fields = if class == crate::particles::PARTICLE_SYSTEM { crate::particles::added_system() } else { Default::default() };
+            Kind::Component(Component { go, enabled: true, fields, file: None })
         };
         w.insert(vm, id, wrapper, class, ty.clone(), gname, kind)?;
         w.go_mut(go)?.components.push(id);
@@ -241,8 +256,11 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
         lifecycle::activate(e, vm, &[id])?;
     } else if class == super::camera::CLASS_CAMERA {
         super::camera::sorting_2017::refresh(e, id)?;
-    } else if class == 212 {
+    } else if class == 212 || class == super::tilemap::CLASS_RENDERER {
         super::renderer::init_sprite_renderer_material(e, vm, id)?;
+    } else if class == super::tilemap::CLASS_COLLIDER {
+        // Later tile changes reach the collider once a frame.
+        super::tilemap::present::refresh_collision(e, vm)?;
     } else if class == 61 {
         let sr = {
             let w = e.world()?;
@@ -304,6 +322,31 @@ fn components_in_parents(
     Ok(found)
 }
 
+/// Loaded objects of a type, in creation order; scene objects count when
+/// active, or always with `inactive`.
+fn find_objects(e: &Engine, vm: &mut Runtime, ty: &TypeHandle, inactive: bool) -> R<Vec<i32>> {
+            let candidates: Vec<(i32, TypeHandle)> = {
+        let w = e.world()?;
+        w.order.iter().filter_map(|&i| w.objects.get(&i).map(|o| (i, o.ty.clone()))).collect()
+    };
+    let mut found = Vec::new();
+    for (i, t) in candidates {
+        if !vm.type_assignable(&t, ty)? {
+            continue;
+        }
+        let w = e.world()?;
+        let keep = match &w.obj(i)?.kind {
+            Kind::Asset(_) => true,
+            Kind::Script(s) if s.go.is_none() => true,
+            _ => w.owner(i).is_ok_and(|g| w.go(g).is_ok_and(|g| g.scene != loader::ASSET_SCENE) && (inactive || w.active_in_hierarchy(g))),
+        };
+        if keep {
+            found.push(i);
+        }
+    }
+    Ok(found)
+}
+
 fn component_array(e: &Engine, vm: &mut Runtime, ids: &[i32], element: TypeHandle) -> R<Value> {
     let w = e.world()?;
     let values: Vec<Value> = ids.iter().filter_map(|&i| w.wrapper(i).ok()).collect();
@@ -311,7 +354,7 @@ fn component_array(e: &Engine, vm: &mut Runtime, ids: &[i32], element: TypeHandl
     Ok(Value::Object(vm.new_array(element, values)?))
 }
 
-fn set_behaviour_enabled(
+pub(super) fn set_behaviour_enabled(
     e: &Engine,
     vm: &mut Runtime,
     cid: i32,
@@ -381,16 +424,51 @@ pub(in crate::native) fn set_active(e: &Engine, vm: &mut Runtime, go: i32, activ
 /// Clone for `Instantiate`: GameObjects/components clone their hierarchy,
 /// ScriptableObjects copy serialized fields, other assets share the source.
 pub(crate) fn clone_object(e: &Engine, vm: &mut Runtime, original: &Value, parent: Option<i32>) -> R<Value> {
+    clone_placed(e, vm, original, parent, |_, _, _| Ok(()))
+}
+
+/// `clone_object` with the root transform placed before any script wakes.
+pub(crate) fn clone_placed(
+    e: &Engine, vm: &mut Runtime, original: &Value, parent: Option<i32>,
+    place: impl FnOnce(&Engine, &mut Runtime, i32) -> R<()>,
+) -> R<Value> {
+    clone_into(e, vm, original, parent, None, place)
+}
+
+/// Place a clone under its new parent where the original stands in the world,
+/// as attaching it with `worldPositionStays` would.
+pub(crate) fn keep_world_placement(e: &Engine, _vm: &mut Runtime, original: &Value, tr: i32) -> R<()> {
+    let mut w = e.world()?;
+    let source = w.transform_of(w.owner(w.id(original)?)?)?;
+    let matrix = w.world_matrix(source)?;
+    let Some(parent) = w.tr(tr)?.parent else { return Ok(()) };
+    let (scale, _, _) = (w.world_matrix(parent)?.inverse() * matrix).to_scale_rotation_translation();
+    let (position, rotation) = (w.world_position(source)?, w.world_rotation(source)?);
+    w.tr_mut(tr)?.scale = scale;
+    w.set_world_rotation(tr, rotation)?;
+    w.set_world_position(tr, position)
+}
+
+/// `clone_placed` into a given scene (the active one otherwise).
+pub(crate) fn clone_into(
+    e: &Engine, vm: &mut Runtime, original: &Value, parent: Option<i32>, scene: Option<i32>,
+    place: impl FnOnce(&Engine, &mut Runtime, i32) -> R<()>,
+) -> R<Value> {
     let oid = id(e, original)?;
     let (class, is_go_part) = {
         let w = e.world()?;
         let o = w.obj(oid)?;
         (o.class, !matches!(o.kind, Kind::Asset(_)) && !matches!(&o.kind, Kind::Script(s) if s.go.is_none()))
     };
-    let scene = e.world()?.active_scene;
+    let scene = match scene {
+        Some(scene) => scene,
+        None => e.world()?.active_scene,
+    };
     if is_go_part {
         let go = e.world()?.owner(oid)?;
         let (new_root, map) = loader::instantiate(e, vm, go, parent, scene)?;
+        let root_transform = e.world()?.transform_of(new_root)?;
+        place(e, vm, root_transform)?;
         let gos = e.world()?.hierarchy(new_root);
         let scripts = lifecycle::scripts_of(e, &gos)?;
         lifecycle::activate(e, vm, &scripts)?;
@@ -427,21 +505,18 @@ pub(crate) fn clone_object(e: &Engine, vm: &mut Runtime, original: &Value, paren
         let fields = crysirror_dotnet::clr::unity::serialized_field_handles(vm, &ty)?;
         for f in fields {
             use crysirror_dotnet::clr::value::ManagedByRef;
-            let v = vm.read_byref(&ManagedByRef::Field { object: src, field: f.clone() })?;
-            vm.write_byref(&ManagedByRef::Field { object: wrapper, field: f }, v)?;
+            let v = vm.read_byref(&ManagedByRef::Field { object: src, field: f.clone().into() })?;
+            vm.write_byref(&ManagedByRef::Field { object: wrapper, field: f.into() }, v)?;
         }
         lifecycle::scriptable_loaded(e, vm, new_id)?;
     }
     e.world()?.wrapper(new_id)
 }
 
-fn place(e: &Engine, vm: &mut Runtime, clone: &Value, pos: &Value, rot: &Value) -> R<()> {
+fn place(e: &Engine, vm: &mut Runtime, tr: i32, pos: &Value, rot: &Value) -> R<()> {
     let p = e.layouts.vec3(vm, pos)?;
     let q = e.layouts.quat(vm, rot)?;
     let mut w = e.world()?;
-    let cid = w.id(clone)?;
-    let go = w.owner(cid)?;
-    let tr = w.transform_of(go)?;
     w.set_world_position(tr, p)?;
     w.set_world_rotation(tr, q)?;
     Ok(())
@@ -595,12 +670,14 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     });
     on(vm, e, O, &["GetOffsetOfInstanceIDInCPlusPlusObject"], 0, true, |_, _, _| Ok(Some(Value::I32(8))));
     on(vm, e, O, &["EnsureRunningOnMainThread"], 0, false, |_, _, _| Ok(None));
-    on(vm, e, O, &["DoesObjectWithInstanceIDExist"], 1, true, |e, _, a| {
-        Ok(boolean(e.world()?.generation_from_instance_id(a[0].as_i32()?).is_some()))
+    on(vm, e, O, &["DoesObjectWithInstanceIDExist"], 1, true, |e, vm, a| {
+        let id = super::entity_ids::decode(vm, &a[0])?;
+        Ok(boolean(e.world()?.generation_from_instance_id(id).is_some()))
     });
-    on(vm, e, O, &["FindObjectFromInstanceID"], 1, true, |e, _, a| {
+    on(vm, e, O, &["FindObjectFromInstanceID"], 1, true, |e, vm, a| {
+        let id = super::entity_ids::decode(vm, &a[0])?;
         let world = e.world()?;
-        Ok(Some(world.wrapper_opt(world.generation_from_instance_id(a[0].as_i32()?))))
+        Ok(Some(world.wrapper_opt(world.generation_from_instance_id(id))))
     });
     let destroy_names: &[&str] = if modern_object_destroy::install(vm, e) {
         &["DestroyObject"]
@@ -652,47 +729,47 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     // `FindSceneObjectsOfType` is the obsolete name of the same query.
     on(vm, e, O, &["FindObjectsOfType", "FindSceneObjectsOfType"], 1, true, |e, vm, a| {
         let ty = type_arg(vm, &a[0])?;
-        let candidates: Vec<(i32, TypeHandle)> = {
-            let w = e.world()?;
-            w.order.iter().filter_map(|&i| w.objects.get(&i).map(|o| (i, o.ty.clone()))).collect()
-        };
-        let mut found = Vec::new();
-        for (i, t) in candidates {
-            if !vm.type_assignable(&t, &ty)? {
-                continue;
-            }
-            let w = e.world()?;
-            let keep = match &w.obj(i)?.kind {
-                Kind::Asset(_) => true,
-                Kind::Script(s) if s.go.is_none() => true,
-                _ => w.owner(i).is_ok_and(|g| w.go(g).is_ok_and(|g| g.scene != loader::ASSET_SCENE) && w.active_in_hierarchy(g)),
-            };
-            if keep {
-                found.push(i);
-            }
+        let found = find_objects(e, vm, &ty, false)?;
+        component_array(e, vm, &found, ty).map(Some)
+    });
+    on(vm, e, O, &["FindObjectsOfType"], 2, true, |e, vm, a| {
+        let ty = type_arg(vm, &a[0])?;
+        let found = find_objects(e, vm, &ty, bool_arg(&a[1])?)?;
+        component_array(e, vm, &found, ty).map(Some)
+    });
+    // FindObjectsInactive: Exclude 0, Include 1. FindObjectsSortMode: None 0,
+    // InstanceID 1.
+    on(vm, e, O, &["FindObjectsByType"], 3, true, |e, vm, a| {
+        let ty = type_arg(vm, &a[0])?;
+        let mut found = find_objects(e, vm, &ty, a[1].as_i32()? != 0)?;
+        if a[2].as_i32()? != 0 {
+            found.sort_unstable();
         }
         component_array(e, vm, &found, ty).map(Some)
+    });
+    on(vm, e, "UnityEngine.GameObject", &["GetComponentInParent"], 2, false, |e, vm, a| {
+        let ty = type_arg(vm, &a[1])?;
+        let go = id(e, &a[0])?;
+        let found = components_in_parents(e, vm, go, &ty, bool_arg(&a[2])?)?;
+        Ok(Some(e.world()?.wrapper_opt(found.first().copied())))
     });
     modern_clone::install(vm, e);
     on(vm, e, O, &["Internal_CloneSingle"], 1, true, |e, vm, a| clone_object(e, vm, &a[0], None).map(Some));
     on(vm, e, O, &["Internal_CloneSingleWithParent"], 3, true, |e, vm, a| {
         let parent = e.world()?.id(&a[1])?;
-        let c = clone_object(e, vm, &a[0], Some(parent))?;
-        if !bool_arg(&a[2])? {
-            // Keep the local placement of the original under the new parent.
-        }
-        Ok(Some(c))
+        // Otherwise the original's local placement applies under the parent.
+        let stays = bool_arg(&a[2])?;
+        clone_placed(e, vm, &a[0], Some(parent), |e, vm, tr| {
+            if stays { keep_world_placement(e, vm, &a[0], tr) } else { Ok(()) }
+        })
+        .map(Some)
     });
     on(vm, e, O, &["Internal_InstantiateSingle", "INTERNAL_CALL_Internal_InstantiateSingle", "Internal_InstantiateSingle_Injected"], 3, true, |e, vm, a| {
-        let c = clone_object(e, vm, &a[0], None)?;
-        place(e, vm, &c, &a[1], &a[2])?;
-        Ok(Some(c))
+        clone_placed(e, vm, &a[0], None, |e, vm, tr| place(e, vm, tr, &a[1], &a[2])).map(Some)
     });
     on(vm, e, O, &["Internal_InstantiateSingleWithParent", "INTERNAL_CALL_Internal_InstantiateSingleWithParent", "Internal_InstantiateSingleWithParent_Injected"], 4, true, |e, vm, a| {
         let parent = e.world()?.id(&a[1])?;
-        let c = clone_object(e, vm, &a[0], Some(parent))?;
-        place(e, vm, &c, &a[2], &a[3])?;
-        Ok(Some(c))
+        clone_placed(e, vm, &a[0], Some(parent), |e, vm, tr| place(e, vm, tr, &a[2], &a[3])).map(Some)
     });
 
     const GO: &str = "UnityEngine.GameObject";
@@ -727,6 +804,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
         on(vm, e, GO, &["CompareTag"], 1, false, |e, vm, a| {
             let tag = text(vm, &a[1])?;
             Ok(boolean(e.at(&a[0])?.go()?.tag == tag))
+        });
+    }
+    if e.unity_version.starts_with("5.") {
+        on(vm, e, "UnityEngine.Component", &["CompareTag"], 1, false, |e, vm, a| {
+            let tag = text(vm, &a[1])?;
+            let w = e.world()?;
+            Ok(boolean(w.go(w.owner(w.id(&a[0])?)?)?.tag == tag))
         });
     }
     if !modern_tags::install_original_tag_set(vm, e) {
@@ -970,7 +1054,21 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     modern_behaviour::install(vm, e);
 
     const MB: &str = "UnityEngine.MonoBehaviour";
-    let start = start_routine;
+    if e.unity_version.starts_with("1.") {
+        // Releasing the managed reference does not cancel the enumerator.
+        // The scheduler owns its own root until completion or StopCoroutine.
+        on(vm, e, "UnityEngine.Coroutine", &["Internal_ReleaseCoroutine"], 1, true, |e, vm, a| {
+            let wrapper = a[0].as_object()?;
+            vm.set_field(wrapper, "ptr", Value::NativeInt(0))?;
+            for c in &mut e.schedule()?.coroutines {
+                if c.handle.as_ref().is_some_and(|h| h.object() == wrapper) {
+                    c.handle = None;
+                }
+            }
+            Ok(None)
+        });
+    }
+    let start = |e: &Engine, vm: &mut Runtime, a: &[Value]| start_routine(e, vm, a, None);
 
     on(vm, e, MB, &["StartCoroutine_Auto_Internal", "StartCoroutine_Auto", "StartCoroutineManaged2"], 1, false, start);
     on(vm, e, MB, &["StartCoroutine", "StartCoroutineManaged"], 2, false, |e, vm, a| {
@@ -1008,7 +1106,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
         let args = if n == 1 { vec![Value::Object(wrapper), a[2].clone()] } else { vec![Value::Object(wrapper)] };
         let routine = vm.invoke(h, &args)?;
         match routine {
-            Some(r @ Value::Object(_)) => start_routine(e, vm, &[a[0].clone(), r]),
+            Some(r @ Value::Object(_)) => start_routine(e, vm, &[a[0].clone(), r], Some(name)),
             _ => Ok(Some(Value::Null)),
         }
     });
@@ -1021,9 +1119,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     });
     on(vm, e, MB, &["StopCoroutine"], 1, false, |e, vm, a| {
         let owner = id(e, &a[0])?;
-        let _ = text(vm, &a[1]);
-        e.warn("StopCoroutine(string) stops all coroutines of the behaviour started by name");
-        lifecycle::stop_coroutines(e, owner, None)?;
+        let name = text(vm, &a[1])?;
+        for routine in &mut e.schedule()?.coroutines {
+            if routine.owner == owner && routine.method.as_deref() == Some(name.as_str()) {
+                routine.done = true;
+            }
+        }
         Ok(None)
     });
     on(vm, e, MB, &["StopAllCoroutines"], 0, false, |e, _, a| {
@@ -1159,7 +1260,7 @@ fn generic_components(vm: &mut Runtime, e: &Shared) {
         // supplied field as Get (RVA 0x935b50); only the missing-result
         // diagnostic flag differs. The managed out ref must become null.
         let names: &[&str] = if owner == "UnityEngine.GameObject"
-            && e.unity_version == "2019.4.9f1"
+            && super::generated_wrappers::release(&e.unity_version) >= 2019
         {
             &["GetComponentFastPath", "TryGetComponentFastPath"]
         } else {
@@ -1180,7 +1281,7 @@ fn generic_components(vm: &mut Runtime, e: &Shared) {
             let out=vm.instance_fields(&field.owner)?.into_iter()
                 .find(|f|vm.assembly(f.assembly).and_then(|m|m.field(f.token)).is_ok_and(|f|f.name=="t"))
                 .ok_or_else(||host("CastHelper.t missing"))?;
-            vm.write_byref(&ManagedByRef::StructField{parent:parent.clone(),field:out},e.world()?.wrapper_opt(found))?;
+            vm.write_byref(&ManagedByRef::StructField{parent:parent.clone(),field:out.into()},e.world()?.wrapper_opt(found))?;
             Ok(None)
         });
     }
@@ -1218,7 +1319,7 @@ fn generic_components(vm: &mut Runtime, e: &Shared) {
     }
 }
 
-fn start_routine(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+fn start_routine(e: &Engine, vm: &mut Runtime, a: &[Value], method: Option<String>) -> R<Option<Value>> {
         let owner = id(e, &a[0])?;
         if a[1].is_null() {
             return Err(host("StartCoroutine with a null routine"));
@@ -1227,7 +1328,11 @@ fn start_routine(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> 
         let ty = e.managed_type(vm, "UnityEngine.Coroutine")?;
         let handle = vm.new_object(&ty)?;
         let rooted = vm.root(handle)?;
-        let id = lifecycle::start_coroutine(e, vm, owner, routine)?;
+        let id = lifecycle::start_named_coroutine(e, vm, owner, routine, method)?;
+        if e.unity_version.starts_with("1.") {
+            let token = isize::try_from(id).ok().and_then(|v| v.checked_add(1)).ok_or_else(|| host("coroutine token overflow"))?;
+            vm.set_field(handle, "ptr", Value::NativeInt(token))?;
+        }
         let mut s = e.schedule()?;
         if let Some(c) = s.coroutines.iter_mut().find(|c| c.id == id) {
             c.handle = Some(rooted);
@@ -1723,10 +1828,10 @@ fn installed_kks_try_get_component_fast_path() -> anyhow::Result<()> {
         let slot = vm.box_value(empty, &helper)?.as_object()?;
         let _root = vm.root(slot)?;
         let output = ManagedByRef::StructField {
-            parent: Box::new(ManagedByRef::Boxed(slot)), field: t,
+            parent: Box::new(ManagedByRef::Boxed(slot)), field: t.into(),
         };
         let next = ManagedByRef::StructField {
-            parent: Box::new(ManagedByRef::Boxed(slot)), field: next,
+            parent: Box::new(ManagedByRef::Boxed(slot)), field: next.into(),
         };
         vm.write_byref(&output, seed)?;
         let type_value = Value::Object(vm.type_object(&ty)?);

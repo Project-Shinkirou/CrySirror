@@ -18,6 +18,7 @@ use std::{
 };
 
 pub(crate) struct Setup {
+    pub script_aliases: HashMap<String,String>,
     pub catalog: Arc<crate::player_paths::prefetch::Pipeline>,
     pub storage: Arc<dyn ClientStorage>,
     pub data_dir: String,
@@ -27,13 +28,15 @@ pub(crate) struct Setup {
     pub identity: crate::player_settings::ApplicationInfo,
     pub canvas: [u32; 2],
     pub log: Vec<String>,
+    pub host_font: Option<bind::text::HostFont>,
 }
 
 /// `TagManager` (class 78): the custom tag names, the layer names and the
-/// sorting layers (name, unique id). Sorting layer entries end with a
+/// sorting layers (name, unique id); Unity 6 appends the rendering layer
+/// names. Sorting layer entries end with a
 /// `locked` flag in the players that serialize one; the layout that
 /// consumes the object exactly is used, and none when neither does.
-pub(super) fn tag_manager(managers: &SerializedFile) -> (Vec<String>, Vec<String>, Vec<(String, u32)>) {
+pub(super) fn tag_manager(managers: &SerializedFile) -> (Vec<String>, Vec<String>, Vec<(String, u32)>, Vec<String>) {
     let Some(info) = managers.objects.iter().find(|o| o.class_id == 78) else { return Default::default() };
     let Ok(bytes) = managers.bytes(info) else { return Default::default() };
     let mut r = Reader::new(&bytes);
@@ -61,9 +64,15 @@ pub(super) fn tag_manager(managers: &SerializedFile) -> (Vec<String>, Vec<String
             }
             v.push((name, id));
         }
-        (r.remaining() == 0).then_some(v)
+        if r.remaining() == 0 {
+            return Some((v, Vec::new()));
+        }
+        let rendering = read(&mut r)?;
+        r.align().ok()?;
+        (r.remaining() == 0).then_some((v, rendering))
     }).unwrap_or_default();
-    (tags, layers, sorting)
+    let (sorting, rendering) = sorting;
+    (tags, layers, sorting, rendering)
 }
 
 mod quit;
@@ -76,6 +85,10 @@ pub(crate) struct Session {
     previous: u64,
     /// Layer ids submitted by the previous presentation.
     presented: Vec<u32>,
+    /// Serialized `put` last sent for each presented layer id. The host
+    /// retains a layer until it is removed, so an identical put is skipped.
+    sent: std::collections::HashMap<u32, Vec<u8>>,
+    sent_epoch: u64,
     static_world: super::render::static_world::Presentation,
     pub(crate) keyboard: bind::runtime::ime::TextSession,
     pub(crate) sound: bind::audio::output::Output,
@@ -83,7 +96,9 @@ pub(crate) struct Session {
 
 fn initialize(vm: &mut Runtime, c: &Callback) -> Result<()> {
     let name = c.assembly.strip_suffix(".dll").unwrap_or(&c.assembly);
-    let ty_name = if c.namespace.is_empty() { c.class.clone() } else { format!("{}.{}", c.namespace, c.class) };
+    // The manifest separates nested classes with a slash.
+    let class = c.class.replace('/', "+");
+    let ty_name = if c.namespace.is_empty() { class } else { format!("{}.{class}", c.namespace) };
     let id = vm
         .assemblies()
         .find(|(_, a)| a.name == name)
@@ -113,6 +128,7 @@ struct Managers {
     tags: Vec<String>,
     layers: Vec<String>,
     sorting_layers: Vec<(String, u32)>,
+    rendering_layers: Vec<String>,
     resources: Vec<(String, crate::PPtr)>,
     resource_file: Option<usize>,
     clock: Clock,
@@ -124,7 +140,7 @@ struct Managers {
 
 impl Managers {
     fn into_engine(self, setup: Setup, files: Files) -> Shared {
-        let Self { tags, layers, sorting_layers, resources, resource_file, build_target,
+        let Self { tags, layers, sorting_layers, rendering_layers, resources, resource_file, build_target,
             clock, quality, nav_settings, input, vfx } = self;
         Arc::new(Engine {
             world: Mutex::new(World::new()),
@@ -139,6 +155,8 @@ impl Managers {
             tags,
             layers,
             sorting_layers,
+            rendering_layers,
+            pipeline_settings: Default::default(),
             build_scenes: setup.build_scenes,
             data_dir: setup.data_dir,
             unity_version: setup.unity_version,
@@ -168,16 +186,25 @@ impl Managers {
             fonts: Default::default(),
             player_loop: Default::default(),
             auto: Default::default(),
+            compute_buffers: Default::default(),
+            readbacks: Default::default(),
+            tasks: Default::default(),
+            wrappers: Default::default(),
             command_buffers: Default::default(),
             animators: Default::default(),
+            animated: Default::default(),
+            property_defaults: Default::default(),
             nav_settings: Mutex::new(nav_settings),
             vfx: Mutex::new(vfx),
             captures: Mutex::default(),
             probes: Default::default(),
+            late_settings: Default::default(),
+            marker_blocks: Default::default(),
             font_engine: Default::default(),
             services: Default::default(),
             device_settings: Default::default(),
             uir: Default::default(),
+            cancellation: Default::default(),
             dsp: Default::default(),
             legacy_peer: Default::default(),
             devices: Default::default(),
@@ -217,6 +244,8 @@ pub(crate) fn empty_engine_for_target(version: &str, canvas: [u32; 2], build_tar
         }
     }
     let setup = Setup {
+        host_font: None,
+        script_aliases: Default::default(),
         catalog: Default::default(),
         storage: Arc::new(Empty), data_dir: String::new(), registry: TreeRegistry::default(),
         build_scenes: vec![], unity_version: version.into(), canvas, log: vec![],
@@ -248,9 +277,18 @@ pub(crate) fn mount_test_assets(e: &Engine, modules: &std::path::Path, scope: &s
 }
 
 impl Session {
-    pub fn start(vm: &mut Runtime, mut setup: Setup, callbacks: &[Callback], now: u64) -> Result<Self> {
+    #[cfg(test)]
+    pub fn start(vm: &mut Runtime, setup: Setup, callbacks: &[Callback], now: u64) -> Result<Self> {
+        Self::start_with_services(vm, setup, callbacks, now, None)
+    }
+
+    pub fn start_with_services(
+        vm: &mut Runtime, mut setup: Setup, callbacks: &[Callback], now: u64,
+        services: Option<Arc<dyn crate::player::LegacyServices>>,
+    ) -> Result<Self> {
         let mut files = Files::new(setup.storage.clone(), &setup.data_dir, std::mem::take(&mut setup.registry));
         files.select_original_player(vm, &setup.unity_version);
+        files.script_aliases = std::mem::take(&mut setup.script_aliases);
         let manager_name = files.manager_filename();
         let managers_index = files.player_file(manager_name)?;
         let managers = &files.files[managers_index].file;
@@ -259,9 +297,11 @@ impl Session {
         } else {
             quit::Profile::for_player(vm, &setup.unity_version, managers.platform)
         };
-        let (tags, layers, sorting_layers) = tag_manager(managers);
+        let (tags, layers, sorting_layers, rendering_layers) = tag_manager(managers);
         let resources = if manager_name == "mainData" {
-            if crate::player::legacy5::matches_main_data(managers, &setup.unity_version) {
+            if crate::player::legacy12::matches(managers, &setup.unity_version) {
+                crate::player::legacy12::resources(managers)?
+            } else if crate::player::legacy5::matches_main_data(managers, &setup.unity_version) {
                 crate::player::legacy5::resources(managers)?
             } else {
                 crate::player::legacy3::resources(managers)?
@@ -280,10 +320,22 @@ impl Session {
         let nav_settings = bind::nav_settings::Settings::load(&files, managers_index)?;
         let input = bind::runtime::InputState::load(&files, managers_index)?;
         let vfx = bind::vfx::spawner::Manager::load(&files, managers_index)?;
+        // Formats 5 and 6 have no BuildTarget in the serialized header.
+        let target = if matches!(managers.format, 5 | 6) {
+            if setup.data_dir == "Contents/Data" { 2 } else { 5 }
+        } else {
+            managers.platform
+        };
+        let host_font = setup.host_font.take();
         let engine = Managers {
-            tags, layers, sorting_layers, resources, resource_file: Some(managers_index),
-            build_target: Some(managers.platform), clock, quality, nav_settings, input, vfx,
+            tags, layers, sorting_layers, rendering_layers, resources, resource_file: Some(managers_index),
+            build_target: Some(target), clock, quality, nav_settings, input, vfx,
         }.into_engine(setup, files);
+        // Texts are laid out once while the first scene starts.
+        engine.fonts()?.set_host(host_font);
+        if matches!(engine.unity_version.split('.').next(), Some("1" | "2" | "3" | "4" | "5")) {
+            engine.settings()?.publisher = services;
+        }
         bind::install(vm, &engine);
         let missing = std::env::var_os("CRYSIRROR_UNITY_ICALL_REPORT");
         let inventory = std::env::var_os("CRYSIRROR_UNITY_ICALL_MATRIX");
@@ -298,6 +350,7 @@ impl Session {
         let name = first.rsplit('/').next().unwrap_or(&first).trim_end_matches(".unity").to_owned();
         let handle = e.world().map_err(anyhow::Error::from)?.new_scene(&name, &first, 0);
         e.world().map_err(anyhow::Error::from)?.active_scene = handle;
+        bind::tasks::start(e, vm).context("install the main-thread synchronization context")?;
         for c in callbacks.iter().filter(|c| c.phase != 0) {
             initialize(vm, c).with_context(|| format!("Unity startup phase {} {}!{}.{}::{}", c.phase, c.assembly, c.namespace, c.class, c.method))?;
         }
@@ -305,7 +358,7 @@ impl Session {
         for c in callbacks.iter().filter(|c| c.phase == 0) {
             initialize(vm, c).with_context(|| format!("Unity startup {}!{}.{}::{}", c.assembly, c.namespace, c.class, c.method))?;
         }
-        Ok(Self { quit_profile, engine, started: now, previous: now, presented: Vec::new(), static_world: Default::default(), keyboard: Default::default(), sound: Default::default() })
+        Ok(Self { quit_profile, engine, started: now, previous: now, presented: Vec::new(), sent: Default::default(), sent_epoch: 0, static_world: Default::default(), keyboard: Default::default(), sound: Default::default() })
     }
 
     pub(crate) fn quit_pending(&self) -> R<bool> {
@@ -462,9 +515,25 @@ impl Session {
         if let Some(path) = super::render::draw_report() {
             let _ = std::fs::write(path, &report);
         }
+        // Send only puts that differ from what the host already holds; a
+        // texture upload may reuse a path, so resend everything after one.
+        let epoch = self.engine.gfx()?.upload_epoch;
+        if epoch != self.sent_epoch {
+            self.sent.clear();
+            self.sent_epoch = epoch;
+        }
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(ops.len());
+        for (id, op) in ids.iter().zip(&ops) {
+            let bytes = serde_json::to_vec(op)?;
+            if self.sent.get(id) != Some(&bytes) {
+                out.push(bytes.clone());
+                self.sent.insert(*id, bytes);
+            }
+        }
         for old in std::mem::take(&mut self.presented) {
             if !ids.contains(&old) {
-                ops.push(serde_json::json!({"op":"remove","id":old}));
+                self.sent.remove(&old);
+                out.push(serde_json::to_vec(&serde_json::json!({"op":"remove","id":old}))?);
             }
         }
         self.presented = ids;
@@ -475,10 +544,19 @@ impl Session {
                 return Err(error.into());
             }
         }
-        if ops.is_empty() {
+        if out.is_empty() {
             return Ok(None);
         }
-        Ok(Some(serde_json::to_vec(&serde_json::json!({"layers": ops}))?))
+        let mut batch = Vec::with_capacity(16 + out.iter().map(|o| o.len() + 1).sum::<usize>());
+        batch.extend_from_slice(b"{\"layers\":[");
+        for (i, op) in out.iter().enumerate() {
+            if i > 0 {
+                batch.push(b',');
+            }
+            batch.extend_from_slice(op);
+        }
+        batch.extend_from_slice(b"]}");
+        Ok(Some(batch))
     }
 
     fn texture_path(&self, vm: &mut Runtime, host: &mut dyn crysirror_core::service::HostServices, client: crysirror_core::state::ClientId, id: i32) -> Result<Option<String>> {
@@ -649,7 +727,8 @@ fn icall_report(vm: &Runtime, engine: &Engine, missing: Option<&std::path::Path>
                     continue;
                 }
                 let arity = method.signature.params.len();
-                let found = vm.has_any_binding(&owner, &method.name, arity, !method.signature.has_this);
+                let found = vm.has_any_binding(&owner, &method.name, arity, !method.signature.has_this)
+                    || bind::generated_wrappers::covered(engine, vm, asm, &ty.methods, &owner, method);
                 let unavailable = bind::player_stubs::known_native_unavailable(
                     engine, &asm.module_name, asm.module_version_id, token,
                 );
@@ -698,6 +777,7 @@ pub(crate) fn texture_path(e: &Engine, host: &mut dyn crysirror_core::service::H
         host.upload_rgba_lease(client, slot, pixels.width, pixels.height, pixels.rgba.clone())
     }?.relative().to_owned();
     let mut g = e.gfx()?;
+    g.upload_epoch += 1;
     if let Some((_, old)) = g.uploads.insert(id, (pixels.revision, path.clone()))
         && old != path
     {

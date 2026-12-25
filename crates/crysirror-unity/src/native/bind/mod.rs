@@ -10,7 +10,28 @@ pub(crate) mod auto;
 pub(crate) mod camera;
 pub(crate) mod commandbuffer;
 mod early_wrappers;
+mod entity_ids;
+mod rational_time;
+mod unity6;
+mod transform_handle;
+mod renamed6000;
+mod late6000;
+pub(crate) mod late_misc;
+#[cfg(test)]
+mod early_objects_tests;
+#[cfg(test)]
+mod probe_tests;
 mod framework18;
+pub(crate) mod generated_wrappers;
+mod historical_calls;
+mod historical_names;
+mod modern_calls;
+mod release2020;
+mod late2022;
+mod leaves2022;
+mod release2022;
+mod release2023;
+pub(crate) mod native_forms;
 mod tiers;
 pub(crate) mod indirect;
 pub(crate) mod sprite_data;
@@ -24,6 +45,7 @@ pub(crate) mod collections;
 pub(crate) mod instrument;
 mod managed_utf16;
 pub(crate) mod json;
+mod defaults;
 pub(crate) mod material;
 pub(crate) mod substance;
 pub(crate) mod mesh;
@@ -32,7 +54,14 @@ pub(crate) mod particles;
 pub(crate) mod nav_settings;
 pub(crate) mod capture;
 pub(crate) mod splash;
+/// 2019 moved the SRP context into Rendering and split the video
+/// playback ABI from MovieTexture. The minor still decides the overloads.
+fn is_2019(version: &str) -> bool {
+    matches!(version.rsplit_once('.').map(|pair| pair.0), Some("2019.1" | "2019.2" | "2019.3" | "2019.4"))
+}
+
 pub(crate) mod srp;
+mod contacts;
 pub(crate) mod physics;
 pub(crate) mod playerloop;
 pub(crate) mod probes;
@@ -65,8 +94,10 @@ pub(crate) mod uir;
 pub(crate) mod dsp;
 pub(crate) mod devices;
 pub(crate) mod readback;
+pub(crate) mod tasks;
 pub(crate) mod sh;
 pub(crate) mod light_probes;
+pub(crate) mod shader_keywords;
 pub(crate) mod shader_variants;
 pub(crate) mod sorting;
 pub(crate) mod components_extra;
@@ -119,38 +150,191 @@ pub(crate) fn on(
     is_static: bool,
     f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static,
 ) {
+    let release = generated_wrappers::release(&engine.unity_version);
+    if release < 2017
+        && let Some(old) = native_forms::historical_type(ty)
+    {
+        on_type(vm, engine, release, &old, names, arity, is_static, f.clone());
+    }
+    if release >= 6000 && ty == "UnityEngine.PhysicMaterial" {
+        on_type(vm, engine, release, "UnityEngine.PhysicsMaterial", names, arity, is_static, f.clone());
+    }
+    on_type(vm, engine, release, ty, names, arity, is_static, f);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_type(
+    vm: &mut Runtime,
+    engine: &Shared,
+    release: u32,
+    ty: &str,
+    names: &[&str],
+    arity: usize,
+    is_static: bool,
+    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static,
+) {
+    let managed_gui = release <= 3 && imgui::legacy::managed_class(ty);
     for &name in names {
-        // Unity 1.6 forwards these public methods through their managed IL
-        // into a private InternalCall with the same signature.
-        let relay = if is_static && engine.unity_version.starts_with("1.6.") {
-            early_wrappers::target(vm, ty, name, arity)
+        if managed_gui && imgui::legacy::has_body(vm, ty, name, arity, is_static) {
+            continue;
+        }
+        if release == 1
+            && let Some(relays) = early_wrappers::relays(vm, ty, name, arity, is_static)
+        {
+            for relay in relays {
+                let f = f.clone();
+                let out = relay.out.clone();
+                register(vm, engine, ty, &relay.name, relay.arity, true, move |e, vm, a| match &out {
+                    Some(ty) => early_wrappers::call_with_out(vm, ty, a, |vm, a| f(e, vm, a)),
+                    None => f(e, vm, a),
+                });
+            }
+            continue;
+        }
+        if release >= 2023 {
+            // Handlers registered here take managed arguments. Where a
+            // generated method converts them to pointers, only that method
+            // is bound: its InternalCall has another convention.
+            if generated_wrappers::plan(vm, engine, ty, name, arity, is_static, f.clone()).unwrap_or(false)
+                && name.ends_with("_Injected")
+            {
+                generated_wrappers::remember(engine, ty, name, arity, is_static, f.clone());
+                continue;
+            }
+            if release >= 6000 && generated_wrappers::extended_icall(vm, engine, ty, name, arity, is_static) {
+                let f = f.clone();
+                register(vm, engine, ty, name, arity + 1, is_static, move |e, vm, a| f(e, vm, &a[..a.len() - 1]));
+            }
+            register(vm, engine, ty, name, arity, is_static, f.clone());
         } else {
-            None
-        };
-        let target = relay.as_deref().unwrap_or(name);
-        let label = format!("{ty}::{target}");
-        let e = engine.clone();
-        let f = f.clone();
-        vm.bind_named(ty, target, arity, is_static, move |vm, a| {
-            f(&e, vm, a).map_err(|err| match err {
-                crysirror_dotnet::clr::Error::InvalidProgram(m) => {
-                    crysirror_dotnet::clr::Error::InvalidProgram(format!("{m} (in native {label})"))
-                }
-                crysirror_dotnet::clr::Error::Host(m) if !m.contains(" (in native ") => {
-                    crysirror_dotnet::clr::Error::Host(format!("{m} (in native {label})"))
-                }
-                crysirror_dotnet::clr::Error::Managed { type_name, message, stack_trace }
-                    if stack_trace.is_empty() && type_name.starts_with("UnityEngine.") => {
-                    match e.managed_type(vm, &type_name).and_then(|ty| vm.guest_exception(&ty, &message)) {
-                        Ok(exception) => exception,
-                        Err(error) => error,
-                    }
-                }
-                other => other,
-            })
+            register(vm, engine, ty, name, arity, is_static, f.clone());
+            bind_forms(vm, engine, ty, name, arity, is_static, &f);
+        }
+    }
+}
+
+/// The engine assembly of a release older than `limit`.
+pub(crate) fn framework_before(vm: &Runtime, engine: &Shared, limit: u32) -> Option<usize> {
+    let release = generated_wrappers::release(&engine.unity_version);
+    (1..limit).contains(&release).then_some(())?;
+    vm.assemblies().find(|(_, a)| a.name == "UnityEngine").map(|(id, _)| id)
+}
+
+/// Public signatures of `name` which reach native code directly: an
+/// InternalCall, or the verified 1.x relay to one.
+pub(crate) fn native_entries(
+    vm: &Runtime,
+    module: usize,
+    owner: &str,
+    name: &str,
+    arity: usize,
+) -> Vec<crysirror_dotnet::clr::metadata::MethodSig> {
+    let Ok(asm) = vm.assembly(module) else { return Vec::new() };
+    let Ok(def) = vm.find_type(module, owner).and_then(|t| asm.type_def(t.token)) else { return Vec::new() };
+    def.methods
+        .iter()
+        .filter_map(|t| asm.method(*t).ok())
+        .filter(|m| m.name == name && m.signature.params.len() == arity && m.signature.generic_arity == 0)
+        .filter(|m| m.body.is_none() && m.impl_flags & 0x1003 == 0x1000 || early_wrappers::callee(asm, m).is_some())
+        .map(|m| m.signature.clone())
+        .collect()
+}
+
+/// The single framework assembly of releases before module splitting.
+pub(crate) fn engine_module(vm: &Runtime) -> usize {
+    vm.assemblies().find(|(_, a)| a.name == "UnityEngine").map_or(usize::MAX, |(id, _)| id)
+}
+
+pub(crate) fn native_entry(
+    vm: &Runtime,
+    module: usize,
+    owner: &str,
+    name: &str,
+    arity: usize,
+) -> Option<crysirror_dotnet::clr::metadata::MethodSig> {
+    let mut found = native_entries(vm, module, owner, name, arity);
+    if found.len() == 1 { found.pop() } else { None }
+}
+
+/// Register for calls which omit the last operands a later release added.
+/// `defaults` are the values that later release passes for the old behavior.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn on_defaulted(
+    vm: &mut Runtime,
+    engine: &Shared,
+    ty: &str,
+    names: &[&str],
+    arity: usize,
+    is_static: bool,
+    defaults: &'static [i32],
+    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static,
+) {
+    on(vm, engine, ty, names, arity, is_static, f.clone());
+    if generated_wrappers::release(&engine.unity_version) < 2017 {
+        on(vm, engine, ty, names, arity - defaults.len(), is_static, move |e, vm, a| {
+            let mut all = a.to_vec();
+            all.extend(defaults.iter().map(|v| Value::I32(*v)));
+            f(e, vm, &all)
         });
     }
 }
+
+fn bind_forms(
+    vm: &mut Runtime,
+    engine: &Shared,
+    ty: &str,
+    name: &str,
+    arity: usize,
+    is_static: bool,
+    f: &(impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static),
+) {
+    for form in native_forms::forms(vm, engine, ty, name, arity, is_static).unwrap_or_default() {
+        if vm.has_any_binding(ty, &form.name, form.arity, form.is_static) {
+            continue;
+        }
+        let f = f.clone();
+        let shape = form.shape;
+        register(vm, engine, ty, &form.name, form.arity, form.is_static, move |e, vm, a| {
+            native_forms::call(vm, &shape, a, |vm, a| f(e, vm, a))
+        });
+    }
+}
+
+fn register(
+    vm: &mut Runtime,
+    engine: &Shared,
+    ty: &str,
+    name: &str,
+    arity: usize,
+    is_static: bool,
+    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + 'static,
+) {
+    let label = format!("{ty}::{name}");
+    let e = engine.clone();
+    vm.bind_named(ty, name, arity, is_static, move |vm, a| f(&e, vm, a).map_err(|err| native_error(&e, vm, &label, err)));
+}
+
+/// Name the native call in a host error and raise Unity's own exceptions
+/// as instances of their managed types.
+fn native_error(e: &Engine, vm: &mut Runtime, label: &str, err: crysirror_dotnet::clr::Error) -> crysirror_dotnet::clr::Error {
+    use crysirror_dotnet::clr::Error;
+    match err {
+        Error::InvalidProgram(m) => Error::InvalidProgram(format!("{m} (in native {label})")),
+        Error::Unsupported(m) if !m.contains(" (in native ") && !m.contains("\n  at ") => Error::Unsupported(format!("{m} (in native {label})")),
+        Error::Host(m) if !m.contains(" (in native ") => Error::Host(format!("{m} (in native {label})")),
+        Error::Managed { type_name, message, stack_trace }
+            if stack_trace.is_empty() && type_name.starts_with("UnityEngine.") =>
+        {
+            match e.managed_type(vm, &type_name).and_then(|ty| vm.guest_exception(&ty, &message)) {
+                Ok(exception) => exception,
+                Err(error) => error,
+            }
+        }
+        other => other,
+    }
+}
+
+pub(crate) use physics::body::joints::is_joint;
 
 pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     let binding_spans = binding_spans::install(vm, engine);
@@ -246,6 +430,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     dsp::install(vm, engine);
     devices::install(vm, engine);
     readback::install(vm, engine);
+    tasks::install(vm, engine);
     sh::install(vm, engine);
     light_probes::install(vm, engine);
     shader_variants::install(vm, engine);
@@ -256,7 +441,24 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     sprite_data::install(vm, engine);
     sprite_shape::install(vm, engine);
     // Constant-returning player internals no subsystem bound.
+    release2020::install(vm, engine);
+    release2022::install(vm, engine);
+    leaves2022::install(vm, engine);
+    release2023::install(vm, engine);
+    entity_ids::install(vm, engine);
+    rational_time::install(vm, engine);
+    unity6::install(vm, engine);
+    renamed6000::install(vm, engine);
+    late_misc::install(vm, engine);
+    shader_keywords::install(vm, engine);
+    modern_calls::install(vm, engine);
+    transform_handle::install(vm, engine);
+    late6000::install(vm, engine);
+    historical_names::install(vm, engine);
+    historical_calls::install(vm, engine);
     player_stubs::install(vm, engine);
     // Last: only accessors no subsystem bound.
     auto::install(vm, engine);
+    late2022::install(vm, engine);
+    generated_wrappers::finish(vm, engine);
 }

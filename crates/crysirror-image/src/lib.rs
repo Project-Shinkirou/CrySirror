@@ -6,22 +6,31 @@ pub mod canvas2d;
 pub mod css_color;
 pub mod gradient_noise;
 pub mod clip_triangle;
+pub mod density;
+pub mod gpu_raster;
+pub mod mesh2d;
 pub mod mip_sampler;
+pub mod texture_batch;
 pub mod label_image;
 pub mod matte_span;
 pub mod lens;
 pub mod radial_phase;
 pub mod rotational_blur;
 pub mod scanline_wave;
+pub mod scanline_transition;
 pub mod row_shift;
 pub mod streak_field;
 pub mod tile_compose;
 pub mod png_rows;
 pub mod palette_decode;
 pub mod pna;
+#[cfg(all(feature="rusqlite",not(target_arch="wasm32")))]
+pub mod clip;
 pub mod psd;
+mod layer_blend;
 pub mod pvr;
 pub mod nine_slice;
+pub mod ymv;
 use anyhow::{Result, ensure};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 mod exhibit_gyu;
@@ -43,6 +52,10 @@ pub mod wipe_mask;
 pub use png::{encode_png_uncompressed, png_uncompressed_len};
 pub mod alpha_clip;
 pub mod layer_ex;
+pub mod area_average;
+pub mod area_resample;
+pub mod exposure;
+pub mod layer_save;
 pub mod resample_byte256;
 pub mod resample_byte255;
 /// Longest decoded image edge. Original sprite sheets exceed 8192 (Little
@@ -429,6 +442,27 @@ pub fn encode_png_channels(surface: &ImageSurface, channels: PngChannels) -> Res
 mod exr;
 pub use exr::encode_exr;
 
+/// Encode a single GIF frame, quantizing RGBA to a GIF palette.
+pub fn encode_gif(surface: &ImageSurface) -> Result<Vec<u8>> {
+    surface.validate()?;
+    let mut out = Vec::new();
+    image::codecs::gif::GifEncoder::new(&mut out).encode(
+        &surface.rgba, surface.width, surface.height, image::ColorType::Rgba8,
+    )?;
+    Ok(out)
+}
+
+/// Single-page RGBA TIFF.
+pub fn encode_tiff(surface: &ImageSurface) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    surface.validate()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::tiff::TiffEncoder::new(&mut out).write_image(
+        &surface.rgba, surface.width, surface.height, image::ColorType::Rgba8,
+    )?;
+    Ok(out.into_inner())
+}
+
 /// Uncompressed 32-bit TGA of an RGBA surface.
 pub fn encode_tga(surface: &ImageSurface) -> Result<Vec<u8>> {
     use image::ImageEncoder;
@@ -473,6 +507,8 @@ pub mod reallive_wipe;
 pub mod cbg;
 
 pub mod vector_geometry;
+pub mod hatch;
+pub mod agg_svg;
 
 /// Engine image backing types. Native adapters share the established image
 /// library rather than retaining a private implementation of pixel storage.
@@ -494,6 +530,8 @@ pub mod row_color;
 pub mod shift_rows;
 pub mod masked_add;
 pub mod rect_resample;
+pub mod bitmap_filter;
+pub mod gif_animation;
 pub mod shape_mask;
 pub mod triangular_blur;
 
@@ -504,6 +542,7 @@ pub mod progress_curve;
 pub mod masked_pair;
 
 pub mod bmp_encode;
+pub mod raster_save;
 pub mod wcg_encode;
 pub mod cel_convert;
 pub mod paged;
@@ -554,6 +593,7 @@ pub mod particle;
 
 pub mod alpha_stamps;
 pub mod packed_stamps;
+pub mod path_mesh;
 pub mod row_strip;
 
 pub mod alpha_mask;
@@ -590,3 +630,52 @@ pub mod fragment_grid;
 pub mod floating_polygon_fragments;
 pub mod overlap_resample;
 pub mod keyed_over;
+pub mod packed_lanes;
+pub mod byte_mask_patterns;
+
+pub use webp_lossy::Config as WebpLossyOptions;
+
+/// Encode a VP8 keyframe and optional alpha plane from straight RGBA8.
+/// The caller owns the encoding task and its source generation.
+pub fn encode_webp_lossy(width: u32, height: u32, rgba: &[u8], options: WebpLossyOptions) -> Result<Vec<u8>> {
+    ensure!(rgba_len(width, height)? == rgba.len(), "WebP RGBA length mismatch");
+    ensure!(rgba.len() <= 64 << 20, "WebP encoding surface limit");
+    Ok(webp_lossy::Encoder::new(options).encode_rgba(width, height, rgba)?)
+}
+
+#[cfg(test)]
+#[test]
+fn lossy_webp_retains_alpha_on_odd_edges() -> Result<()> {
+    let rgba: Vec<u8> = (0..15u8).flat_map(|i| [44, 77, 99, i * 18]).collect();
+    let config = WebpLossyOptions::new(81.);
+    let data = encode_webp_lossy(3, 5, &rgba, config)?;
+    let decoded = image::load_from_memory_with_format(&data, image::ImageFormat::WebP)?.to_rgba8();
+    assert_eq!(decoded.dimensions(), (3, 5));
+    assert!(decoded.pixels().map(|p| p[3]).eq(rgba.iter().skip(3).step_by(4).copied()));
+    assert!(encode_webp_lossy(3, 6, &rgba, config).is_err());
+    Ok(())
+}
+
+/// Lossless WebP of an RGBA surface.
+pub fn encode_webp_lossless(surface: &ImageSurface) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    surface.validate()?;
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&surface.rgba, surface.width, surface.height, image::ColorType::Rgba8)?;
+    Ok(out)
+}
+
+/// PNG with a zlib-style compression level 0–9 (0 store, 9 best).
+pub fn encode_png_level(surface: &ImageSurface, level: u8) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    surface.validate()?;
+    let compression = match level {
+        0..=2 => CompressionType::Fast,
+        3..=6 => CompressionType::Default,
+        _ => CompressionType::Best,
+    };
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive).write_image(&surface.rgba, surface.width, surface.height, image::ColorType::Rgba8)?;
+    Ok(out)
+}

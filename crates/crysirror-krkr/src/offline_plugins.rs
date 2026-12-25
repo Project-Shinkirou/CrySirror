@@ -55,6 +55,13 @@ pub(crate) fn install_dmmcloud(rt: &mut Rt) {
     rt.set_global_member("DMMCloud", Variant::Object(class));
 }
 
+#[derive(Default)]
+pub(crate) struct SteamStartup {
+    pub app_id: Option<u32>,
+    selected: bool,
+    initialized: bool,
+}
+
 pub(crate) fn install_steam(rt: &mut Rt) {
     if rt.global_member("Steam").object_handle().is_some() {
         return;
@@ -88,6 +95,19 @@ pub(crate) fn install_steam(rt: &mut Rt) {
     for (name, min, f) in methods {
         rt.register_object_native_with_arg_count(class, *name, NativeArgCount::AtLeast(*min), *f);
     }
+    rt.register_object_native_with_arg_count(
+        class, "restartAppIfNecessary", NativeArgCount::AtLeast(1), |rt: &mut Rt, _, args: Vec<Variant>| {
+            let requested = u32::try_from(args[0].to_integer()?).ok();
+            let startup = &mut rt.host_mut().steam_startup;
+            startup.selected = requested.is_some_and(|id| id != 0 && Some(id) == startup.app_id);
+            Ok(Variant::Integer(0))
+        },
+    );
+    rt.register_object_native(class, "initializeSteamAPI", |rt: &mut Rt, _, _| {
+        let startup = &mut rt.host_mut().steam_startup;
+        startup.initialized |= startup.selected;
+        Ok(Variant::Integer(startup.initialized.into()))
+    });
     rt.register_object_native_with_arg_count(class, "getAchievement", NativeArgCount::AtLeast(1),
         record(&[("ach", true), ("name", true), ("desc", true), ("achieved", false), ("unlockTime", false)]));
     rt.register_object_native_with_arg_count(class, "getCloudQuota", NativeArgCount::AtLeast(0),
@@ -97,7 +117,10 @@ pub(crate) fn install_steam(rt: &mut Rt) {
     rt.register_object_native(class, "getLanguage", |rt: &mut Rt, _, _| {
         Ok(Variant::String(steam_language(&crate::system_plugins::user_locale(rt).0).into()))
     });
-    for name in ["initialized", "achievementsCount", "cloudFileCount"] {
+    rt.register_object_native_property(class, "initialized",
+        |rt: &mut Rt, _| Ok(Variant::Integer(rt.host().steam_startup.initialized.into())),
+        |_, _, _| Err(TjsError::runtime("Steam.initialized is read-only")));
+    for name in ["achievementsCount", "cloudFileCount"] {
         rt.register_object_native_property(class, name, |_, _| Ok(Variant::Integer(0)), move |_, _, _| {
             Err(TjsError::runtime(format!("Steam.{name} is read-only")))
         });
@@ -146,7 +169,7 @@ fn steam_language(locale: &str) -> &'static str {
     }
 }
 
-/// `DrawDeviceD2D` / `DualDrawDevice_2` / `DualDrawDevice_Z`.
+/// Native plug-in classes backed by the retained-layer presentation device.
 pub(crate) fn install_draw_device(rt: &mut Rt, class_name: &'static str) {
     if rt.global_member(class_name).object_handle().is_some() {
         return;
@@ -173,7 +196,7 @@ mod tests {
     }
 }
 
-/// win32ole.dll `WIN32OLE` / `ActiveX` (krkr2 trunk `win32ole/main.cpp`). There is no COM: every object behaves
+/// win32ole.dll `WIN32OLE` / `ActiveX` (krkr2 trunk `win32ole/main.cpp`). Unmapped ProgIDs behave
 /// as on a Windows installation where the ProgID/CLSID cannot be created —
 /// construction succeeds and logs, `invoke`/`set`/`get` fail with
 /// `Unknown failure : FFFFFFFF`, `missing` declines (ordinary member
@@ -206,6 +229,7 @@ pub(crate) fn install_win32ole(rt: &mut Rt) {
                     rt.set_object_member(h, &format!("__ole_{field}"), Variant::Integer(value));
                 }
             }
+            if !activex && crate::ole::bind(rt, h, &name)? { return Ok(Variant::Object(h)); }
             let step = if activex {
                 "CreateControl failed"
             } else if name.starts_with('{') {
@@ -303,21 +327,53 @@ fn ole_members(rt: &mut Rt, h: ObjectHandle, activex: bool) {
     );
 }
 
-/// gamepad.dll (`GamepadPort`): XInput controller ports. The engine exposes
-/// no controller devices, so a port enumerates none: `count` is 0,
-/// `getController` answers null and `update` has nothing to poll, as on a
-/// machine with no pad connected. Member names from the shipped DLL's
-/// registration strings (game-kr `plugin/gamepad.dll`).
+/// gamepad.dll port methods from the shipped DLL registration strings.
+/// Controller contents use CrySirror's normalized source fields. The
+/// proprietary controller class and per-device output are not mapped.
 pub(crate) fn install_gamepad(rt: &mut Rt) {
     if rt.global_member("GamepadPort").object_handle().is_some() {
         return;
     }
+    fn refresh(rt: &mut Rt, port: ObjectHandle) {
+        let samples: Vec<_> = rt.host().controllers.iter().take(4).cloned().collect();
+        let mut devices = Vec::with_capacity(samples.len());
+        for sample in samples {
+            let pad = rt.alloc_dictionary_object();
+            rt.set_object_member(pad, "id", Variant::Integer(i64::from(sample.id)));
+            for (key, values) in [("buttons", sample.buttons.as_slice()), ("axes", sample.axes.as_slice())] {
+                let data = rt.alloc_array_object(values.iter().map(|v| Variant::Real(f64::from(*v))).collect());
+                rt.set_object_member(pad, key, Variant::Object(data));
+            }
+            devices.push(Variant::Object(pad));
+        }
+        let list = rt.alloc_array_object(devices);
+        rt.set_object_member(port, "__pads", Variant::Object(list));
+    }
+    fn devices(rt: &Rt, t: Option<ObjectHandle>) -> Result<&[Variant]> {
+        let port = crate::natives::this_of(rt, t, "GamepadPort")?;
+        Ok(rt.object_member(port, "__pads").object_handle()
+            .and_then(|list| rt.array_elements(list)).unwrap_or_default())
+    }
     fn members(rt: &mut Rt, h: ObjectHandle) {
         for name in ["initialize", "update", "finalize"] {
-            rt.register_object_native(h, name, |_: &mut Rt, _, _| Ok(Variant::Void));
+            rt.register_object_native(h, name, move |rt: &mut Rt, t, _| {
+                let port = crate::natives::this_of(rt, t, "GamepadPort")?;
+                if name == "finalize" {
+                    rt.delete_object_member(port, "__pads");
+                } else {
+                    refresh(rt, port);
+                }
+                Ok(Variant::Void)
+            });
         }
-        rt.register_object_native(h, "getController", |_: &mut Rt, _, _| Ok(Variant::Null));
-        rt.set_object_member(h, "count", Variant::Integer(0));
+        rt.register_object_native(h, "getController", |rt: &mut Rt, t, a: Vec<Variant>| {
+            let index = a.first().ok_or_else(TjsError::bad_param_count)?.to_integer()?;
+            Ok(usize::try_from(index).ok().and_then(|i| devices(rt,t).ok()?.get(i).cloned()).unwrap_or(Variant::Null))
+        });
+        rt.register_object_native_property(h, "count", |rt,t| {
+            Ok(Variant::Integer(devices(rt,t)?.len() as i64))
+        }, crate::natives::read_only);
+        refresh(rt,h);
     }
     let class = rt.alloc_native_constructor(|rt: &mut Rt, this: Option<ObjectHandle>, _| {
         let instance = bound_instance(rt, this, "GamepadPort");

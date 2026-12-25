@@ -100,9 +100,9 @@
 //! * **host metrics** — `System.getSystemMetrics` for every metric the engine
 //!   does not publish, and `System.getDoubleClickTime`;
 //! * **a window message channel** — the `on*` extended events
-//!   (`WINDOW_EX_EVENTS` below), `Window.setMessageHook`'s hooks and
+//!   (`WINDOW_EX_EVENTS` below), `non-client events and
 //!   `Pad.registerExEvent`'s `onClose`;
-//! * **Win32 menu backing** — `MenuItem.popupEx`, and the menu-bar update the
+//! * **Win32 menu backing** — the menu-bar update the
 //!   `MenuItem` icon properties perform after storing their value;
 //! * **a `Pad` class** (krkr2 `src/core/utils/PadIntf.cpp`) and a
 //!   `Debug.console` object (console.dll): `NCB_ATTACH_CLASS_WITH_HOOK`
@@ -149,7 +149,7 @@
 //! * **message channel** — a `pub fn push_window_event(&mut self,
 //!   WindowEvent) -> Result<()>` the shell calls from its window-event loop,
 //!   dispatching the names tabulated in [`WINDOW_EX_EVENTS`] and reaching
-//!   `setMessageHook`'s bit hooks.
+//!   `setMessageHook` for messages beyond input, activation and close.
 //! * **`Pad` class** — a `Pad` native class in `native/classes.rs` (krkr2
 //!   `src/core/utils/PadIntf.cpp`), installed through `install_native_class`
 //!   (`classes.rs:43`); `install_pad_ex` above attaches `registerExEvent` as
@@ -863,7 +863,7 @@ fn rect_object(runtime: &mut Runtime<KrkrHost>, x: i64, y: i64, w: i64, h: i64) 
 /// Reads one of `Window`'s own numeric members (`left`, `top`, `width`,
 /// `innerWidth`, …) through the dispatch path, so the engine's native
 /// properties answer like they do for script.
-fn window_number(runtime: &mut Runtime<KrkrHost>, window: ObjectHandle, name: &str) -> i64 {
+pub(crate) fn window_number(runtime: &mut Runtime<KrkrHost>, window: ObjectHandle, name: &str) -> i64 {
     runtime
         .resolve_object_member(window, name)
         .ok()
@@ -928,6 +928,41 @@ fn state_flag(runtime: &Runtime<KrkrHost>, this_obj: Option<ObjectHandle>, name:
 /// `DWORD bitHooks[0x0400 / 32]` (`main.cpp:818`): one bit per message number,
 /// stored as a 32-element integer array.
 const MESSAGE_HOOK_WORDS: usize = 0x0400 / 32;
+
+/// WindowEx::WindowProc, main.cpp:490. Native callback arguments are signed
+/// 32-bit values and the result must be known before the normal event runs.
+pub(crate) fn dispatch_message(
+    rt: &mut Runtime<KrkrHost>,
+    window: ObjectHandle,
+    message: i64,
+    wparam: i64,
+    lparam: i64,
+) -> anyhow::Result<bool> {
+    if !rt.object_valid(window) {
+        return Ok(false);
+    }
+    let Some(h) = state_value(rt, Some(window), "messageHooks").object_handle() else {
+        return Ok(false);
+    };
+    let word = rt
+        .array_elements(h)
+        .and_then(|words| words.get((message >> 5) as usize))
+        .and_then(|v| v.to_integer().ok())
+        .unwrap_or(0);
+    const CALLBACK: &str = "onWindowsMessageHook";
+    if word & (1 << (message & 31)) == 0 || !member_in_class_chain(rt, window, CALLBACK) {
+        return Ok(false);
+    }
+    let args = [message, wparam, lparam, 0].map(|n| Variant::Integer(n as i32 as i64));
+    let old = rt.host().can_suspend;
+    rt.host_mut().can_suspend = false;
+    let answer = rt.call_object_method_during_suspend(window, CALLBACK, args.to_vec());
+    rt.host_mut().can_suspend = old;
+    answer
+        .and_then(|v| v.to_integer())
+        .map(|n| n != 0 || !rt.object_valid(window))
+        .map_err(|e| anyhow::anyhow!("{CALLBACK}: {e}"))
+}
 
 fn message_hook_words(
     runtime: &Runtime<KrkrHost>,
@@ -1535,19 +1570,11 @@ fn menu_item_property_set(
 }
 
 fn menu_item_popup_ex(
-    _runtime: &mut Runtime<KrkrHost>,
-    _this_obj: Option<ObjectHandle>,
-    _args: Vec<Variant>,
+    runtime: &mut Runtime<KrkrHost>,
+    this_obj: Option<ObjectHandle>,
+    args: Vec<Variant>,
 ) -> Result<Variant> {
-    // `popupEx(flags, x, y, window, rect, menulist)` (`main.cpp:1369-1408`)
-    // builds and tracks a Win32 popup, returning the selected MenuItem object.
-    // No host popup was displayed here, so returning void would incorrectly
-    // acknowledge a user cancellation. Menu bars do not supply this synchronous
-    // popup continuation.
-    Err(crate::natives::unsupported(
-        "MenuItem.popupEx",
-        "native synchronous popup continuation",
-    ))
+    crate::menus::popup(runtime, this_obj, args, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1865,8 +1892,8 @@ fn host_metric_value(
         .ok()
 }
 
-fn system_read_env_value(
-    _runtime: &mut Runtime<KrkrHost>,
+pub(crate) fn system_read_env_value(
+    runtime: &mut Runtime<KrkrHost>,
     _this_obj: Option<ObjectHandle>,
     args: Vec<Variant>,
 ) -> Result<Variant> {
@@ -1881,14 +1908,14 @@ fn system_read_env_value(
     if name.is_empty() {
         return Err(TjsError::invalid_param());
     }
-    Ok(match std::env::var_os(name) {
-        Some(value) => Variant::String(value.to_string_lossy().into_owned()),
+    Ok(match crate::system_ex::env_value(runtime.host(), name) {
+        Some(value) => Variant::String(value),
         None => Variant::Void,
     })
 }
 
-fn system_expand_env_string(
-    _runtime: &mut Runtime<KrkrHost>,
+pub(crate) fn system_expand_env_string(
+    runtime: &mut Runtime<KrkrHost>,
     _this_obj: Option<ObjectHandle>,
     args: Vec<Variant>,
 ) -> Result<Variant> {
@@ -1902,10 +1929,16 @@ fn system_expand_env_string(
         Variant::String(value) => value.clone(),
         value => value.to_tjs_string().unwrap_or_default(),
     };
-    Ok(Variant::String(expand_environment_variables(&text)))
+    let host = runtime.host();
+    Ok(Variant::String(expand_environment_variables(&text, |name| {
+        crate::system_ex::env_value(host, name)
+    })))
 }
 
-fn expand_environment_variables(text: &str) -> String {
+pub(crate) fn expand_environment_variables(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('%') {
@@ -1915,10 +1948,10 @@ fn expand_environment_variables(text: &str) -> String {
             // A variable name: `%name%`.
             Some(end) if end > 0 => {
                 let name = &after[..end];
-                match std::env::var(name) {
-                    Ok(value) => result.push_str(&value),
+                match lookup(name) {
+                    Some(value) => result.push_str(&value),
                     // An undefined name keeps its `%…%` spelling.
-                    Err(_) => result.push_str(&rest[start..start + end + 2]),
+                    None => result.push_str(&rest[start..start + end + 2]),
                 }
                 rest = &after[end + 1..];
             }
@@ -2007,7 +2040,7 @@ fn system_clear_graphic_cache(
     Ok(Variant::Void)
 }
 
-fn system_get_about_string(
+pub(crate) fn system_get_about_string(
     runtime: &mut Runtime<KrkrHost>,
     _this_obj: Option<ObjectHandle>,
     _args: Vec<Variant>,

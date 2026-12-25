@@ -173,6 +173,9 @@ pub(crate) enum Destruction607 {
     Unverified,
 }
 
+/// Persistent class id of ArticulationBody.
+pub(crate) const ARTICULATION: i32 = 171741748;
+
 pub(crate) struct World {
     reference: std::sync::OnceLock<reference::Layout>,
     pub objects: HashMap<i32, Obj>,
@@ -180,7 +183,10 @@ pub(crate) struct World {
     resource_instance_ids: HashMap<super::assets::Source, i32>,
     republished_resources: HashMap<i32, i32>,
     marshal_owners: HashMap<isize, i32>,
+    /// Rigidbody and ArticulationBody components.
     pub rigidbodies: BTreeSet<i32>,
+    /// 3D joints and articulation links.
+    pub joints: BTreeSet<i32>,
     pub physics_colliders: BTreeSet<i32>,
     pub(crate) character_motion: HashMap<i32, CharacterMotion>,
     pub(crate) destruction607: HashMap<i32, Destruction607>,
@@ -213,6 +219,7 @@ pub(crate) struct World {
     /// Bumped when objects are added/removed or a script changes owner;
     /// invalidates general object membership queries.
     pub membership: u64,
+    reparented: u64,
     /// Script-only generation. A new texture or mesh cannot affect callback order.
     pub script_generation: u64,
     pub(super) callback_order: std::cell::RefCell<(u64, Vec<i32>)>,
@@ -272,6 +279,7 @@ impl World {
             republished_resources: HashMap::default(),
             marshal_owners: HashMap::default(),
             rigidbodies: Default::default(),
+            joints: Default::default(),
             physics_colliders: Default::default(),
             character_motion: Default::default(),
             destruction607: Default::default(),
@@ -292,6 +300,7 @@ impl World {
             screen: Vec2::new(1280.0, 720.0),
             revision: 1,
             membership: 1,
+            reparented: 0,
             script_generation: 1,
             callback_order: Default::default(),
             derived: Default::default(),
@@ -359,7 +368,8 @@ impl World {
         {
             views.count += 1;
         }
-        if class == 54 { self.rigidbodies.insert(id); }
+        if class == 54 || class == ARTICULATION { self.rigidbodies.insert(id); }
+        if crate::native::bind::is_joint(class) { self.joints.insert(id); }
         if matches!(class,64|65|135|136|143|146|154) {
             self.physics_colliders.insert(id);
             if let Some(ids) = self.query_colliders.get_mut() { ids.push(id); }
@@ -765,6 +775,11 @@ impl World {
     }
 
     /// Reparent, keeping world placement when requested.
+    /// Changes when objects are created, destroyed or moved to a parent.
+    pub fn hierarchy_revision(&self) -> (u64, u64) {
+        (self.membership, self.reparented)
+    }
+
     pub fn set_parent(&mut self, tr: i32, parent: Option<i32>, world_stays: bool) -> R<()> {
         if parent == self.tr(tr)?.parent {
             return Ok(());
@@ -787,6 +802,7 @@ impl World {
         } else {
             (None, None, None)
         };
+        self.reparented += 1;
         let go = self.tr(tr)?.go;
         match self.tr(tr)?.parent {
             Some(old) => self.tr_mut(old)?.children.retain(|&c| c != tr),
@@ -1003,6 +1019,7 @@ impl World {
         }
         self.pending_starts.remove(&id);
         self.rigidbodies.remove(&id);
+        self.joints.remove(&id);
         self.character_motion.remove(&id);
         self.destruction607.remove(&id);
         if self.physics_colliders.remove(&id) { self.query_colliders.take(); }

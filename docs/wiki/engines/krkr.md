@@ -6,9 +6,47 @@
 
 | Game or project | Status and evidence | What the test reached |
 | --- | --- | --- |
-| [AMBITIOUS MISSION](https://vndb.org/v33036) | [Story](../../validation/krkr-startup-confirm-rect.md) | The Windows PC release passed the first story click and rendered a scene. |
-| [AMBITIOUS MISSION After Episode 1 Kaguya & Atena](https://vndb.org/v42712) | [Story](../../validation/krkr-startup-confirm-rect.md) | The first story click rendered a scene on Windows with Vulkan. |
-| [AMBITIOUS MISSION After Episode 2 Yae & Nijimu & Charl](https://vndb.org/v46789) | [Story](../../validation/krkr-startup-confirm-rect.md) | The second episode also passed the first story click on Windows. |
+| [AMBITIOUS MISSION](https://vndb.org/v33036) | Story | The Windows PC release passed the first story click and rendered a scene. |
+| [AMBITIOUS MISSION After Episode 1 Kaguya & Atena](https://vndb.org/v42712) | Story | The first story click rendered a scene on Windows with Vulkan. |
+| [AMBITIOUS MISSION After Episode 2 Yae & Nijimu & Charl](https://vndb.org/v46789) | Story | The second episode also passed the first story click on Windows. |
+
+Known gaps: full libwebp tuning controls; SWF playback on hosts without the Flash feature; gameswf `drawSWF` scales the
+stage-sized frame instead of rendering vectors at the layer size; scroll and zoom-fade subtree
+transitions on the Vita and Switch shader packages; cross-motion Join, outline rendering, queued fades,
+independently timed child-clip actions and physics state in the script save dictionary of motionplayer.dll (no
+original source or SDK documents them; physics integrators snapshot for host saves only); layerExDraw metafile recording. Intersecting asymmetric pen bands
+and custom caps can differ at cusps. Decorative hatch tiles, synthetic font
+styles and line breaks can differ from the native rasterizer.
+
+The [plug-in contract](../../KIRIKIRI.md#plug-in-compatibility) lists the
+supported members. AVI playback uses the [shared video reader](../../../crates/crysirror-video/README.md#riffavi).
+Scalable MPEG-4 layers are unavailable.
+[Recording](../../../crates/crysirror-video/README.md#recording) uses built-in DIB, MJPEG and
+WMV3 codecs. WMV3 motion search uses exact even-pixel matches. Subpixel estimation and system codec configuration remain unavailable. The original
+videoEncoder exposes video samples only and layerExAVI queues a single WAV buffer. Other limitations include
+late publication of live DSP ramps, PSD smart objects, bevels, pattern effects, non-CUBE lookup tables and version 3 photo filters,
+JS debugger, Squirrel VM snapshots and live TJS callbacks, XML DOM mutation and full XPath, additional OLE classes,
+Steam and DMM online services, non-client window hooks, arbitrary dialog templates,
+system menu bitmaps and growth of the PE resource section.
+
+Wamsoft graphics plug-ins use offscreen captures. `krkrgles` evaluates its
+GL blend, effect, mask and stencil passes on the CPU with the plug-in's shader
+arithmetic; it exposes no GL entry points (`GLGetProcAddress`), and a capture
+callback cannot read a Layer whose image is still being prepared. The Kirikiri Z
+GPU-mode `Canvas` classes draw on the host's GPU program device, script GLSL programs included.
+Hosts without one (the console player) use a CPU reference device that runs only the kzgpu built-in
+programs, and script GLSL draws fail there. `Canvas.drawText` with styled or mapped bitmap fonts, Texture
+mipmap levels off the halving chain, `VertexBuffer.lock`, argument write-back (`Matrix32.transform`, `Matrix44.mulVector`, `Matrix44.project`) and
+`Window.GPUDrawDevice` are unavailable. Puppet secondary motion (Live2D, E-mote, LivLiv) runs on the shared
+[puppet physics crate](../../../crates/crysirror-puppet-physics/README.md). `krkrlive2d` lacks proprietary driver packages. `krkrlivliv` runs the full LivLiv character; its text watermark is drawn
+through `Window.mainWindow` and a Layer, so a game without a main window cannot load such a package. `krkreffekseer` lacks custom materials, distortion,
+lighting, scene depth sampling and sound. `krkrthreepp` has primitive meshes
+and direct lighting without VRM, skinning or environment maps.
+Read-only `Sqlite` databases load whole through storage, up to 16 MiB, instead of being paged by a VFS.
+`krkr_richtext` draws no colour (bitmap/COLR) glyphs and has no locale-specific
+fallback or line breaking.
+`clipfile` requires SQLite and supports 256×256 RGBA tile writes and leaf deletion.
+Filters are limited to brightness, tone curves, hue, invert and threshold.
 
 <!-- vndb:begin -->
 
@@ -40,6 +78,3 @@ At least one release uses the listed engine. **Unverified** means this page has 
 - [Technical reference](../../native-api/krkr.md)
 - [Implementation](../../../crates/crysirror-krkr/src)
 
-## Validation
-
-- [krkr startup confirm rect](../../validation/krkr-startup-confirm-rect.md)

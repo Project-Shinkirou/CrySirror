@@ -257,28 +257,26 @@ impl Runtime {
                     .checked_mul(2)
                     .ok_or_else(|| invalid("string offset overflow"))?,
             )?,
-            ManagedByRef::MemoryView {
-                owner, byte_offset, ..
-            } => add_pointer_offset(
+            ManagedByRef::MemoryView(view) => { let MemoryView { owner, byte_offset, .. } = &**view; add_pointer_offset(
                 self.pin_address_owner(*owner, frame, explicit)?,
                 *byte_offset,
-            )?,
+            )? },
             ManagedByRef::Boxed(object) => self.pin_address_owner(*object, frame, explicit)?,
-            ManagedByRef::Reinterpreted {
-                base, byte_offset, ..
-            } => {
+            ManagedByRef::Reinterpreted(view) => { let Reinterpreted { base, byte_offset, .. } = &**view;
                 let (pointer, resource) = self.byref_to_native_in_frame(base, frame, explicit)?;
                 (pointer.wrapping_add_signed(*byte_offset), resource)
             }
-            ManagedByRef::StructField { parent, field } => {
-                let element = self.address_element_type(parent)?;
+            ManagedByRef::StructField { parent, field }
+                if let element = self.address_element_type(parent)?
+                    && self.has_byte_layout(&element)? =>
+            {
                 let layout = self.reference_free_value_layout(&element)?;
                 let NativeValueKind::Fields(fields) = &layout.kind else {
                     return Err(invalid("native struct field parent"));
                 };
                 let offset = fields
                     .iter()
-                    .find(|(candidate, ..)| candidate == field)
+                    .find(|(candidate, ..)| *candidate == **field)
                     .map(|(_, offset, _)| *offset)
                     .ok_or_else(|| invalid("native struct field offset"))?;
                 add_pointer_offset(
@@ -520,7 +518,7 @@ impl Runtime {
                 self.frames.iter().any(|candidate| candidate.id == *frame)
             }
             ManagedByRef::StructField { parent, .. } => self.native_mirror_current_context(parent),
-            ManagedByRef::Reinterpreted { base, .. } => self.native_mirror_current_context(base),
+            ManagedByRef::Reinterpreted(view) => { let Reinterpreted { base, .. } = &**view; self.native_mirror_current_context(base) },
             _ => true,
         }
     }
@@ -546,6 +544,9 @@ impl Runtime {
     }
 
     pub(crate) fn release_native_frame(&mut self, frame: u64) -> Result<()> {
+        if self.native_memory.frames_own_nothing() {
+            return Ok(());
+        }
         for pin in &mut self.native_memory.frame_pins {
             if pin.frame == frame {
                 pin.frame_owned = false;

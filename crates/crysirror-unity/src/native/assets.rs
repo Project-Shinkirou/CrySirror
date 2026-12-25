@@ -97,6 +97,7 @@ pub(crate) struct Files {
     pub(super) sources: Arc<sources::Sources>,
     data_dir: String,
     historical_main_data: Option<String>,
+    pub(super) script_aliases: HashMap<String,String>,
     stock_mesh_writer: Option<crate::player::legacy5::StockMeshProfile>,
     pub files: Vec<LoadedFile>,
     pub(super) unavailable_after_patch: std::collections::HashSet<Source>,
@@ -106,6 +107,8 @@ pub(crate) struct Files {
     scene_instances: HashMap<usize, Vec<usize>>,
     type_trees: TypeTrees,
     shader_catalog: Option<(usize, HashMap<String, crate::PPtr>)>,
+    /// Objects that animation clips assign to properties.
+    pub animated: super::bind::animation::ObjectTable,
 }
 
 pub(crate) fn key(name: &str) -> String {
@@ -135,6 +138,7 @@ impl Files {
             sources: Arc::new(sources::Sources::new(storage)),
             data_dir: data_dir.to_owned(),
             historical_main_data: None,
+            script_aliases: HashMap::new(),
             stock_mesh_writer: None,
             files: Vec::new(),
             unavailable_after_patch: std::collections::HashSet::new(),
@@ -143,6 +147,7 @@ impl Files {
             scene_instances: HashMap::new(),
             type_trees: TypeTrees::default(),
             shader_catalog: None,
+            animated: Default::default(),
             registry,
         }
     }
@@ -194,6 +199,13 @@ impl Files {
         Ok(self.shader_catalog.as_ref().and_then(|(file, entries)| entries.get(name).map(|p| (*file, *p))))
     }
 
+    /// No player behind these files: every built-in lookup finds nothing.
+    #[cfg(test)]
+    pub(crate) fn without_player(&mut self) {
+        self.data_dir = "Data".to_owned();
+        self.shader_catalog = Some((0, HashMap::new()));
+    }
+
     fn data_path(&self, name: &str) -> Result<VfsPath> {
         Ok(VfsPath::new(Mount::Asset, &format!("{}/{}", self.data_dir, name))?)
     }
@@ -217,7 +229,12 @@ impl Files {
             "resources/unity_builtin_extra" => "Resources/unity_builtin_extra".to_owned(),
             other => other.to_owned(),
         };
-        let path = self.data_path(&relative)?;
+        let path = if k == "library/unity default resources"
+            && self.historical_main_data.as_deref().is_some_and(|v| v.starts_with("1.") || v.starts_with("2."))
+            && let Some(contents) = self.data_dir.strip_suffix("/Data")
+        {
+            VfsPath::new(Mount::Asset, &format!("{contents}/{relative}"))?
+        } else { self.data_path(&relative)? };
         let source = self.reader(&path)?;
         let file = SerializedFile::open(source).with_context(|| format!("Unity file {name}"))?;
         if let Some(expected) = &self.historical_main_data
@@ -226,7 +243,8 @@ impl Files {
             }))
         {
             anyhow::ensure!(
-                crate::player::legacy3::matches_main_data(&file, expected)
+                crate::player::legacy12::matches(&file, expected)
+                    || crate::player::legacy3::matches_main_data(&file, expected)
                     || crate::player::legacy5::matches_main_data(&file, expected),
                 "Unity scene release mismatch in {name}"
             );
@@ -475,7 +493,11 @@ impl Files {
         let source = &self.files[src.file];
         let file = &source.file;
         let release = self.historical_main_data.as_deref();
-        let format8 = file.format == 8 && release.is_some_and(legacy3::exact_release);
+        let format8 = file.format == 8 && release.is_some_and(|v| {
+            legacy3::exact_release(v)
+                || (matches!(v, legacy3::UNITY_32 | legacy3::UNITY_33)
+                    && source.bundle.is_none() && source.is_original_builtin_mesh(v))
+        });
         let layout = if self.original_stock_mesh5(src) {
             Some(HistoricalMeshLayout::Unity5)
         } else if self.original_stock_mesh35(src) {
@@ -603,7 +625,11 @@ impl Files {
                     && !f.file.big_endian
                     && f.file.unity_version == "3.5.3f3"
                     && info.class_id == crate::class_id::MONO_SCRIPT)
-                || (info.class_id == crate::class_id::MESH && f.is_original_builtin_mesh(release)))
+                || (f.is_original_builtin_mesh(release)
+                    && (info.class_id == crate::class_id::MESH
+                        || (matches!(release, legacy3::UNITY_32 | legacy3::UNITY_33)
+                            && f.bundle.is_none()
+                            && matches!(info.class_id, crate::class_id::MATERIAL | 48)))))
         {
             anyhow::ensure!(info.size <= 65 << 20, "Unity mainData object exceeds byte budget");
             return legacy3::decode_main_data_layout(info.class_id, &f.file.bytes(&info)?, release)
@@ -616,13 +642,13 @@ impl Files {
             )
         })?;
         let bytes = f.file.bytes(&info)?;
-        let mut result = tree.decode_with(&bytes, &f.file.ref_types);
+        let mut result = tree.decode_with(&bytes, self.registry.reference_types(&f.file));
         if result.is_err()
             && f.file.tree(&info).is_none()
             && let Some(script) = self.script_id(src)
         {
             for alt in self.registry.alternates(script) {
-                if let Ok(fields) = alt.decode_with(&bytes, &f.file.ref_types) {
+                if let Ok(fields) = alt.decode_with(&bytes, self.registry.reference_types(&f.file)) {
                     result = Ok(fields);
                     break;
                 }

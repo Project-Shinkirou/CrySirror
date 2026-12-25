@@ -15,6 +15,9 @@ use std::{
     sync::Arc,
 };
 
+mod events;
+pub use events::MotionEvent;
+
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct MotionTexture {
@@ -35,6 +38,7 @@ pub struct MotionModel {
     bytes: Arc<[u8]>,
     schema: EmoteModelSchema,
     textures: Vec<MotionTexture>,
+    events: Arc<events::Events>,
 }
 impl MotionModel {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -56,9 +60,7 @@ impl MotionModel {
         ensure!(plain.len() <= MAX_BYTES, "normalized motion exceeds limit");
         let mut budget = 2_000_000usize;
         check_tree(&psb.root, 0, &mut budget)?;
-        // The first profile does not dispatch authored per-layer action tags.
-        // Reject such archives instead of silently losing script events.
-        reject_action_tags(&psb.root)?;
+        let events=Arc::new(events::Events::index(&psb.root)?);
         let (textures, consumed) = texture_resources(&psb, &plain)?;
         let plain = retain_resources(&mut psb, plain, &consumed)?;
         normalize(&mut psb.root)?;
@@ -68,6 +70,7 @@ impl MotionModel {
             "motion has no decoded texture resources"
         );
         Ok(Self {
+            events,
             psb: Arc::new(psb),
             bytes: plain.into(),
             schema,
@@ -231,21 +234,8 @@ impl MotionModel {
                     "motion mesh exceeds vertex limit"
                 );
             }
-            let (inside, outside, empty_inside) = super::stencil_sources(&scene, &infos, sprite);
-            ensure!(
-                inside.is_empty() || outside.is_empty(),
-                "mixed inside/outside motion mask chain unsupported"
-            );
-            ensure!(
-                inside.len() <= 1 && outside.len() <= 1,
-                "nested motion mask intersections require a shared mask-composition pass"
-            );
-            ensure!(
-                !sprite.draw_frame_info.stencil_wipe_enabled,
-                "motion stencil wipe requires a shared wipe-mask pass"
-            );
-            let invert = inside.is_empty() && !outside.is_empty();
-            masks.push((if invert { outside } else { inside }, invert, empty_inside));
+            let (groups,empty_inside)=super::stencil_groups(&scene,&infos,sprite);
+            masks.push((groups,empty_inside));
             keys.insert(sprite.draw_frame_info.native_draw_key.clone(), parts.len());
             let mut part = super::sprite_part(sprite, slot)?;
             if let Some(rect) = sprite.draw_frame_info.clip_rect {
@@ -270,19 +260,23 @@ impl MotionModel {
             }
             parts.push(part);
         }
-        let empty = masks.iter().any(|(_, _, empty)| *empty).then(|| super::append_empty_stencil(&mut parts));
-        for (part, (references, invert, empty_inside)) in parts.iter_mut().zip(masks) {
-            if let Some(index) = empty.filter(|_| empty_inside) {
-                part.masks = vec![index];
-                part.invert_mask = false;
-                continue;
+        let empty=masks.iter().any(|(_,zero)|*zero).then(||super::append_empty_stencil(&mut parts));
+        let mut stacks=Vec::with_capacity(parts.len());
+        for (i,(groups,zero)) in masks.into_iter().enumerate(){
+            let mut stack=Vec::new();
+            if parts[i].visible {
+                if let Some(id)=empty.filter(|_|zero){
+                    stack.push((false,vec![id]));
+                }else{
+                    for (invert,group) in groups{
+                        let ids=group.iter().map(|key|keys.get(key).copied().context("motion mask source missing")).collect::<Result<Vec<_>>>()?;
+                        stack.push((invert,ids));
+                    }
+                }
             }
-            part.masks = references
-                .iter()
-                .map(|k| keys.get(k).copied().context("motion mask source missing"))
-                .collect::<Result<_>>()?;
-            part.invert_mask = invert;
+            stacks.push(stack);
         }
+        if empty.is_some(){stacks.push(vec![]);}
         ensure!(
             parts.iter().map(|p| p.positions.len()).sum::<usize>() <= MAX_VERTICES,
             "motion total vertex limit exceeded"
@@ -299,7 +293,7 @@ impl MotionModel {
                 .map(|t| format!("motion-texture-{}", t.resource))
                 .collect(),
         };
-        Ok((frame.into_canvas(size, affine)?, scene))
+        Ok((frame.into_canvas(size, affine)?.with_mask_stacks(stacks)?, scene))
     }
 }
 /// An independent 60 Hz motion clock. Completion is an edge, delivered once.
@@ -345,31 +339,6 @@ impl MotionClock {
             Ok(true)
         }
     }
-}
-fn reject_action_tags(value: &PsbValue) -> Result<()> {
-    match value {
-        PsbValue::Object(fields) => {
-            if let Some(action) = value.field_str("act") {
-                let enabled = value
-                    .field_i64("mask")
-                    .is_none_or(|mask| mask & 0x40000 != 0);
-                ensure!(
-                    !enabled || action.is_empty(),
-                    "motion action tags require shared event sampling ({action:?})"
-                );
-            }
-            for (_, child) in fields {
-                reject_action_tags(child)?;
-            }
-        }
-        PsbValue::List(values) => {
-            for child in values {
-                reject_action_tags(child)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 fn check_tree(value: &PsbValue, depth: usize, budget: &mut usize) -> Result<()> {
     ensure!(
@@ -800,6 +769,24 @@ mod tests {
         assert!(populated > 0, "motion never emits engine geometry");
         eprintln!("motion {object}/{animation}: duration={} loop={:?} textures={} max_parts={max_parts} populated_samples={populated}",timing.duration,timing.loop_start,model.textures.len());
     }
+    #[test]
+    fn physics_snapshots_follow_the_controller_layout() {
+        let rules = PsbValue::Object(vec![(
+            "hairControl".into(),
+            PsbValue::List(vec![PsbValue::Object(vec![("label".into(), PsbValue::String("tail".into())), ("var_lr".into(), PsbValue::String("lr".into()))])]),
+        )]);
+        let mut a = MotionControl::new();
+        a.reset_physics_rules(Some(&rules), None);
+        a.progress(2.).unwrap();
+        let snap = a.physics_snapshot();
+        assert_eq!((snap.controls.pend.len(), snap.pending_ticks), (1, 2.));
+        let json = serde_json::to_string(&snap).unwrap();
+        let mut b = MotionControl::new();
+        b.reset_physics_rules(Some(&rules), None);
+        b.restore_physics_snapshot(&serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(b.physics_snapshot(), snap);
+        assert!(MotionControl::new().restore_physics_snapshot(&snap).is_err());
+    }
 }
 
 /// Bounded worker owner. Jobs hold immutable model snapshots; publishing and VM
@@ -818,6 +805,9 @@ pub struct MotionSample {
     pub opacity: f32,
     /// The player's previous step (same model, object and animation).
     pub previous: Option<Arc<EmoteStaticScene>>,
+    /// Native alpha mask mode: clipping meshes apply their continuous alpha
+    /// coverage. The stencil mode cuts coverage at 0.5.
+    pub coverage_masks: bool,
 }
 /// A sampled frame and the step state that continues it.
 pub struct MotionStep {
@@ -849,9 +839,120 @@ impl MotionWorkers {
                 sample.opacity,
                 sample.previous.as_deref(),
             )?;
+            let mut frame = frame;
+            if frame.layers.is_empty(){frame.coverage_masks=sample.coverage_masks;}
+            else{let textures=frame.textures.clone();frame.bind_layers(&textures,sample.coverage_masks);}
             frame.validate()?;
             cancel.check()?;
             Ok(MotionStep { frame, scene: Arc::new(scene) })
         })
+    }
+}
+
+/// Timeline, variable-transition and physics state of one motion player.
+///
+/// [`MotionControl`]'s physics state for a save (`serde`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MotionPhysicsSnapshot {
+    pub controls: crysirror_puppet_physics::emote::EmotePhysicsSnapshot,
+    pub pending_ticks: f32,
+}
+
+/// The shared E-mote control runtime ([`eluna::ElunaPlayer`]) evaluates the
+/// model's `metadata.timelineControl` tracks (several at once, main and
+/// difference, with blend-ratio transitions and fades), timed variable
+/// writes and the physics/wind controllers. Its evaluated variables are the
+/// variables a [`MotionSample`] is sampled with; nothing here draws.
+#[derive(Clone)]
+pub struct MotionControl {
+    player: eluna::ElunaPlayer,
+    /// Ticks progressed since the last published pose, for the physics pass.
+    physics_ticks: f32,
+    has_physics: bool,
+}
+impl Default for MotionControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl MotionControl {
+    /// A player without a model: plain variables only.
+    pub fn new() -> Self {
+        Self {
+            player: eluna::ElunaPlayer::from_scene(EmoteStaticScene::empty(String::new())),
+            physics_ticks: 0.,
+            has_physics: false,
+        }
+    }
+    /// The model's declared variables, timelines and control pipeline, all at
+    /// their authored defaults with no timeline playing.
+    pub fn for_model(model: &MotionModel) -> Self {
+        let psb = model.psb();
+        let pipeline = eluna::collect_emote_runtime_pipeline(psb);
+        let has_physics = !pipeline.physics_controls.is_empty();
+        Self {
+            player: eluna::ElunaPlayer::from_scene_variables_timelines_runtime(
+                EmoteStaticScene::empty(model.base_object()),
+                eluna::collect_emote_variables(psb),
+                eluna::collect_emote_timelines(psb),
+                pipeline,
+            ),
+            physics_ticks: 0.,
+            has_physics,
+        }
+    }
+    pub fn player(&self) -> &eluna::ElunaPlayer {
+        &self.player
+    }
+    pub fn player_mut(&mut self) -> &mut eluna::ElunaPlayer {
+        &mut self.player
+    }
+    /// Advance timelines, variable transitions and the non-physics
+    /// controllers. Physics runs when the next sampled pose is published.
+    pub fn progress(&mut self, ticks: f32) -> Result<()> {
+        ensure!(ticks.is_finite() && ticks >= 0., "invalid motion control delta");
+        self.player.progress_ticks_without_physics(ticks);
+        // One physics pass covers at most the driver's per-update cap.
+        let cap = eluna::milliseconds_to_emote_ticks(eluna::EMOTE_UPDATE_MS_CAP);
+        self.physics_ticks = (self.physics_ticks + ticks).min(cap);
+        Ok(())
+    }
+    /// Keep pose scheduling in sync with replacement physics rules.
+    pub fn reset_physics_rules(&mut self, script: Option<&PsbValue>, model: Option<&MotionModel>) {
+        let authored = model.and_then(|m| m.psb().root.field("metadata"));
+        self.player.reset_physics_rules(script, authored);
+        self.has_physics = !self.player.runtime_pipeline().physics_controls.is_empty();
+        self.physics_ticks = 0.;
+    }
+    /// The physics integrators and the ticks waiting for the next pose.
+    pub fn physics_snapshot(&self) -> MotionPhysicsSnapshot {
+        MotionPhysicsSnapshot { controls: self.player.physics_snapshot(), pending_ticks: self.physics_ticks }
+    }
+    /// Restores a snapshot of the same model's controllers.
+    pub fn restore_physics_snapshot(&mut self, s: &MotionPhysicsSnapshot) -> Result<()> {
+        ensure!(s.pending_ticks.is_finite() && s.pending_ticks >= 0., "invalid motion physics snapshot");
+        self.player.restore_physics_snapshot(&s.controls).map_err(anyhow::Error::msg)?;
+        self.physics_ticks = s.pending_ticks;
+        Ok(())
+    }
+    /// Variable values the next sample uses (mirror and clamp applied).
+    pub fn variables(&self) -> BTreeMap<String, f32> {
+        self.player.evaluated_variable_values()
+    }
+    /// Whether published poses feed a physics controller.
+    pub fn needs_pose(&self) -> bool {
+        self.has_physics && self.player.is_physics_enabled()
+    }
+    /// Publish a sampled pose: physics anchors follow it, then the solver
+    /// runs for the ticks progressed since the previous publication (the
+    /// driver's order: pose first, then physics, whose outputs drive the
+    /// next pose).
+    pub fn publish(&mut self, scene: &EmoteStaticScene) {
+        let ticks = std::mem::take(&mut self.physics_ticks);
+        if !self.needs_pose() {
+            return;
+        }
+        self.player.replace_scene(scene.clone());
+        self.player.evaluate_physics_for_current_scene(ticks);
     }
 }

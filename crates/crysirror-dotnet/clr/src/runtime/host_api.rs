@@ -46,7 +46,7 @@ impl Runtime {
     pub fn field_of_object(&self, value: &Value) -> Result<Option<FieldHandle>> {
         let Value::Object(object) = value else { return Ok(None) };
         Ok(match self.heap.get(*object)? {
-            ObjectData::Reflection { target: RuntimeToken::Field(f), .. } => Some(f.clone()),
+            ObjectData::Reflection { target: RuntimeToken::Field(f), .. } => Some(f.as_ref().clone()),
             _ => None,
         })
     }
@@ -56,7 +56,7 @@ impl Runtime {
     pub fn method_of_object(&self, value: &Value) -> Result<Option<MethodHandle>> {
         let Value::Object(object) = value else { return Ok(None) };
         Ok(match self.heap.get(*object)? {
-            ObjectData::Reflection { target: RuntimeToken::Method(m), .. } => Some(m.clone()),
+            ObjectData::Reflection { target: RuntimeToken::Method(m), .. } => Some(m.as_ref().clone()),
             _ => None,
         })
     }
@@ -103,8 +103,7 @@ impl Runtime {
             NamedKey { type_name: type_name.into(), name: name.into(), arity, is_static },
             Arc::new(callback),
         );
-        self.prepared.clear();
-        self.prepared_calls.clear();
+        self.reset_prepared();
     }
 
     /// Whether a name/arity binding exists (coverage diagnostics).
@@ -112,10 +111,23 @@ impl Runtime {
         self.named_bindings.contains_key(&NamedKey { type_name: type_name.into(), name: name.into(), arity, is_static })
     }
 
+    /// Only an exact key can replace a method with a managed body.
+    pub fn has_exact_binding(&self, key: &MethodKey) -> bool {
+        self.bindings.contains_key(key)
+    }
+
     /// Whether any binding (name/arity or exact signature) covers a method.
     pub fn has_any_binding(&self, type_name: &str, name: &str, arity: usize, is_static: bool) -> bool {
         self.has_named_binding(type_name, name, arity, is_static)
             || self.bindings.keys().any(|k| k.type_name == type_name && k.name == name && k.parameter_types.len() == arity && k.is_static == is_static)
+    }
+
+    /// The callback behind a name/arity binding, to serve another
+    /// declaration of the same operation.
+    pub fn named_callback(&self, type_name: &str, name: &str, arity: usize, is_static: bool) -> Option<HostCallback> {
+        self.named_bindings
+            .get(&NamedKey { type_name: type_name.into(), name: name.into(), arity, is_static })
+            .cloned()
     }
 
     pub(crate) fn host_binding(&self, key: &MethodKey) -> Option<HostCallback> {
@@ -151,14 +163,14 @@ impl Runtime {
 
     /// The `System.Type` object of a constructed type.
     pub fn type_object(&mut self, ty: &TypeHandle) -> Result<ObjectRef> {
-        self.reflection_object(RuntimeToken::Type(ty.clone()))
+        self.reflection_object(RuntimeToken::Type(ty.clone().into()))
     }
 
     /// The type a `System.Type` object designates.
     pub fn type_of_object(&self, value: &Value) -> Result<Option<TypeHandle>> {
         let Value::Object(object) = value else { return Ok(None) };
         Ok(match self.heap.get(*object)? {
-            ObjectData::Reflection { target: RuntimeToken::Type(ty), .. } => Some(ty.clone()),
+            ObjectData::Reflection { target: RuntimeToken::Type(ty), .. } => Some(ty.as_ref().clone()),
             _ => None,
         })
     }
@@ -342,6 +354,64 @@ impl Runtime {
         elements.range_to_vec(0, count)
     }
 
+    /// The items of an array, `List<T>` or span of a reference-free type as
+    /// packed bytes and their layout; `None` for other element types.
+    pub fn packed_items(&mut self, items: &Value) -> Result<Option<(std::sync::Arc<PackedLayout>, Vec<u8>)>> {
+        let Value::Object(object) = items else {
+            let Value::Struct(span) = items else { return Ok(None) };
+            let Some(ty) = span.ty.generic_args.first().cloned() else { return Ok(None) };
+            let Some(layout) = self.packed_layout(&ty)? else { return Ok(None) };
+            return Ok(Some((layout, self.span_image(items)?)));
+        };
+        let (array, count) = match self.heap.get(*object)? {
+            ObjectData::Array { elements, .. } => (*object, elements.len()),
+            _ => self.list_storage(*object)?,
+        };
+        let ObjectData::Array { elements, element_type, .. } = self.heap.get(array)? else {
+            return Err(Error::InvalidProgram("List backing store".into()));
+        };
+        if let Some(p) = elements.packed() {
+            return Ok(Some((p.layout().clone(), p.bytes()[..count * p.stride()].to_vec())));
+        }
+        let (ty, values) = (element_type.clone(), elements.range_to_vec(0, count)?);
+        let Some(layout) = self.packed_layout(&ty)? else { return Ok(None) };
+        let packed = crate::value::Elements::pack(layout.clone(), &values)?;
+        Ok(packed.bytes().map(|b| (layout, b.to_vec())))
+    }
+
+    /// The packed layout of a reference-free type.
+    pub fn packed_layout(&mut self, ty: &TypeHandle) -> Result<Option<std::sync::Arc<PackedLayout>>> {
+        match self.heap.packed_layout(ty) {
+            Some(layout) => Ok(Some(layout)),
+            None => self.packed_value_layout(ty),
+        }
+    }
+
+    /// Replace the contents of a `List<T>` with items packed as `layout`,
+    /// the layout of `T`.
+    pub fn list_assign_packed(&mut self, list: ObjectRef, layout: &PackedLayout, bytes: &[u8]) -> Result<()> {
+        if layout.size == 0 || bytes.len() % layout.size != 0 {
+            return Err(Error::InvalidProgram("packed list byte length".into()));
+        }
+        self.list_resize(list, bytes.len() / layout.size)?;
+        let (data, _) = self.list_storage(list)?;
+        let ObjectData::Array { elements, element_type, .. } = self.heap.get_mut(data)? else {
+            return Err(Error::InvalidProgram("List backing store".into()));
+        };
+        if *element_type != layout.ty {
+            return Err(Error::InvalidProgram("packed list element type".into()));
+        }
+        match elements.packed_mut() {
+            Some(p) if p.stride() == layout.size => p.bytes_mut()[..bytes.len()].copy_from_slice(bytes),
+            _ => {
+                for (k, item) in bytes.chunks_exact(layout.size).enumerate() {
+                    elements.set(k, layout.read(item))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the override of `method` for `receiver`'s runtime type.
     pub fn virtual_method(&mut self, method: MethodHandle, receiver: &Value) -> Result<MethodHandle> {
         match self.virtual_target(CallTarget::Managed(method.clone()), receiver)? {
@@ -429,6 +499,13 @@ impl Runtime {
         self.invoke_preserving_exception(ctor, &[Value::Object(instance), Value::Object(text)])?;
         let (name, message, trace) = self.exception_summary(instance)?;
         Ok(Error::rooted_managed(root, name, message, trace))
+    }
+
+    /// A new `OperationCanceledException` without a cancellation token.
+    pub fn operation_canceled(&mut self) -> Result<ObjectRef> {
+        let token = self.builtin_type("System.Threading.CancellationToken");
+        let token = self.default_value(&token)?;
+        self.semaphore_cancellation_error(token)
     }
 
     /// Type, message and managed stack of an exception object.

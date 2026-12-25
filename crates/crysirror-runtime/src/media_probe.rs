@@ -153,6 +153,7 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.size = info.size;
         result.container = "avi".into();
         result.video_decoder = movie.codec()?.into();
+        result.audio_decoder = movie.audio_codec().map(str::to_owned);
         result.duration_ms = info.duration_ms;
         result.frame_ms = info.frame_ms;
         result.has_audio = Some(movie.has_audio());
@@ -271,4 +272,13 @@ pub(crate) fn begin(
         task: Some(task),
         state: MediaProbeState::Pending,
     }))
+}
+
+pub fn avi_audio_streams(source: Arc<dyn AssetReader>) -> anyhow::Result<usize> {
+    let len = source.len()?;
+    ensure!((12..=crysirror_video::MAX_VIDEO_BYTES as u64).contains(&len), "AVI probe input length");
+    let reader = Arc::new(Reader {
+        source, len, left: AtomicUsize::new(MAX_HEADER_BYTES), cancel: Cancellation::default(),
+    });
+    Ok(avi::stream::Movie::open(super::AssetCursor::new(reader)?)?.audio_streams())
 }

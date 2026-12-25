@@ -7,6 +7,11 @@ rust-version.workspace = true
 
 [dependencies]
 png = "0.18"
+webp-lossy = { version = "=0.2.0", default-features = false }
+fax = "=0.2.7"
+gif = "0.13.3"
+jpeg-encoder = "=0.6.1"
+tiff = "0.9.1"
 half = "=2.7.1"
 anyhow.workspace = true
 serde.workspace = true
@@ -14,9 +19,15 @@ image.workspace = true
 crysirror-core.workspace = true
 crysirror-resource.workspace = true
 serde_json.workspace = true
+roxmltree = "0.21.2"
 tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
 
 byteorder = "1"
 miniz_oxide = "=0.7.4"
 encoding_rs = "0.8"
+crc32fast = "1.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 texture2ddecoder = "0.1.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { version = "=0.41.1", features = ["bundled", "hooks", "limits", "serialize"], optional = true }

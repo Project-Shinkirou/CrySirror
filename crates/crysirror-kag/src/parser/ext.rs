@@ -11,8 +11,10 @@ pub(super) struct ExtState {
     pub multi_line: bool,
     pub numeric_arguments: bool,
     pub ignore_cr: bool,
+    pub enable_np: bool,
     pub while_stack: Vec<WhileFrame>,
     pub local_depth: usize,
+    pub attribute_aliases: BTreeMap<String,String>,
     pub parameter_macros: BTreeMap<String, Vec<Attribute>>,
 }
 impl Default for ExtState {
@@ -21,20 +23,22 @@ impl Default for ExtState {
             multi_line: false,
             numeric_arguments: false,
             ignore_cr: false,
+            enable_np: false,
             while_stack: Vec::new(),
             local_depth: 1,
+            attribute_aliases: BTreeMap::new(),
             parameter_macros: BTreeMap::new(),
         }
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct WhileFrame {
-    offset: usize,
-    macro_stack: Vec<ExpansionFrame>,
-    macro_params: Vec<Attribute>,
-    conditions: Vec<ConditionFrame>,
-    expression: String,
-    each: String,
+    pub(super) offset: usize,
+    pub(super) macro_stack: Vec<ExpansionFrame>,
+    pub(super) macro_params: Vec<Attribute>,
+    pub(super) conditions: Vec<ConditionFrame>,
+    pub(super) expression: String,
+    pub(super) each: String,
 }
 
 impl KagParser {
@@ -47,6 +51,38 @@ impl KagParser {
     }
     pub fn is_ext_kag(&self) -> bool {
         self.ext.is_some()
+    }
+    /// Exb shares the multiline lexer and parameter handling, without the
+    /// ExtKAGParser local scopes or WHILE control stack.
+    pub fn enable_exb(&mut self) {
+        self.enable_ext_kag();
+        self.exb = true;
+    }
+    pub fn is_exb(&self) -> bool {
+        self.exb
+    }
+    /// ExtKAGParser inserts a normal, expandable [np] at paragraph breaks.
+    pub fn enable_np(&self) -> bool {
+        self.ext.as_ref().is_some_and(|e| e.enable_np) && !self.exb
+    }
+    pub fn set_enable_np(&mut self, value: bool) -> Result<()> {
+        if self.exb {
+            return Err(KagError::host("ExtKAGParser dialect required"));
+        }
+        self.ext.as_mut().ok_or_else(|| KagError::host("ExtKAGParser dialect required"))?.enable_np = value;
+        Ok(())
+    }
+    pub fn fuzzy_return(&self) -> bool {
+        self.is_ext_kag() && self.fuzzy_return
+    }
+    /// ExtKAGParser 0.1.4.3 keeps this switch on the parser owner. Store
+    /// and Restore do not serialize it; assignment copies it.
+    pub fn set_fuzzy_return(&mut self, enabled: bool) -> Result<()> {
+        if !self.is_ext_kag() {
+            return Err(KagError::host("ExtKAGParser dialect required"));
+        }
+        self.fuzzy_return = enabled;
+        Ok(())
     }
     pub fn multi_line_tag_enabled(&self) -> bool {
         self.ext.as_ref().is_some_and(|s| s.multi_line)
@@ -82,6 +118,26 @@ impl KagParser {
     pub fn local_variables_depth(&self) -> usize {
         self.ext.as_ref().map_or(1, |s| s.local_depth)
     }
+    pub fn attribute_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.ext.iter().flat_map(|e| e.attribute_aliases.iter().map(|(k,v)| (k.as_str(), v.as_str())))
+    }
+    pub fn set_attribute_aliases(&mut self, values: Vec<(String, String)>) -> Result<()> {
+        if !self.exb || values.len() > 4096 {
+            return Err(KagError::host("KAGParserExb attribute alias limit or dialect"));
+        }
+        self.ext.as_mut().unwrap().attribute_aliases = values.into_iter().collect();
+        Ok(())
+    }
+
+    pub fn return_error_storage(&self) -> &str { &self.return_error_storage }
+    pub fn set_return_error_storage(&mut self, storage: String) -> Result<()> {
+        if self.exb || !self.is_ext_kag() {
+            return Err(KagError::host("ExtKAGParser dialect required"));
+        }
+        self.return_error_storage = storage;
+        Ok(())
+    }
+
     pub fn parameter_macros(&self) -> impl Iterator<Item = (&str, &[Attribute])> {
         self.ext.iter().flat_map(|s| {
             s.parameter_macros
@@ -153,6 +209,9 @@ impl KagParser {
         Ok(())
     }
     pub(super) fn local_scope_base(&self) -> usize {
+        if self.exb {
+            return 1;
+        }
         self.call_stack
             .last()
             .map_or(1, |f| f.resume.local_depth + 1)
@@ -171,7 +230,7 @@ impl KagParser {
         }
     }
     pub(super) fn push_ext_locals<H: KagHost>(&mut self, tag: &Tag, host: &mut H) -> Result<()> {
-        if self.ext.is_none() {
+        if self.exb || self.ext.is_none() {
             return Ok(());
         }
         if self.local_variables_depth() >= MAX_LOCAL_DEPTH {
@@ -221,6 +280,16 @@ impl KagParser {
             return Ok(());
         };
         let mut attrs: Vec<Attribute> = Vec::new();
+        if self.exb {
+            // Biscrat Exb 1.02 EntryParam resolves names before parameter
+            // macros, including inside the ordered pairs of another macro.
+            let mut remaining = 16384;
+            for a in &tag.attributes {
+                exb_entry(ext, a, &mut attrs, &mut remaining, 0)?;
+            }
+            tag.attributes = attrs;
+            return Ok(());
+        }
         for a in std::mem::take(&mut tag.attributes) {
             // A bare flag is parsed by the base grammar as the literal true.
             // ExtKAGParser expands only arguments without '='. The scanner sets
@@ -297,7 +366,7 @@ impl KagParser {
         Ok(())
     }
     pub(super) fn validate_ext_condition(&self, tag: &Tag) -> Result<()> {
-        if self.ext.is_some()
+        if !self.exb && self.ext.is_some()
             && matches!(
                 tag.tagname.as_str(),
                 "elsif" | "else" | "endif" | "endignore"
@@ -315,7 +384,7 @@ impl KagParser {
         Ok(())
     }
     pub(super) fn handle_ext_loop<H: KagHost>(&mut self, tag: &Tag, host: &mut H) -> Result<bool> {
-        if self.ext.is_none() {
+        if self.exb || self.ext.is_none() {
             return Ok(false);
         }
         match tag.tagname.as_str() {
@@ -433,6 +502,7 @@ impl KagParser {
             return Ok(false);
         }
         match tag.tagname.as_str() {
+            "localvar" | "pushlocalvar" | "poplocalvar" if self.exb => Ok(false),
             "localvar" => {
                 host.sync_parser_state(self)?;
                 host.local_variables(tag, false, false)?;
@@ -469,10 +539,61 @@ impl KagParser {
                 ext.parameter_macros.insert(name.to_owned(), attrs);
                 Ok(true)
             }
+            "erasepmacro" if self.exb => {
+                let name = self.required_attr_string(tag, "name", host)?;
+                if self.ext.as_mut().unwrap().parameter_macros.remove(&name).is_none() {
+                    return Err(self.parse_error(tag.span, format!("unknown parameter macro {name:?}")));
+                }
+                Ok(true)
+            }
+            "amacro" if self.exb => {
+                let name = self.required_attr_string(tag, "name", host)?;
+                let target = self.required_attr_string(tag, "target", host)?;
+                let aliases = &mut self.ext.as_mut().unwrap().attribute_aliases;
+                if aliases.len() >= 4096 && !aliases.contains_key(&name) {
+                    return Err(KagError::host("KAGParserExb attribute alias limit"));
+                }
+                aliases.insert(name, target);
+                Ok(true)
+            }
+            "eraseamacro" if self.exb => {
+                let name = self.required_attr_string(tag, "name", host)?;
+                if self.ext.as_mut().unwrap().attribute_aliases.remove(&name).is_none() {
+                    return Err(self.parse_error(tag.span, format!("unknown attribute macro {name:?}")));
+                }
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
 }
+fn exb_entry(ext: &ExtState, a: &Attribute, out: &mut Vec<Attribute>, remaining: &mut usize, depth: usize) -> Result<()> {
+    let Attribute::Named { name, value } = a else {
+        *remaining = remaining.checked_sub(1).ok_or_else(|| KagError::host("Exb parameter expansion limit"))?;
+        out.push(Attribute::Spread);
+        return Ok(());
+    };
+    let mut name = name.strip_prefix('\0').unwrap_or(name);
+    let mut depth = depth;
+    loop {
+        if depth >= 64 || *remaining == 0 {
+            return Err(KagError::host("recursive or oversized Exb parameter expansion"));
+        }
+        depth += 1;
+        *remaining -= 1;
+        let Some(next) = ext.attribute_aliases.get(name) else { break; };
+        name = next;
+    }
+    if let Some(entries) = ext.parameter_macros.get(name) {
+        for item in entries {
+            exb_entry(ext, item, out, remaining, depth)?;
+        }
+    } else {
+        replace_attr(out, Attribute::named(name, value.clone()));
+    }
+    Ok(())
+}
+
 fn replace_attr(attrs: &mut Vec<Attribute>, value: Attribute) {
     if let Some(name) = value.name() {
         if let Some(existing) = attrs.iter_mut().find(|a| a.name() == Some(name)) {
@@ -538,8 +659,10 @@ impl SnapshotReader<'_> {
             multi_line: self.bool()?,
             numeric_arguments: self.bool()?,
             ignore_cr: self.bool()?,
+            enable_np: false,
             local_depth: self.usize()?,
             while_stack: self.while_frames()?,
+            attribute_aliases: BTreeMap::new(),
             parameter_macros: BTreeMap::new(),
         };
         if ext.local_depth == 0 || ext.local_depth > MAX_LOCAL_DEPTH {
@@ -585,7 +708,7 @@ pub(super) fn tjs_quote(value: &str) -> String {
 pub(super) fn kag_quote(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
-        if c == '`' || c == '"' {
+        if matches!(c, '`' | '"' | '\r' | '\n') {
             out.push('`');
         }
         out.push(c);
@@ -615,7 +738,13 @@ impl KagParser {
                     end = cursor;
                     break;
                 };
-                if ch == '\n' || ch == '\r' {
+                // ExtKAGParser records an inline script as an eval argument
+                // with escaped CR/LF in a single logical macro line. Also
+                // accept older CrySirror macro tables containing raw CR/LF.
+                if matches!(ch, '\n' | '\r')
+                    && !(quote.is_some() && (escaped
+                        || self.macro_stack.last().is_some_and(|frame| frame.previous_params.is_some())))
+                {
                     if bracket || quote.is_some() {
                         return Err(self.parse_error(
                             SourceSpan::new(start, cursor),
@@ -630,7 +759,9 @@ impl KagParser {
                         end = cursor + 1;
                         break;
                     }
-                    if ch == '\\' && boundary {
+                    if ch == '\\' && boundary
+                        && (!self.exb || matches!(source.as_bytes().get(cursor + 1), Some(b'\r' | b'\n')))
+                    {
                         if !self.multi_line_tag_enabled() {
                             return Err(self.parse_error(
                                 SourceSpan::new(start, cursor + 1),
@@ -746,6 +877,30 @@ mod tests {
         p.load_scenario_text("authored.ks", source).unwrap();
         p
     }
+    #[test]
+    fn paragraph_breaks_expand_macros_and_survive_snapshot_restore() {
+        let mut p = parser("[macro name=np][page][endmacro][macro name=body]A\r\n\r\nB[endmacro][body]\n\nC[p]\n\nD");
+        p.set_ignore_cr(false);
+        p.set_enable_np(true).unwrap();
+        assert_eq!(p.next_tag().unwrap().unwrap().literal_attr("text"), Some("A"));
+        let saved = p.store().to_persistent_string();
+        p.set_enable_np(false).unwrap();
+        p.restore(ParserSnapshot::from_persistent_string(&saved).unwrap()).unwrap();
+        assert!(p.enable_np());
+        for name in ["page","ch","page","ch","p","r","ch"] {
+            assert_eq!(p.next_tag().unwrap().unwrap().tagname, name);
+        }
+        assert!(p.next_tag().unwrap().is_none());
+    }
+    #[test]
+    fn recorded_inline_script_expands_as_a_single_eval() {
+        let mut parser = parser("[macro name=interlude]\n[iscript]\nvar label = \"later` scene\";\nlabel += ' end';\n[endscript]\n[endmacro]\n[interlude][done]");
+        let eval = parser.next_tag().unwrap().unwrap();
+        assert_eq!(eval.tagname, "eval");
+        assert_eq!(eval.literal_attr("exp"), Some("var label = \"later` scene\";\r\nlabel += ' end';\r\n"));
+        assert_eq!(parser.next_tag().unwrap().unwrap().tagname, "done");
+    }
+
     #[test]
     fn nested_loops_resume_macros_without_replaying_init_or_excluded_effects() {
         let mut p = parser(

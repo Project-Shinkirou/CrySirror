@@ -6,6 +6,7 @@
 pub(crate) mod draw;
 mod event;
 mod font;
+pub(crate) mod legacy;
 mod style;
 mod support;
 pub(crate) mod state;
@@ -34,6 +35,8 @@ pub(crate) struct Bags {
     /// GUIUtility.BeginGUI, EndGUI and Event.Internal_MakeMasterEventCurrent.
     passes: Option<[crysirror_dotnet::clr::MethodHandle; 3]>,
     default_skin: Option<RootedObject>,
+    /// Command-name strings of the 2.x/3.x managed events.
+    commands: HashMap<isize, String>,
 }
 
 impl Bags {
@@ -68,7 +71,10 @@ fn bag(vm: &mut Runtime, e: &Shared, type_name: &'static str) {
     let mut accessors = Vec::new();
     for &t in &def.methods {
         let Ok(m) = asm.method(t) else { continue };
-        if m.body.is_some() || !m.signature.has_this {
+        // 2023.1 and later generate a body around the InternalCall.
+        let generated = super::generated_wrappers::applies(&e.unity_version)
+            && super::generated_wrappers::injected(asm, &def.methods, m).is_some();
+        if (m.body.is_some() && !generated) || !m.signature.has_this {
             continue;
         }
         let name = m.name.clone();
@@ -139,6 +145,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, GS, &["Internal_GetCursorFlashOffset"], 0, true, |_, _, _| Ok(Some(Value::F32(0.0))));
     draw::install(vm, e);
     support::install(vm, e);
+    legacy::install(vm, e);
     on(vm, e, "UnityEngine.GUIStyleState", &["Init"], 0, true, |e, _, _| Ok(Some(Value::NativeInt(new_ptr(e)?))));
     on(vm, e, "UnityEngine.GUIStyleState", &["Init"], 0, false, |e, vm, a| {
         let p = new_ptr(e)?;

@@ -15,6 +15,7 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 crysirror-translation.workspace = true
 crysirror-unity = {workspace=true, optional=true, features=["player"]}
 crysirror-malie.workspace = true
+crysirror-kid.workspace = true
 crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
 crysirror-cocos2d.workspace = true
 crysirror-tyrano.workspace = true
@@ -36,7 +37,7 @@ crysirror-reallive.workspace = true
 crysirror-avg32.workspace = true
 crysirror-aoi.workspace = true
 crysirror-livemaker.workspace = true
-crysirror-krkr.workspace = true
+crysirror-krkr = { workspace = true, features = ["flash"] }
 crysirror-rfvp.workspace = true
 crysirror-rfvp-integrated = {path="../crysirror-rfvp-integrated"}
 crysirror-rfvp-vm.workspace = true
@@ -102,3 +103,6 @@ sha2 = "0.10"
 tempfile = "3.12"
 wgpu.workspace = true
 pollster.workspace = true
+
+[target.'cfg(not(any(target_os="vita",target_os="horizon")))'.dependencies.crysirror-flash]
+workspace = true

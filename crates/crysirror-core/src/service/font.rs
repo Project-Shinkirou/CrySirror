@@ -125,6 +125,11 @@ pub struct OutlineEmMetrics {
     pub ascent: f32,
     /// OS/2 sTypoAscender, or the face ascent when absent.
     pub typographic_ascent: f32,
+    /// Positive distance from the baseline to OS/2 sTypoDescender.
+    pub typographic_descent: f32,
+    /// OS/2 usWinAscent and usWinDescent, falling back to the face bounds.
+    pub cell_ascent: f32,
+    pub cell_descent: f32,
 }
 
 /// One variable-font design axis (OpenType `fvar`), in user coordinates.
@@ -180,6 +185,29 @@ pub struct ShapedGlyph {
     pub y_offset: f32,
 }
 
+/// Shaped glyph outlines of one run in pixels: the pen starts at the origin,
+/// the baseline is y = 0 and y grows downwards. Metrics are the face's
+/// horizontal-header values at the same em size.
+#[derive(Clone, Debug, Default)]
+pub struct OutlineText {
+    /// First contour command and baseline pen X for each shaping cluster.
+    pub cluster_origins: Vec<(usize, f32)>,
+    pub commands: Vec<crate::vector_scene::PathCommand>,
+    pub advance: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+}
+/// Single glyph coverage relative to a pixel baseline.
+#[derive(Clone, Debug)]
+pub struct GlyphCell {
+    pub origin: [i32; 2],
+    pub width: u32,
+    pub height: u32,
+    /// Unquantized outline coverage, in row-major order. Consumers choose their
+    /// alpha rounding after applying opacity. Empty outlines return an empty cell.
+    pub coverage: Vec<f32>,
+}
 /// Bounded font registration capability. Handles cannot cross clients.
 pub trait FontLibrary: Send + Sync {
     /// Actual metadata of the authorized, currently published font catalogue.
@@ -203,6 +231,10 @@ pub trait FontLibrary: Send + Sync {
     /// Bounded immutable character-to-glyph lookup in the authorized face.
     fn glyph_id(&self, _alias: &str, _character: char) -> Result<u32> {
         Err(crate::Error::Unsupported("scoped glyph identifier"))
+    }
+    /// Rasterize one glyph at the origin in an authorized face.
+    fn glyph_cell(&self, _alias: &str, _size: f32, _id: u32) -> Result<GlyphCell> {
+        Err(crate::Error::Unsupported("scoped glyph rasterization"))
     }
     /// Cached actual style; this performs no font parsing or I/O on the owner.
     fn face_style(&self, _alias: &str) -> Result<Option<FontFaceStyle>> {
@@ -235,6 +267,22 @@ pub trait FontLibrary: Send + Sync {
     /// OpenType shaping (GSUB/GPOS, variations, features) of one run.
     fn shape(&self, _request: &ShapeRequest) -> Result<Vec<ShapedGlyph>> {
         Err(crate::Error::Unsupported("scoped text shaping"))
+    }
+    /// Shape one run and return its glyph outlines (vector text drawing).
+    fn outline_text(&self, _request: &ShapeRequest) -> Result<OutlineText> {
+        Err(crate::Error::Unsupported("scoped glyph outlines"))
+    }
+    /// Outline of one glyph in pixels at `size` pixels per em: the origin is
+    /// the pen position on the baseline and y grows downwards. `variations`
+    /// are user-unit axis coordinates. Contours are closed.
+    fn glyph_outline(
+        &self,
+        _alias: &str,
+        _size: f32,
+        _glyph_id: u32,
+        _variations: &[([u8; 4], f32)],
+    ) -> Result<alloc::vec::Vec<crate::vector_scene::PathCommand>> {
+        Err(crate::Error::Unsupported("scoped glyph outline"))
     }
     /// Variable-font axes and named instances of an authorized face.
     fn variations(&self, _alias: &str) -> Result<FontVariations> {

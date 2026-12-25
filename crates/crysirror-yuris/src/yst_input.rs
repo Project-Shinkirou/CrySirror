@@ -16,6 +16,56 @@ const KEY_MASKS: [u64; 8] = [
 ];
 const KEY_X: usize = KEY_MASKS.len();
 
+/// Windows virtual-key code of a `_KEY_name` suffix (manual `basic/svariable.html`).
+pub(super) fn virtual_key(name: &str) -> Option<u8> {
+    let b = name.as_bytes();
+    Some(match name {
+        _ if b.len() == 1 && b[0].is_ascii_uppercase() => b[0],
+        _ if b.len() == 1 && b[0].is_ascii_digit() => b[0],
+        _ if name.starts_with("NUM") && name.len() == 4 && b[3].is_ascii_digit() => 0x60 + (b[3] - b'0'),
+        _ if name.starts_with('F') && name[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) => 0x6f + name[1..].parse::<u8>().ok()?,
+        "BS" => 0x08,
+        "TAB" => 0x09,
+        "ENTER" => 0x0d,
+        "SHIFT" => 0x10,
+        "CTRL" => 0x11,
+        "ALT" => 0x12,
+        "ESC" => 0x1b,
+        "SPACE" => 0x20,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        "END" => 0x23,
+        "HOME" => 0x24,
+        "LEFT" => 0x25,
+        "UP" => 0x26,
+        "RIGHT" => 0x27,
+        "DOWN" => 0x28,
+        "INSERT" => 0x2d,
+        "DELETE" => 0x2e,
+        "HELP" => 0x2f,
+        "NUMMUL" => 0x6a,
+        "NUMADD" => 0x6b,
+        "NUMSUB" => 0x6d,
+        "NUMDEC" => 0x6e,
+        "NUMDIV" => 0x6f,
+        "NUMLOCK" => 0x90,
+        "SCROLL" => 0x91,
+        "COLON" => 0xba,
+        "SEMICOLON" => 0xbb,
+        "COMMA" => 0xbc,
+        "HYPHEN" => 0xbd,
+        "PERIOD" => 0xbe,
+        "SLASH" => 0xbf,
+        "AT" => 0xc0,
+        "LEFTBRACKET" => 0xdb,
+        "YEN" => 0xdc,
+        "RIGHTBRACKET" => 0xdd,
+        "CIRCUMFLEX" => 0xde,
+        "BACKSLASH" => 0xe2,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 struct Counter {
     held: bool,
@@ -142,6 +192,35 @@ impl Controls {
         }
     }
 
+    /// Latch press edges of synthesized keys (Windows virtual-key codes)
+    /// for the next `advance`, as a press and release between two frames.
+    pub fn inject(&mut self, codes: &[u32]) {
+        if self.codes.is_empty() {
+            self.codes = vec![Counter::default(); 256];
+        }
+        for &code in codes {
+            if let Some(c) = self.codes.get_mut(code as usize) {
+                c.pressed = true;
+            }
+            let named = match code {
+                0x0D => Some(0),
+                0x20 => Some(1),
+                0x5A => Some(2),
+                0x26 => Some(3),
+                0x28 => Some(4),
+                0x25 => Some(5),
+                0x27 => Some(6),
+                0x11 => Some(7),
+                0x58 => Some(KEY_X),
+                _ => None,
+            };
+            if let Some(i) = named {
+                self.keys[i].pressed = true;
+            }
+            self.last_key = code as i32;
+        }
+    }
+
     pub fn last_key(&self) -> i32 {
         self.last_key
     }
@@ -161,7 +240,11 @@ impl Controls {
             "_KEY_RIGHT" => 6,
             "_KEY_CTRL" => 7,
             "_KEY_X" => KEY_X,
-            _ => return None,
+            "_KEY_ANY" => {
+                let held = self.codes.iter().map(|c| c.value).filter(|v| *v > 0).max();
+                return Some(held.unwrap_or_else(|| self.codes.iter().map(|c| c.value).max().unwrap_or(0)));
+            }
+            other => return self.code(i64::from(virtual_key(other.strip_prefix("_KEY_")?)?)),
         };
         Some(self.keys[i].value)
     }

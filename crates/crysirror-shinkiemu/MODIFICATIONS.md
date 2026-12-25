@@ -3,7 +3,7 @@
 This crate connects the CrySirror player to ShinkiEMU's C ABI v4. The upstream
 repository is [xmoezzz/CrySirror](https://github.com/xmoezzz/CrySirror). The
 adapter is based on upstream commit
-`b234056f3b9777c3437fcf8754c36b6d9270124f`.
+`2692d046b0da7a07b14193eaaf3f80c98f2ef52f`.
 
 The YU-RIS entry shares a single ABI table across ERIS source, standalone
 YST, compiled ysbin and script version 119. Launch plans preserve the

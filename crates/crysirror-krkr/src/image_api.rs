@@ -10,6 +10,7 @@
 // A composed Canvas has no direct CPU image: use the shared capture dependency
 // for hit coverage, saves and pair effects, then retain its completed generation.
 // Never acknowledge an undecoded image as an opaque hit or a successful read.
+mod encoder;
 use crate::natives::*;
 use crysirror_core::{
     image_processing::{ImageInput, ImageProcessState},
@@ -240,13 +241,41 @@ pub(crate) struct LayerImageSave{
     // A bookmark encoder returns its octet to the suspended script. A
     // saveLayerImage call writes it atomically through the Save capability.
     destination:LayerImageDestination,
-    format:SaveFormat,
+    format:Option<SaveFormat>,
+    encoding:Option<crysirror_tasks::Task<Vec<u8>>>,
     input:Option<ImageInput>,
     job:Option<crysirror_core::image_processing::ImageJob>,
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum SaveFormat{Bmp(crysirror_image::bmp_encode::BmpDepth),Png,Jpeg(u8)}
-enum LayerImageDestination { File(String), Bookmark }
+#[derive(Clone,Copy,Debug,PartialEq)]
+enum SaveFormat{Bmp(crysirror_image::bmp_encode::BmpDepth),Png,Jpeg(u8),Gif,Tiff,WebP(Option<crysirror_image::WebpLossyOptions>),Draw(crysirror_image::raster_save::Format,crysirror_image::raster_save::Transform)}
+enum LayerImageDestination { File(String), Bookmark, ColorRegions(u32) }
+
+/// krkr2 dec49af9 layerExDraw/LayerExDraw.cpp. Both operations consume the
+/// completed image generation, including layers with no resident CPU pixels.
+pub(crate) fn draw_capture(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Variant>,op:&str)->Result<Variant>{
+    let h=this_of(rt,t,op)?;
+    if args.is_empty(){return Err(TjsError::bad_param_count())}
+    if !rt.host().can_suspend{return Err(unsupported(op,"a resumable layer capture"))}
+    if rt.host().image_save.is_some(){return Err(TjsError::runtime("layer capture pending"))}
+    let (destination,format,result)=if op=="getColorRegionRects"{
+        (LayerImageDestination::ColorRegions(args[0].to_integer()? as u32),None,Variant::Void)
+    }else{
+        let name=args[0].to_tjs_string()?;
+        if crate::storage::overlay_path(&name).map_err(|e|TjsError::runtime(e.to_string()))?.is_none(){
+            return Err(TjsError::runtime("invalid image destination"))
+        }
+        let mime=args.get(1).filter(|v|!matches!(v,Variant::Void)).map(Variant::to_tjs_string).transpose()?.unwrap_or_else(||"image/bmp".into());
+        let fmt=encoder::options(rt,&mime,args.get(2).and_then(Variant::object_handle))?;
+        (LayerImageDestination::File(name),Some(fmt),Variant::Integer(1))
+    };
+    seal_bitmap_batch(rt)?;
+    let layer=rt.host().layer(h)?;
+    if !layer.has_image{return Err(TjsError::runtime("not a drawable layer"))}
+    let input=layer.image_source.clone();
+    rt.host_mut().image_save=Some(LayerImageSave{encoding:None,layer:h.0,destination,format,input,job:None});
+    rt.request_suspend();
+    Ok(result)
+}
 /// Layer.saveLayerImage handler modes. The PackinOne bookmark encoder selects
 /// its JPEG quality separately from this mode string.
 fn save_format(mode:&str)->Option<SaveFormat>{
@@ -267,7 +296,19 @@ pub(crate) fn save_layer_image(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Varian
     let h=this_of(rt,t,M)?;
     let name=crate::natives::string(&args,0,M)?;
     let mode=if matches!(args.get(1),None|Some(Variant::Void)){"bmp".to_owned()}else{crate::natives::string(&args,1,M)?};
-    let Some(format)=save_format(&mode) else{
+    // krwic 0825de44 dllmain.cpp registers two additional save handlers.
+    let format=if rt.host().loaded_plugins.contains("krglhwebp.dll")
+        && (mode.to_ascii_lowercase().starts_with("webp") || mode.eq_ignore_ascii_case(".webp")) {
+        Some(encoder::webp(rt,args.get(2).and_then(Variant::object_handle))?)
+    }else{save_format(&mode).or_else(|| {
+        if !rt.host().loaded_plugins.contains("krwic.dll") { return None; }
+        match mode.to_ascii_lowercase().trim_start_matches('.') {
+            m if m.starts_with("gif") => Some(SaveFormat::Gif),
+            m if m.starts_with("tiff") => Some(SaveFormat::Tiff),
+            _ => None,
+        }
+    })};
+    let Some(format)=format else{
         return Err(if matches!(mode.to_ascii_lowercase().trim_start_matches('.'),"jpg"|"jpeg"|"tlg"|"tlg5"|"tlg6"){
             unsupported(&format!("{M} type {mode:?}"),"a registered layer-save handler for this mode")
         }else{
@@ -279,8 +320,36 @@ pub(crate) fn save_layer_image(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Varian
     if crate::storage::overlay_path(&name).map_err(|e|TjsError::runtime(e.to_string()))?.is_none(){
         return Err(TjsError::runtime(format!("{M}: {name:?} escapes the sandboxed savedata overlay")));
     }
-    rt.host_mut().image_save=Some(LayerImageSave{layer:h.0,destination:LayerImageDestination::File(name),format,input:layer.image_source,job:None});
+    rt.host_mut().image_save=Some(LayerImageSave{encoding:None,layer:h.0,destination:LayerImageDestination::File(name),format:Some(format),input:layer.image_source,job:None});
     rt.request_suspend();Ok(Variant::Void)
+}
+
+/// Legacy bookmarks append the saved variables after a BMP. PackinOne
+/// bookmarks use their own JPEG or PNG boundary. TLG files written into
+/// savedata (layerExSave) carry nothing after the image.
+pub(crate) fn load_save_thumbnail(
+    rt: &mut Rt,
+    layer: ObjectHandle,
+    name: &str,
+    mut bytes: Vec<u8>,
+) -> Result<Variant> {
+    if crysirror_image::tlg_size(&bytes).is_some() || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")) {
+        return crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes);
+    }
+    let end = if bytes.starts_with(b"BM") {
+        let field = |at: usize| {
+            let value = bytes.get(at..at + 4)?.try_into().ok()?;
+            usize::try_from(u32::from_le_bytes(value)).ok()
+        };
+        field(2).zip(field(10)).and_then(|(size, pixels)| {
+            (pixels >= 14 && pixels < size && size <= bytes.len()).then_some(size)
+        })
+    } else {
+        crate::plugin_ports::packinone::image_end(&bytes)
+    };
+    let end = end.ok_or_else(|| TjsError::runtime(format!("no valid BMP, JPEG or PNG thumbnail in `{name}`")))?;
+    bytes.truncate(end);
+    crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes)
 }
 
 pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg: bool, quality: u8) -> Result<Variant> {
@@ -295,9 +364,10 @@ pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg:
     if !source.has_image { return Ok(Variant::Void); }
     let input = source.image_source.clone();
     rt.host_mut().image_save = Some(LayerImageSave {
+        encoding:None,
         layer: layer.0,
         destination: LayerImageDestination::Bookmark,
-        format: if jpeg { SaveFormat::Jpeg(quality) } else { SaveFormat::Png },
+        format: Some(if jpeg { SaveFormat::Jpeg(quality) } else { SaveFormat::Png }),
         input, job: None,
     });
     rt.request_suspend();
@@ -305,6 +375,21 @@ pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg:
 }
 fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Result<bool>{
     let Some(mut save)=rt.host_mut().image_save.take() else{return Ok(true)};
+    if let Some(task)=save.encoding.as_mut(){
+        let Some(bytes)=task.try_take()? else{
+            rt.host_mut().image_save=Some(save);
+            return Ok(false)
+        };
+        match save.destination {
+            LayerImageDestination::File(name) => {
+                let job=rt.host().storage().map_err(|e|anyhow::anyhow!("{e}"))?.begin_write(&name,bytes.into()).map_err(|e|anyhow::anyhow!("{e}"))?;
+                rt.host_mut().writes.push_back(job);
+            }
+            LayerImageDestination::ColorRegions(_) => unreachable!(),
+            LayerImageDestination::Bookmark => rt.set_resume_value(Variant::Octet(bytes)),
+        }
+        return Ok(true)
+    }
     if save.job.is_none(){
         save.job=Some(match save.input.take(){
             Some(input)=>rt.host().images.as_ref().ok_or_else(||anyhow::anyhow!("image service absent"))?.begin_process(input,std::sync::Arc::from(&b"[]"[..]))?,
@@ -319,19 +404,42 @@ fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Res
         ImageProcessState::Failed(e)=>anyhow::bail!("Layer.saveLayerImage capture failed: {e}"),
         ImageProcessState::Ready(image)=>{
             let [width,height]=image.size();
-            let bytes=match save.format{
-                SaveFormat::Bmp(depth)=>crysirror_image::bmp_encode::encode_bmp(width,height,&image.rgba(),depth)?,
-                SaveFormat::Png=>crysirror_image::encode_png(&crysirror_image::ImageSurface{width,height,rgba:image.rgba().to_vec()})?,
-                SaveFormat::Jpeg(quality)=>crysirror_image::encode_jpeg(&crysirror_image::ImageSurface{width,height,rgba:image.rgba().to_vec()},quality)?,
-            };
-            match save.destination {
-                LayerImageDestination::File(name) => {
-                    let job=rt.host().storage().map_err(|e|anyhow::anyhow!("{e}"))?.begin_write(&name,bytes.into()).map_err(|e|anyhow::anyhow!("{e}"))?;
-                    rt.host_mut().writes.push_back(job);
+            if let LayerImageDestination::ColorRegions(color)=&save.destination{
+                let rects=crysirror_image::gdi_region::color_rectangles(&image.rgba(),[width,height],*color,65536)?;
+                let mut result=Vec::with_capacity(rects.len());
+                for rect in rects{
+                    let fields=rect.into_iter().map(|x|Variant::Real(x as f64)).collect();
+                    result.push(Variant::Object(rt.alloc_array_object(fields)));
                 }
-                LayerImageDestination::Bookmark => rt.set_resume_value(Variant::Octet(bytes)),
+                let list=rt.alloc_array_object(result);
+                rt.set_resume_value(Variant::Object(list));
+                return Ok(true)
             }
-            Ok(true)
+            let format=save.format.ok_or_else(||anyhow::anyhow!("missing layer encoder"))?;
+            // A captured generation is immutable. Only the VM owner publishes
+            // the worker's bytes to the save overlay or the bookmark caller.
+            if rt.host().image_encoders.is_none(){
+                rt.host_mut().image_encoders=Some(crysirror_tasks::TaskPool::new("krkr.encode",1,1)?);
+            }
+            save.job=None;
+            save.encoding=Some(rt.host().image_encoders.as_ref().unwrap().spawn(move |cancel|{
+                cancel.check()?;
+                let surface=||crysirror_image::ImageSurface{width,height,rgba:image.rgba().to_vec()};
+                let bytes=match format{
+                    SaveFormat::Bmp(depth)=>crysirror_image::bmp_encode::encode_bmp(width,height,&image.rgba(),depth)?,
+                    SaveFormat::Draw(format,transform)=>crysirror_image::raster_save::encode(surface(),format,transform)?,
+                    SaveFormat::WebP(Some(options))=>crysirror_image::encode_webp_lossy(width,height,&image.rgba(),options)?,
+                    SaveFormat::WebP(None)=>crysirror_image::encode_webp_lossless(&surface())?,
+                    SaveFormat::Gif=>crysirror_image::encode_gif(&surface())?,
+                    SaveFormat::Tiff=>crysirror_image::encode_tiff(&surface())?,
+                    SaveFormat::Png=>crysirror_image::encode_png(&surface())?,
+                    SaveFormat::Jpeg(quality)=>crysirror_image::encode_jpeg(&surface(),quality)?,
+                };
+                cancel.check()?;
+                Ok(bytes)
+            })?);
+            rt.host_mut().image_save=Some(save);
+            Ok(false)
         }
     }
 }
@@ -354,6 +462,8 @@ mod save_format_tests{
 pub(crate) struct PairPreparation{
     pub target:usize,pub source:usize,
     inputs:[Option<ImageInput>;2],
+    // Ordered pair passes that consume the captured target before the final pass.
+    preceding: Vec<(ImageInput, std::sync::Arc<[u8]>)>,
     captures:[Option<crysirror_core::image_processing::ImageJob>;2],
     effects:std::sync::Arc<[u8]>,
 }
@@ -374,7 +484,17 @@ fn poll_pair(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Res
         }
     }
     let [destination,source]=pair.inputs;
-    let input=ImageInput::Raster{destination:Box::new(destination.unwrap()),source:Box::new(source.unwrap())};
+    let mut destination = destination.unwrap();
+    for (texture, effects) in pair.preceding {
+        destination = ImageInput::Process {
+            input: Box::new(ImageInput::Raster {
+                destination: Box::new(destination),
+                source: Box::new(texture),
+            }),
+            effects,
+        };
+    }
+    let input=ImageInput::Raster{destination:Box::new(destination),source:Box::new(source.unwrap())};
     let job=rt.host().images.as_ref().ok_or_else(||anyhow::anyhow!("image service absent"))?.begin_process(input,pair.effects)?;
     rt.host_mut().image_job=Some((pair.target,job,[false;2],true));Ok(true)
 }
@@ -396,7 +516,12 @@ pub fn clip_alpha(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Variant>)->Result<V
     let clear=match args.get(7){None|Some(Variant::Void)=>None,Some(v)=>{let n=v.to_integer()? as i32;(0..=255).contains(&n).then_some(n as u8)}};
     let spec=crysirror_image::alpha_clip::AlphaClipRect{destination,source:source_rect,clip,clear,multiply_rgb:d.kind==12,self_source:target==source,clear_empty_alpha_only:true};
     let effects=serde_json::to_vec(&[crysirror_image::effects::ImageEffect::AlphaClipRect{spec}]).map_err(|e|TjsError::runtime(e.to_string()))?;
-    rt.host_mut().image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],effects:effects.into()});
+    let host = rt.host_mut();
+    host.image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],preceding:vec![],effects:effects.into()});
+    // onPaint often draws the unmasked source into the destination first.
+    // The Canvas worker needs to see those writes, but the presenter must
+    // keep the previous finished picture until this redraw returns.
+    host.bitmap_redraw_pending = true;
     rt.request_suspend();Ok(Variant::Void)
 }
 
@@ -408,8 +533,47 @@ pub(crate) fn begin_pair(rt:&mut Rt,target:ObjectHandle,source:ObjectHandle,effe
     let d=rt.host().layer(target)?.clone();let s=rt.host().layer(source)?.clone();
     if !d.has_image||!s.has_image{return Err(TjsError::runtime(format!("{what} requires drawable images")));}
     let effects=serde_json::to_vec(&[effect]).map_err(|e|TjsError::runtime(e.to_string()))?;
-    rt.host_mut().image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],effects:effects.into()});
+    rt.host_mut().image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],preceding:vec![],effects:effects.into()});
     rt.request_suspend();Ok(Variant::Void)
+}
+/// Capture the destination once. Every later pair consumes the previous
+/// immutable product in the same worker job and only the last result is published.
+pub(crate) fn begin_with_inputs(
+    rt: &mut Rt,
+    target: ObjectHandle,
+    passes: Vec<(ImageInput, crysirror_image::effects::ImageEffect)>,
+    what: &str,
+) -> Result<()> {
+    if !rt.host().can_suspend {
+        return Err(unsupported(what, "a resumable native boundary"));
+    }
+    if rt.host().image_job.is_some() || rt.host().image_pair.is_some() {
+        return Err(TjsError::runtime("native image operation already pending"));
+    }
+    let layer = rt.host().layer(target)?;
+    if !layer.has_image {
+        return Err(TjsError::runtime(format!("{what} requires a drawable image")));
+    }
+    if passes.len() > crysirror_core::image_processing::IMAGE_GRAPH_MAX_DEPTH / 2 {
+        return Err(TjsError::runtime("texture passes exceed image graph depth"));
+    }
+    let mut preceding = Vec::with_capacity(passes.len());
+    for (input, effect) in passes {
+        let bytes = serde_json::to_vec(&[effect]).map_err(|e| TjsError::runtime(e.to_string()))?;
+        preceding.push((input, std::sync::Arc::<[u8]>::from(bytes)));
+    }
+    let (source, effects) = preceding.pop().ok_or_else(|| TjsError::runtime("empty image passes"))?;
+    let inputs = [layer.image_source.clone(), Some(source)];
+    rt.host_mut().image_pair = Some(PairPreparation {
+        target: target.0,
+        source: usize::MAX,
+        inputs,
+        captures: [None, None],
+        preceding,
+        effects,
+    });
+    rt.request_suspend();
+    Ok(())
 }
 
 /// Prepare native mask coverage before consuming an input receipt. The same
@@ -533,8 +697,6 @@ pub(crate) fn queue_chain(
 }
 
 /// layerExImage (wamsoft 3aff625): six Layer methods onto shared ImageEffects.
-/// The adapter has no partial clip model, so effects cover the whole image as
-/// the native does with a full clip rectangle.
 pub fn install_ex_image(rt: &mut Rt) {
     let Some(class) = rt.global_member("Layer").object_handle() else {
         return;
@@ -559,7 +721,16 @@ pub fn install_ex_image(rt: &mut Rt) {
                 let hue = need_int(&a, 0, "Layer.modulate")? as i32;
                 let saturation = need_int(&a, 1, "Layer.modulate")? as i32;
                 let luminance = need_int(&a, 2, "Layer.modulate")? as i32;
-                begin(rt, t, json!({"kind":"hsl_modulate","hue":hue,"saturation":saturation,"luminance":luminance}))
+                let h = this_of(rt, t, "Layer.modulate")?;
+                let layer = rt.host().layer(h)?;
+                // layerExImage::reset offsets the buffer by the drawing clip.
+                // Expression redraws can reuse the already modulated body.
+                let size = [0, 0, layer.image_width, layer.image_height];
+                let Some(rect) = clip_rect(layer, size) else {
+                    return Ok(Variant::Void);
+                };
+                let rect = (rect != size).then_some(rect.map(|part| part as u32));
+                begin(rt, Some(h), json!({"kind":"hsl_modulate","hue":hue,"saturation":saturation,"luminance":luminance,"rect":rect}))
             }),
             ("noise", |rt, t, a| {
                 // Native: per channel (rand/RAND_MAX - 0.5) * level.

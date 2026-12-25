@@ -10,10 +10,11 @@ mod legacy_texture_uv55;
 mod legacy_texture55;
 mod legacy_globals55;
 mod legacy_global_texture55;
-pub(crate) use introspection::tag_id;
-pub(crate) use introspection::{info as shader_info, render_type_tag};
+pub(crate) use introspection::{render_pipeline_tag, tag_id};
+pub(crate) use introspection::{info as shader_info, render_type_tag, shader_tag};
 mod sprite_data;
 mod sprite_shapes;
+pub(crate) use sprite_shapes::physics_paths;
 mod pixel_data;
 pub(crate) mod pages;
 pub(crate) mod mips;
@@ -71,6 +72,49 @@ pub(crate) fn asset_fields(e: &Engine, id: i32) -> R<(Fields, Option<usize>)> {
     }
 }
 
+/// Named extra textures of a sprite (normal and mask maps), 2019.3 on.
+pub(super) fn secondary(e: &Engine, vm: &mut Runtime, sprite: i32) -> R<Vec<(String, Value)>> {
+    let (rows, file) = props::with_fields(e, sprite, |f, file| {
+        (props::field(f, "m_RD.secondaryTextures").cloned(), file)
+    })?;
+    let Some(managed::Value::Array(rows)) = rows else { return Ok(Vec::new()) };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let managed::Value::Struct(row) = row else { continue };
+        let texture = props::resolve_pointer(e, vm, file, row.pptr("texture"))?;
+        out.push((row.string("name").unwrap_or_default().to_owned(), texture));
+    }
+    Ok(out)
+}
+
+fn secondary_textures(vm: &mut Runtime, e: &Shared) {
+    const SPRITE: &str = "UnityEngine.Sprite";
+    on(vm, e, SPRITE, &["GetSecondaryTextureCount"], 0, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        Ok(Some(Value::I32(secondary(e, vm, id)?.len() as i32)))
+    });
+    on(vm, e, SPRITE, &["GetSecondaryTexture"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let index = usize::try_from(a[1].as_i32()?).unwrap_or(usize::MAX);
+        Ok(Some(secondary(e, vm, id)?.into_iter().nth(index).map_or(Value::Null, |(_, t)| t)))
+    });
+    on(vm, e, SPRITE, &["GetSecondaryTextures"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let rows = secondary(e, vm, id)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (name, texture) in rows {
+            let name = e.string(vm, &name)?.unwrap_or(Value::Null);
+            out.push(super::text::make_struct(e, vm, "UnityEngine.SecondarySpriteTexture", &[("name", name), ("texture", texture)])?);
+        }
+        super::extras::fill_array(vm, &a[1], out).map(|n| Some(Value::I32(n)))
+    });
+}
+
+/// Bytes of a texture's raw data, all levels.
+pub(super) fn raw_size(e: &Engine, id: i32) -> R<usize> {
+    Ok(textures::raw_data(e, id)?.len())
+}
+
 pub(crate) fn new_asset(e: &Engine, vm: &mut Runtime, wrapper: crysirror_dotnet::clr::ObjectRef, class: i32, name: &str, fields: Fields) -> R<i32> {
     if let Some(id) = e.world()?.try_id(&Value::Object(wrapper)) {
         return Ok(id);
@@ -113,7 +157,18 @@ pub(crate) fn material(e: &Engine, vm: &mut Runtime, id: i32) -> R<std::sync::Ar
 }
 
 /// Default values and property existence come from the assigned shader.
-fn declared_property(e: &Engine, material: &MaterialData, name: &str) -> R<Option<(i64, [f32; 4])>> {
+/// Every property the material stores or its shader declares, and the
+/// `_ST` vectors of its textures.
+pub(super) fn property_names(e: &Engine, material: &MaterialData) -> R<Vec<String>> {
+    let mut out: Vec<String> = material.floats.keys().chain(material.colors.keys()).cloned().collect();
+    out.extend(material.textures.keys().map(|t| format!("{t}_ST")));
+    if let Some(shader) = material.shader {
+        out.extend(introspection::info(e, shader)?.properties.iter().map(|p| p.name.clone()));
+    }
+    Ok(out)
+}
+
+pub(super) fn declared_property(e: &Engine, material: &MaterialData, name: &str) -> R<Option<(i64, [f32; 4])>> {
     let Some(shader) = material.shader else { return Ok(None) };
     let info = introspection::info(e, shader)?;
     Ok(info.properties.iter().find(|p| p.name == name).map(|p| (p.ty, p.default)))
@@ -168,6 +223,28 @@ pub(crate) fn find_shader(e: &Engine, vm: &mut Runtime, name: &str) -> R<Option<
             }
         }
     }
+    // The panel renderer implements the UI Toolkit shaders itself and only
+    // needs the objects its materials name.
+    let sub_shaders = Vec::new();
+    #[cfg(test)]
+    let sub_shaders = if name.starts_with("Probe/") { vec![crate::shader::SubShader::blank(48)] } else { sub_shaders };
+    if !sub_shaders.is_empty() || name.starts_with("Hidden/Internal-UIR") || name.starts_with("Hidden/UIE-") || name.starts_with("Hidden/Internal-UIE") {
+        let ty = e.managed_type(vm, "UnityEngine.Shader")?;
+        let shader = vm.new_object(&ty)?;
+        let _root = vm.root(shader)?;
+        let id = new_asset(e, vm, shader, CLASS_SHADER, name, Fields::default())?;
+        let info = crate::shader::ShaderInfo {
+            name: name.to_owned(),
+            fallback: String::new(),
+            sub_shaders,
+            texture_defaults: Default::default(),
+            properties: Vec::new(),
+            dependencies: Vec::new(),
+            keywords: Vec::new(),
+        };
+        e.gfx()?.parsed_shaders.insert(id, info.into());
+        return Ok(Some(id));
+    }
     Ok(None)
 }
 
@@ -178,6 +255,11 @@ pub(crate) fn shader_field_name(f: &Fields) -> String {
         .or_else(|| f.string("m_Name"))
         .unwrap_or("")
         .to_owned()
+}
+
+/// The stored bytes of a readable texture, bottom row first.
+pub(super) fn raw_texels(e: &Engine, id: i32) -> R<Vec<u8>> {
+    textures::raw_data(e, id)
 }
 
 /// Pixels of a texture (decoding serialized data once).
@@ -212,6 +294,7 @@ pub(crate) fn model_pixels(e: &Engine, id: i32) -> R<Option<Pixels>> {
 pub(crate) fn authored_program_bc(e: &Engine, id: i32, budget: u64, started: bool, full_size: bool)
     -> R<Option<(u64, Option<Vec<u8>>)>> {
     use crysirror_scene::program::{BcFormat, encode_bc_texture, encode_full_bc_texture};
+    if e.unity_version.starts_with("1.") && props::get_num(e, id, "m_Frame", 0.)? != 0. { return Ok(None); }
     if e.gfx()?.textures.contains_key(&id) || pages::resolve(e, id)? != id {
         return Ok(None);
     }
@@ -262,6 +345,7 @@ pub(crate) fn compact_program_bc_base(e: &Engine, id: i32) -> R<Option<(u64, Vec
             return Ok(None);
         }
     }
+    if e.unity_version.starts_with("1.") && props::get_num(e, id, "m_Frame", 0.)? != 0. { return Ok(None); }
     let (format, level, file) = {
         let world = e.world()?;
         let obj = world.obj(id)?;
@@ -297,9 +381,12 @@ fn serialized_pixels(e: &Engine, id: i32, mip: u32) -> R<Option<Pixels>> {
         if obj.class != CLASS_TEXTURE_2D { return Ok(None); }
         let Kind::Asset(asset) = &obj.kind else { return Ok(None) };
         let Some(fields) = &asset.fields else { return Ok(None) };
-        (crate::unity6::TextureLevel::select(fields, mip), asset.source.map(|s| s.file))
+        let image = if e.unity_version.starts_with("1.") { fields.int("m_Frame").unwrap_or(0) as u32 } else { 0 };
+        (crate::unity6::TextureLevel::select_image(fields, mip, image), asset.source.map(|s| s.file))
     };
-    let surface = {
+    let surface = if e.unity_version.starts_with("1.") {
+        level.and_then(crate::unity6::TextureLevel::decode_legacy)
+    } else {
         let files = e.files()?;
         level.and_then(|level| level.decode(&|path| texture_stream(&files, file, path)))
     };
@@ -533,7 +620,32 @@ pub(crate) struct SpriteInfo {
     pub pivot: Vec2,
     pub ppu: f32,
     pub texture: Option<i32>,
+}
 
+impl SpriteInfo {
+    /// Drawn rectangle (x0, y0, x1, y1) around the pivot, in units; a packed
+    /// sprite covers only its trimmed texture rectangle.
+    pub(crate) fn simple_rect(&self) -> [f32; 4] {
+        let (x, y) = (-self.pivot.x * self.rect[2] / self.ppu, -self.pivot.y * self.rect[3] / self.ppu);
+        if self.texture_rect[2] > 0.0 && self.texture_rect[3] > 0.0 {
+            let (x, y) = (x + self.texture_offset.x / self.ppu, y + self.texture_offset.y / self.ppu);
+            return [x, y, x + self.texture_rect[2] / self.ppu, y + self.texture_rect[3] / self.ppu];
+        }
+        [x, y, x + self.rect[2] / self.ppu, y + self.rect[3] / self.ppu]
+    }
+}
+
+/// Borrow a TextAsset in place. Only the mutable managed byte[] needs
+/// an independent copy. A Vec<Value> per byte dwarfs binary TextAssets.
+pub(super) fn script_bytes<'a>(world: &'a world::World, this: &Value) -> R<&'a [u8]> {
+    let Kind::Asset(asset) = &world.obj(world.id(this)?)?.kind else {
+        return Err(host("not a TextAsset"));
+    };
+    Ok(match asset.fields.as_ref().and_then(|f| f.get("m_Script")) {
+        Some(managed::Value::String(s)) => s.as_bytes(),
+        Some(managed::Value::Bytes(b)) => b,
+        _ => &[],
+    })
 }
 
 pub(crate) fn sprite(e: &Engine, vm: &mut Runtime, id: i32) -> R<SpriteInfo> {
@@ -545,7 +657,7 @@ pub(crate) fn sprite(e: &Engine, vm: &mut Runtime, id: i32) -> R<SpriteInfo> {
     let off = render.offset;
     let border = fl("m_Border", &[0.0; 4]);
     let pivot = fl("m_Pivot", &[0.5, 0.5]);
-    let ppu = props::floats(props::field(&f, "m_PixelsToUnits"), 1).map_or(100.0, |v| v[0]);
+    let ppu = f.float("m_PixelsToUnits").unwrap_or(100.0) as f32;
     let color = props::resolve_pointer(e, vm, render.file, render.color)?;
     let texture = e.world()?.try_id(&color);
     Ok(SpriteInfo {
@@ -597,7 +709,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             None => String::new(),
         };
         let id = new_asset(e, vm, this.as_object()?, CLASS_MATERIAL, &name, Fields::default())?;
-        let mut m = source.unwrap_or_default();
+        let mut m = source.unwrap_or_else(|| MaterialData { render_queue: -1, ..MaterialData::default() });
         if shader.is_some() {
             m.shader = shader;
         }
@@ -842,11 +954,42 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         g.gl.pass_material = Some(id);
         Ok(boolean(true))
     });
-    on(vm, e, MA, &["get_enableInstancing", "get_doubleSidedGI"], 0, false, |_, _, _| Ok(boolean(false)));
-    on(vm, e, MA, &["set_enableInstancing", "set_doubleSidedGI", "set_globalIlluminationFlags"], 1, false, |_, _, _| Ok(None));
+    on(vm, e, MA, &["get_enableInstancing"], 0, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        Ok(boolean(material(e, vm, id)?.instancing))
+    });
+    on(vm, e, MA, &["set_enableInstancing"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let on = bool_arg(&a[1])?;
+        update_material(e, vm, id, |m| m.instancing = on)?;
+        Ok(None)
+    });
+    on(vm, e, MA, &["get_doubleSidedGI"], 0, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        Ok(boolean(material(e, vm, id)?.double_sided_gi))
+    });
+    on(vm, e, MA, &["set_doubleSidedGI"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let on = bool_arg(&a[1])?;
+        update_material(e, vm, id, |m| m.double_sided_gi = on)?;
+        Ok(None)
+    });
+    on(vm, e, MA, &["set_globalIlluminationFlags"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let flags = managed::Value::Int(a[1].as_i32()?.into());
+        props::update_fields(e, id, |f| props::set_field(f, "m_LightmapFlags", flags))?;
+        Ok(None)
+    });
     on(vm, e, MA, &["GetTagImpl", "GetTag"], 3, false, |_, _, a| Ok(Some(a[3].clone())));
     on(vm, e, MA, &["GetFirstPropertyNameIdByAttribute"], 1, false, |_, _, _| Ok(Some(Value::I32(-1))));
-    on(vm, e, MA, &["SetBufferImpl"], 2, false, |_, _, _| Ok(None));
+    on(vm, e, MA, &["SetBufferImpl"], 2, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let name = e.gfx()?.property_name(a[1].as_i32()?);
+        let buffer = super::compute::binding_id(e, vm, &a[2])?;
+        let mut g = e.gfx()?;
+        if buffer == 0 { g.material_buffers.remove(&(id, name)); } else { g.material_buffers.insert((id, name), buffer); }
+        Ok(None)
+    });
 
     const SH: &str = "UnityEngine.Shader";
     on(vm, e, SH, &["Find"], 1, true, |e, vm, a| {
@@ -1023,6 +1166,16 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         pages::attach(&engine,vm,id,&a[6])?;
             Ok(None)
         });
+    // Through 4.1: no native texture, and before 3.5 no linear flag.
+    for arity in [5, 6] {
+        on(vm, e, T2, &["Internal_Create"], arity, true, |e, vm, a| {
+            let (w, h) = (a[1].as_i32()?, a[2].as_i32()?);
+            let id = create_texture(e, vm, &a[0], w, h, a[3].as_i32()?)?;
+            set_transfer(e, id, !a.get(5).map(bool_arg).transpose()?.unwrap_or(false))?;
+            mips::set_count(e, id, w, h, -1, bool_arg(&a[4])?)?;
+            Ok(None)
+        });
+    }
     // 2018+: Internal_CreateImpl(mono, w, h, mipCount, format, flags, nativeTex).
     on(vm, e, T2, &["Internal_CreateImpl"], 7, true, |e, vm, a| {
         let id = create_texture(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, super::graphics_format::texture_id(a[4].as_i32()?)?)?;
@@ -1334,7 +1487,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, SP, &["get_vertices", "GetVertices"], 0, false, move |e, vm, a| quad(e, vm, &a[0], 0));
     on(vm, e, SP, &["get_uv", "GetUV"], 0, false, move |e, vm, a| quad(e, vm, &a[0], 1));
     on(vm, e, SP, &["get_triangles", "GetTriangles"], 0, false, move |e, vm, a| quad(e, vm, &a[0], 2));
-    let create_sprite = |e: &Engine, vm: &mut Runtime, texture: &Value, rect: &Value, pivot: &Value, ppu: f32, border: Option<&Value>| -> R<Option<Value>> {
+    let create_sprite = |e: &Engine, vm: &mut Runtime, texture: &Value, rect: &Value, pivot: &Value, ppu: f32, border: Option<&Value>, shape: bool| -> R<Option<Value>> {
         let tex = e.world()?.try_id(texture);
         let r = e.layouts.rect(vm, rect)?;
         let p = e.layouts.vec2(vm, pivot)?;
@@ -1355,6 +1508,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             managed::Value::PPtr(crate::PPtr { file_id: props::INSTANCE_FILE, path_id: tex.map_or(0, i64::from) }),
         ));
         f.0.push(("m_RD".into(), managed::Value::Struct(rd)));
+        if shape {
+            sprite_shapes::request_fallback(&mut f);
+        }
         let ty = e.managed_type(vm, "UnityEngine.Sprite")?;
         let obj = vm.new_object(&ty)?;
         let id = new_asset(e, vm, obj, CLASS_SPRITE, "", f)?;
@@ -1362,10 +1518,30 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(Some(Value::Object(obj)))
     };
     // 2017.4: INTERNAL_CALL_Create(texture, ref rect, ref pivot, ppu, extrude, meshType, ref border, generateFallbackPhysicsShape)
-    on(vm, e, SP, &["INTERNAL_CALL_Create"], 8, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, Some(&a[6])));
-    on(vm, e, SP, &["CreateSprite_Injected"], 8, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, Some(&a[6])));
-    on(vm, e, SP, &["CreateSprite_Injected", "CreateSpriteWithoutTextureScripting_Injected"], 7, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, None));
-    on(vm, e, SP, &["CreateSpriteWithoutTextureScripting_Injected"], 4, true, move |e, vm, a| create_sprite(e, vm, &a[3], &a[0], &a[1], f32_arg(&a[2])?, None));
+    on(vm, e, SP, &["INTERNAL_CALL_Create"], 8, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, Some(&a[6]), bool_arg(&a[7])?));
+    on(vm, e, SP, &["CreateSprite_Injected"], 8, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, Some(&a[6]), bool_arg(&a[7])?));
+    // Since 2022.1 the last operand is the array of secondary textures.
+    on(vm, e, SP, &["CreateSprite_Injected", "CreateSpriteInternal_Injected"], 9, true, move |e, vm, a| {
+        let made = create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, Some(&a[6]), bool_arg(&a[7])?)?;
+        if let Some(sprite) = made.as_ref().filter(|_| !a[8].is_null()) {
+            let mut rows = Vec::new();
+            for row in vm.array_values(&a[8])? {
+                let (name, texture) = (super::extras::get_field(vm, &row, "name")?, super::extras::get_field(vm, &row, "texture")?);
+                let name = if name.is_null() { String::new() } else { text(vm, &name)? };
+                let id = e.world()?.try_id(&texture).map_or(0, i64::from);
+                rows.push(managed::Value::Struct(Fields(vec![
+                    ("texture".into(), managed::Value::PPtr(crate::PPtr { file_id: props::INSTANCE_FILE, path_id: id })),
+                    ("name".into(), managed::Value::String(name)),
+                ])));
+            }
+            let id = e.world()?.id(sprite)?;
+            props::update_fields(e, id, |f| props::set_field(f, "m_RD.secondaryTextures", managed::Value::Array(rows)))?;
+        }
+        Ok(made)
+    });
+    secondary_textures(vm, e);
+    on(vm, e, SP, &["CreateSprite_Injected", "CreateSpriteWithoutTextureScripting_Injected"], 7, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, None, false));
+    on(vm, e, SP, &["CreateSpriteWithoutTextureScripting_Injected"], 4, true, move |e, vm, a| create_sprite(e, vm, &a[3], &a[0], &a[1], f32_arg(&a[2])?, None, false));
 
     const DU: &str = "UnityEngine.Sprites.DataUtility";
     // 2017: static DataUtility calls; 2018+: Sprite instance calls.
@@ -1402,18 +1578,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     const TA: &str = "UnityEngine.TextAsset";
-    // Borrow the script in place. Only the mutable managed byte[] needs
-    // an independent copy. A Vec<Value> per byte dwarfs binary TextAssets.
-    fn script_bytes<'a>(world: &'a world::World, this: &Value) -> R<&'a [u8]> {
-        let Kind::Asset(asset) = &world.obj(world.id(this)?)?.kind else {
-            return Err(host("not a TextAsset"));
-        };
-        Ok(match asset.fields.as_ref().and_then(|f| f.get("m_Script")) {
-            Some(managed::Value::String(s)) => s.as_bytes(),
-            Some(managed::Value::Bytes(b)) => b,
-            _ => &[],
-        })
-    }
     on(vm, e, TA, &["get_bytes", "GetPreviewBytes"], 0, false, |e, vm, a| {
         let b = script_bytes(&*e.world()?, &a[0])?.to_vec();
         Ok(Some(Value::Object(vm.new_byte_array(b)?)))
@@ -1493,7 +1657,11 @@ pub(crate) fn load_image_into(e: &Engine, id: i32, bytes: &[u8], readable: bool)
 
 /// A new Texture2D holding a decoded PNG/JPEG file, or null.
 pub(crate) fn texture_from_image(e: &Engine, vm: &mut Runtime, bytes: &[u8], readable: bool) -> R<Value> {
-    let ty = e.managed_type(vm, "UnityEngine.Texture2D")?;
+    let ty = e.managed_type(vm, if e.unity_version.starts_with("1.2.") {
+        "UnityEngine.FileTexture"
+    } else {
+        "UnityEngine.Texture2D"
+    })?;
     let obj = vm.new_object(&ty)?;
     let _root = vm.root(obj)?;
     let mut f = Fields::default();

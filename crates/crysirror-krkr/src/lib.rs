@@ -19,6 +19,12 @@
 #![forbid(unsafe_code)]
 // TjsError is the vendored VM's error type; its size is not ours to change.
 #![allow(clippy::result_large_err)]
+#[cfg(not(target_arch = "wasm32"))]
+mod sqlite_plugin;
+mod script_plugins;
+mod clipboard;
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+mod flash_player;
 mod province;
 mod native_pad;
 mod fftgraph;
@@ -72,17 +78,36 @@ mod wf_plugins;
 mod layer_ex;
 mod province_ex;
 mod system_ex;
+mod binary_stream;
+mod memfile_plugin;
+mod media;
+mod minizip_plugin;
+mod sigcheck_plugin;
+mod layer_ex_save;
+mod record_plugins;
+mod host_plugins;
+mod expat_plugin;
 mod wv_decoder;
 mod multitrack;
 mod msdf_plugin;
+mod richtext_plugin;
 
 mod plugin_ports;
 
 mod surfaces;
 mod system_plugins;
 mod offline_plugins;
+mod ole;
 mod get_sample;
 mod http_plugin;
+mod httpserv;
+mod visual_plugins;
+mod gles;
+mod gpu_canvas;
+mod resource_rw;
+mod tft_save;
+mod messenger;
+mod progress;
 mod wrapper_plugins;
 
 mod storage_plugins;

@@ -463,7 +463,7 @@ pub(crate) fn draw_sky(
             pass,
             false,
             false,
-            Some(pass),
+            PassChoice::Sky(pass),
             Default::default(),
         )?
         else {
@@ -491,7 +491,7 @@ pub(crate) fn draw_sky(
             samplers: r.samplers,
             state,
             queue: 1000 + pass as u16,
-            skin: None,
+            shared: Vec::new(), skin: None,
         });
     }
     // The weather render target changes independently of the base sky
