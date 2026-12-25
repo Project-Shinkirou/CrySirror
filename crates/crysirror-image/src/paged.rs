@@ -379,7 +379,10 @@ mod tests {
         assert_eq!(layout.logical_size(), [3072, 6656]);
         assert_eq!(layout.allocated_slots().count(), 292);
         assert_eq!(layout.allocated_bytes(), 76_546_048);
-        assert!(crate::rgba_len(3072, 6656).is_err());
+        let dense = crate::rgba_len(3072, 6656).unwrap();
+        assert!(dense > crate::MAX_DECODED_BYTES);
+        assert!(dense <= crate::MAX_SURFACE_BYTES);
+        assert!(crate::rgba_len(8192, 8192).is_err());
         assert!(
             PagedImageLayout::from_tile_regions([4096, 4096], [3, 3], &[[0, 0, 3, 3]]).is_err()
         );

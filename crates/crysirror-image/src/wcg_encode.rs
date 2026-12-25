@@ -197,7 +197,7 @@ mod tests {
         let mut rgba = Vec::new();
         for i in 0..w * h {
             // Runs, rare words and enough distinct words for long codes.
-            let v = if i % 5 < 3 { 7 } else { (i * 2654435761u32 >> 7) as u8 };
+            let v = if i % 5 < 3 { 7 } else { (i.wrapping_mul(2654435761u32) >> 7) as u8 };
             rgba.extend([v, v.wrapping_mul(3), (i % 251) as u8, if i % 9 == 0 { 0 } else { 255 }]);
         }
         let b = encode_wcg(w, h, &rgba).unwrap();

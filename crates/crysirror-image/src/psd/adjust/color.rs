@@ -147,7 +147,8 @@ pub(super) fn correct(rgb: [u8; 3], absolute: bool, plates: &[[i16; 4]; 9]) -> [
     for i in 0..6 {
         let distance = (hue - i * 60).abs();
         let opacity = (45 - distance).clamp(0, 30) * 255 / 30;
-        if opacity > 0 {
+        // Achromatic pixels have no hue. Only the tonal plates below apply.
+        if range != 0 && opacity > 0 {
             apply(i as usize, opacity);
         }
     }
@@ -281,6 +282,7 @@ mod tests {
         let op = Adjustment::parse(b"selc", &plates)?.unwrap();
         assert!(op.apply([255, 0, 0])[0] < 2);
         assert_eq!(op.apply([255; 3]), [255; 3]);
+        assert_eq!(op.apply([128; 3]), [128; 3]);
         let mut g = vec![0, 1, 1, 0, 0, 0, 0, 0, 0, 2];
         for (pos, color) in [(0u32, [255u8, 0, 0]), (4096, [0, 0, 255])] {
             g.extend(pos.to_be_bytes());
