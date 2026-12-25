@@ -17,15 +17,6 @@ jobs:
     env:
       CORE_ATTRIBUTION: .shinki/attribution.json
       CORE_BRANCH: Shinki
-      CORE_MATRIX: >-
-        [
-          {"target":"x86_64-pc-windows-msvc","runner":"windows-2022"},
-          {"target":"x86_64-unknown-linux-gnu","runner":"ubuntu-24.04"},
-          {"target":"x86_64-apple-darwin","runner":"macos-15-intel"},
-          {"target":"aarch64-apple-darwin","runner":"macos-15"},
-          {"target":"aarch64-linux-android","runner":"ubuntu-24.04"},
-          {"target":"x86_64-linux-android","runner":"ubuntu-24.04"}
-        ]
     outputs:
       attribution: ${{ steps.release.outputs.attribution }}
       matrix: ${{ steps.release.outputs.matrix }}
@@ -61,8 +52,20 @@ jobs:
             echo "::error::Expected tag $version-shinki-$sequence for the tracked release identity"
             exit 1
           fi
-          matrix=$(jq -c '{include: .}' <<< "$CORE_MATRIX")
-          targets=$(jq -c 'map(.target) + ["aarch64-apple-ios","aarch64-unknown-linux-ohos"]' <<< "$CORE_MATRIX")
+          plan=.shinki/native-release.json
+          git ls-files --error-unmatch -- "$plan" >/dev/null
+          targets=$(jq -ce --arg tag "$GITHUB_REF_NAME" '
+            select(.plugin_id == "CrySirror" and .tag == $tag) | .targets' "$plan")
+          matrix=$(jq -ce '
+            def runner:
+              if . == "x86_64-pc-windows-msvc" then "windows-2022"
+              elif . == "x86_64-unknown-linux-gnu" or endswith("-linux-android") then "ubuntu-24.04"
+              elif . == "x86_64-apple-darwin" then "macos-15-intel"
+              elif . == "aarch64-apple-darwin" or . == "aarch64-apple-ios" then "macos-15"
+              elif . == "aarch64-unknown-linux-ohos" then "windows-2025"
+              else error("unrecognized target") end;
+            {include: map({target: ., runner: runner,
+              mobile: (endswith("-apple-ios") or endswith("-linux-ohos"))})}' <<< "$targets")
           {
             printf 'attribution=%s\n' "$CORE_ATTRIBUTION"
             printf 'matrix=%s\ntargets=%s\n' "$matrix" "$targets"
@@ -74,12 +77,14 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@35f7db403eb294afccc65f199e60c99a5656f984
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@25a25540aeda6428fdb636bf2aef7814b140cf5d
     with:
-      corekit-rev: 35f7db403eb294afccc65f199e60c99a5656f984
+      corekit-rev: 25a25540aeda6428fdb636bf2aef7814b140cf5d
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
-      mode: standalone
+      mode: ${{ matrix.mobile && 'signed-input' || 'standalone' }}
+      platform-setup: ${{ matrix.mobile }}
+      archive-signed-input: ${{ matrix.mobile }}
       plugin-id: CrySirror
       producer: crysirror-shinkiemu
       attribution: ${{ needs.preflight.outputs.attribution }}
@@ -87,62 +92,15 @@ jobs:
       timeout-minutes: 330
       upload: true
 
-  mobile:
-    needs: preflight
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-ios
-            runner: '["macos-15"]'
-          - target: aarch64-unknown-linux-ohos
-            runner: '["windows-2025"]'
-    uses: ./.github/workflows/shinkiemu-mobile.yml
-    with:
-      target: ${{ matrix.target }}
-      runner: ${{ matrix.runner }}
-      attribution: ${{ needs.preflight.outputs.attribution }}
-
   publish:
-    needs: [preflight, stage, mobile]
+    needs: [preflight, stage]
     permissions:
       contents: write
       actions: read
-    runs-on: ubuntu-24.04
-    concurrency:
-      group: publish-core-${{ github.ref }}
-      cancel-in-progress: false
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: producer
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: Project-Shinkirou/ShinkiEMU-CoreKit
-          ref: e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
-          path: corekit
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          path: staged
-          pattern: standalone-CrySirror-*
-      - name: Verify and publish the complete target matrix
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGETS: ${{ needs.preflight.outputs.targets }}
-          ATTRIBUTION: ${{ needs.preflight.outputs.attribution }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          args=()
-          for receipt in staged/*/receipt.json; do
-            args+=(--artifact "${receipt%/*}")
-          done
-          python -B producer/.shinki/mobile-package.py --corekit corekit publish \
-            --source producer --repo "https://github.com/$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
-            --tag "$GITHUB_REF_NAME" --plugin-id CrySirror --targets "$TARGETS" \
-            --attribution "$ATTRIBUTION" --publish "${args[@]}"
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@25a25540aeda6428fdb636bf2aef7814b140cf5d
+    with:
+      corekit-rev: 25a25540aeda6428fdb636bf2aef7814b140cf5d
+      plugin-id: CrySirror
+      attribution: ${{ needs.preflight.outputs.attribution }}
+      targets: ${{ needs.preflight.outputs.targets }}
+      artifact-pattern: '*-CrySirror-*'
