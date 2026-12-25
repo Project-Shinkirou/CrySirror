@@ -5,11 +5,43 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 
 def git(*args, data=None):
     return subprocess.check_output(["git", *args], input=data).decode().strip()
+
+
+def merge_zip_features(base, adapter, upstream, tree):
+    """Handle only the independently added zip lock entry with SDK deflate."""
+    def lock(ref):
+        return git("show", ref + ":Cargo.lock") + "\n"
+
+    def package(text):
+        return [p for p in tomllib.loads(text)["package"] if p["name"] == "zip"]
+
+    if package(lock(base)):
+        raise ValueError("review changes to existing zip dependency")
+    ours, = package(lock(adapter))
+    theirs, = package(lock(upstream))
+    sdk = set(ours.pop("dependencies"))
+    deps = set(theirs.pop("dependencies"))
+    if (ours != theirs or ours["version"] != "9.10.1"
+            or ours.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
+            or not re.fullmatch("[a-f0-9]{64}", ours.get("checksum", ""))
+            or sdk - deps != {"zopfli", "windows-sys 0.61.2"}
+            or "windows-sys 0.101.0" not in deps):
+        raise ValueError("review zip dependency resolution")
+    # Only this independently added block may contain conflict markers.
+    # Cargo selected the upstream Windows binding and the SDK's zopfli feature.
+    pattern = r'(?ms)^\[\[package\]\]\nname = "zip"\n.*?(?=^\[\[package\]\]|\Z)'
+    entry, = re.findall(pattern, lock(upstream))
+    entry = entry.replace('\n]\n', '\n "zopfli",\n]\n')
+    result, count = re.subn(pattern, lambda _: entry, lock(tree))
+    if count != 1 or package(result) != [dict(theirs, dependencies=sorted(deps | {"zopfli"}))]:
+        raise ValueError("review merged Cargo.lock")
+    return result
 
 
 def replay(adapter, upstream, previous):
@@ -28,17 +60,26 @@ def replay(adapter, upstream, previous):
             return previous
         git("merge-base", "--is-ancestor", old["upstream"], upstream)
         sequence += json.loads(git("show", previous + ":" + path))["release_sequence"]
+    resolved = None
     try:
-        tree = git("merge-tree", "--write-tree", "--merge-base=" + base, adapter, upstream)
+        tree = git("merge-tree", "--write-tree", "--name-only", "--no-messages",
+                   "--merge-base=" + base, adapter, upstream)
     except subprocess.CalledProcessError as error:
-        sys.stderr.buffer.write(error.output)
-        raise
+        tree, *conflicts = error.output.decode().splitlines()
+        if error.returncode != 1 or conflicts != ["Cargo.lock"]:
+            sys.stderr.buffer.write(error.output)
+            raise
+        resolved = merge_zip_features(base, adapter, upstream, tree)
     git("read-tree", tree)
     # Never import upstream workflow definitions into the organization fork.
     git("restore", "--source=" + adapter, "--staged", "--", ".github")
-    def put(name, content):
+    def put(name, content, mode="100644"):
         blob = git("hash-object", "-w", "--stdin", data=content.encode())
-        git("update-index", "--add", "--cacheinfo", "100644," + blob + "," + name)
+        git("update-index", "--add", "--cacheinfo", mode + "," + blob + "," + name)
+
+    if resolved is not None:
+        mode = git("ls-tree", adapter, "--", "Cargo.lock").split()[0]
+        put("Cargo.lock", resolved, mode)
 
     evidence.update(adapter_branch="nightly", release_sequence=sequence)
     evidence["upstream_identity"]["commit"] = upstream

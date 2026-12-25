@@ -18,3 +18,12 @@ For a local dry run, fetch upstream main with its history and run
 `python .shinki/nightly.py HEAD FETCH_HEAD ""` from the repository root.
 Pass the previous nightly commit as the final argument for an incremental run.
 The script writes Git objects using a temporary index and prints the new SHA.
+
+The sync step uses Python 3.11 or later. Source conflicts require a reviewed
+Shinki integration of the adapter delta against a new attribution base. For the
+independent addition of zip 9.10.1, the replay accepts only the reviewed
+registry identity and dependency difference. It keeps upstream's Windows
+binding and the SDK's zopfli feature. Other lock conflicts fail closed.
+Run `python -m unittest discover -s .shinki -p test_nightly.py` before
+changing that rule. Validate the candidate with Cargo's locked metadata
+in a separate worktree before adopting another dependency resolution.

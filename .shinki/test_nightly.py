@@ -1,0 +1,49 @@
+"""Regression tests for the reviewed lock-only nightly replay."""
+import json
+import tomllib
+import unittest
+from unittest.mock import patch
+
+import nightly
+
+
+def entry(deps):
+    return (
+        '[[package]]\nname = "zip"\nversion = "9.10.1"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        'checksum = "' + "a" * 64 + '"\ndependencies = [\n'
+        + "".join(f" {json.dumps(name)},\n" for name in deps) + "]\n"
+    )
+
+
+class ZipReplay(unittest.TestCase):
+    def setUp(self):
+        self.locks = {
+            "base": "version = 4\npackage = []",
+            "adapter": entry(["flate2", "windows-sys 0.61.2", "zopfli"]),
+            "upstream": entry(["aes", "flate2", "windows-sys 0.101.0"]),
+            "tree": entry(["marker"]).replace(' "marker",', '<<<<<<< adapter\n=======\n>>>>>>> upstream'),
+        }
+
+    def merge(self):
+        with patch.object(nightly, "git", lambda _, path: self.locks[path.split(":")[0]].strip()):
+            return nightly.merge_zip_features("base", "adapter", "upstream", "tree")
+
+    def test_cargo_feature_union(self):
+        self.assertEqual(tomllib.loads(self.merge()), tomllib.loads(
+            entry(["aes", "flate2", "windows-sys 0.101.0", "zopfli"])))
+
+    def test_changed_package_or_sdk_feature_requires_review(self):
+        for old, new in [("9.10.1", "9.10.2"), ("zopfli", "other"), ("a" * 64, "b" * 64)]:
+            with self.subTest(old=old), patch.dict(self.locks):
+                self.locks["adapter"] = self.locks["adapter"].replace(old, new)
+                with self.assertRaises(ValueError):
+                    self.merge()
+
+    def test_existing_zip_and_unrelated_conflicts_require_review(self):
+        with patch.dict(self.locks, base=self.locks["adapter"]):
+            with self.assertRaises(ValueError):
+                self.merge()
+        self.locks["tree"] += '[[package]]\n<<<<<<< unrelated\n'
+        with self.assertRaises(ValueError):
+            self.merge()
