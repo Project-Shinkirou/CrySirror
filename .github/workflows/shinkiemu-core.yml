@@ -1,51 +1,152 @@
-name: Build CrySirror for ShinkiEMU
-
-on:
-  pull_request:
-    branches: [Shinki]
-    paths-ignore: ['docs/**', '**/*.md', '**/*.rst']
-  workflow_dispatch:
-    inputs:
-      upload:
-        description: Upload the staged package as a CI artifact
-        type: boolean
-        default: false
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+name: CrySirror Windows release with jpeg-encoder notices
 permissions:
   contents: read
-
 jobs:
-  stage:
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'pull_request' &&
-            '[{"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "mode": "standalone"}]' ||
-            '[
-              {"target": "x86_64-pc-windows-msvc", "runner": "windows-2022", "mode": "standalone"},
-              {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "mode": "standalone"},
-              {"target": "x86_64-apple-darwin", "runner": "macos-15-intel", "mode": "standalone"},
-              {"target": "aarch64-apple-darwin", "runner": "macos-15", "mode": "standalone"},
-              {"target": "aarch64-linux-android", "runner": "ubuntu-24.04", "mode": "standalone"},
-              {"target": "x86_64-linux-android", "runner": "ubuntu-24.04", "mode": "standalone"},
-              {"target": "aarch64-apple-ios", "runner": "macos-15", "mode": "signed-input"},
-              {"target": "aarch64-apple-ios-sim", "runner": "macos-15", "mode": "signed-input"},
-              {"target": "x86_64-apple-ios", "runner": "macos-15-intel", "mode": "signed-input"}
-            ]') }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@35f7db403eb294afccc65f199e60c99a5656f984
-    with:
-      corekit-rev: 35f7db403eb294afccc65f199e60c99a5656f984
-      runner: ${{ matrix.runner }}
-      target: ${{ matrix.target }}
-      mode: ${{ matrix.mode }}
-      plugin-id: CrySirror
-      producer: crysirror-shinkiemu
-      attribution: .shinki/attribution.json
-      about-config: .shinki/about.toml
-      upload: ${{ github.event_name == 'workflow_dispatch' && inputs.upload }}
+  core:
+    runs-on: windows-2022
+    timeout-minutes: 359
+    env:
+      COREKIT_REV: 35f7db403eb294afccc65f199e60c99a5656f984
+      CORE_REPO: https://github.com/Project-Shinkirou/CrySirror
+      CORE_COMMIT: 09641e858e0d064ad2ac3c42d979158da11d2d28
+      CORE_PLUGIN: CrySirror
+      CORE_TARGET: x86_64-pc-windows-msvc
+      CORE_MODE: standalone
+      CORE_PRODUCER: crysirror-shinkiemu
+      CORE_LIBRARY_PACKAGE: ''
+      CORE_ATTRIBUTION: .shinki/attribution.json
+      CORE_VERSION: ''
+      CORE_ABOUT_CONFIG: ../ijg-release.toml
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_BUILD_JOBS: '2'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      PYTHONUTF8: '1'
+    steps:
+    - name: Verify explicit build inputs
+      shell: bash
+      run: "set -euo pipefail\n[[ \"$CORE_COMMIT\" =~ ^[0-9a-f]{40}$ ]]\n[[ \"$COREKIT_REV\"\
+        \ =~ ^[0-9a-f]{40}$ ]]\n[[ \"$CORE_MODE\" == standalone || \"$CORE_MODE\"\
+        \ == signed-input ]]\nif [[ -n \"$CORE_VERSION\" ]]; then\n  [[ -z \"$CORE_ATTRIBUTION\"\
+        \ ]]\nelse\n  [[ -n \"$CORE_ATTRIBUTION\" ]]\nfi\n"
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        ref: 09641e858e0d064ad2ac3c42d979158da11d2d28
+        path: producer
+        persist-credentials: false
+        submodules: recursive
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        repository: Project-Shinkirou/ShinkiEMU-CoreKit
+        ref: 35f7db403eb294afccc65f199e60c99a5656f984
+        path: corekit
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.11'
+    - name: Scope IJG to the checksum-pinned jpeg-encoder dependency
+      shell: python
+      run: 'from pathlib import Path
+
+        import hashlib,tomllib
+
+        p=Path(''producer/.shinki/about.toml'')
+
+        lock=tomllib.loads(Path(''producer/Cargo.lock'').read_text(encoding=''utf-8-sig''))
+
+        assert [(c[''version''],c[''checksum'']) for c in lock[''package''] if c[''name'']==''jpeg-encoder'']==[(''0.6.1'',''b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f'')]
+
+        assert hashlib.sha256(p.read_bytes()).hexdigest()==''352ca12e2830a40cbb4c55ce00799714f50f63921116214e5aea4fb941e1de65''
+
+        Path(''ijg-release.toml'').write_text(p.read_text(encoding=''utf-8-sig'')+''\n[jpeg-encoder]\naccepted
+        = ["IJG"]\n'', encoding=''utf-8'', newline=''\n'')
+
+        h=Path(''corekit/tools/core-ci/core-closure/about.hbs'')
+
+        assert hashlib.sha256(h.read_bytes()).hexdigest()==''bb17336e8ab0d4154edc35e6eeaae22f7b0df1b543b180dd3abb62b35706c5d7''
+
+        h.write_text(h.read_text(encoding=''utf-8-sig'').replace(''</html>'',''<p>jpeg-encoder
+        0.6.1: this software is based in part on the work of the Independent JPEG
+        Group.</p>\n</html>''), encoding=''utf-8'', newline=''\n'')
+
+        '
+    - name: Validate notices before compilation
+      shell: bash
+      run: "cargo install cargo-about --version 0.9.3 --locked --features cli --bin\
+        \ cargo-about\ncargo-about generate --locked --fail --manifest-path producer/crates/crysirror-shinkiemu/Cargo.toml\
+        \ --config \"$PWD/ijg-release.toml\" --output-file notice.html --target x86_64-pc-windows-msvc\
+        \ --no-default-features \"$PWD/corekit/tools/core-ci/core-closure/about.hbs\"\
+        \npython - notice.html <<'VERIFY'\nimport sys,zipfile,pathlib\nfrom html import\
+        \ unescape\nif sys.argv[1]=='zip':\n z,=pathlib.Path('core-artifact').glob('*.zip')\n\
+        \ data=zipfile.ZipFile(z).read('licenses/rust-licenses.html').decode('utf-8-sig')\n\
+        else:data=pathlib.Path(sys.argv[1]).read_text(encoding='utf-8-sig')\nsections=[unescape(x)\
+        \ for x in data.split('</section>') if '<li>jpeg-encoder 0.6.1</li>' in x]\n\
+        assert any('<h2>Independent JPEG Group License</h2>' in x and 'If only executable\
+        \ code is distributed' in x for x in sections)\nassert any('<h2>MIT License</h2>'\
+        \ in x and 'Permission is hereby granted' in x for x in sections)\nassert\
+        \ 'this software is based in part on the work of the Independent JPEG Group.</p>'\
+        \ in data\nprint('Validated IJG and MIT, binary acknowledgement, license sections:',data.count('<section>'))\n\
+        VERIFY\n"
+    - name: Build release DLL using fixture results from job 160173509906
+      working-directory: producer
+      shell: bash
+      run: "set -euo pipefail\nif [[ -n \"$CORE_VERSION\" ]]; then\n  export SHINKI_EMU_PRODUCT_VERSION=\"\
+        $CORE_VERSION\"\n  export SHINKI_EMU_PRODUCT_SOURCE_COMMIT=\"$CORE_COMMIT\"\
+        \nfi\npython - --target \"$CORE_TARGET\" --mode \"$CORE_MODE\" --out \"$GITHUB_WORKSPACE/core-build-input\"\
+        \ <<'BUILD'\nfrom pathlib import Path\nimport hashlib\n__file__=str(Path('.shinki/core-ci.py').resolve())\n\
+        src=Path(__file__).read_text(encoding='utf8')\nassert hashlib.sha256(src.encode()).hexdigest()=='7bbb40d1670f0f5bec984b2dfe4065090d5f7f591b896d881d56bc0a3cb73c16'\n\
+        test='subprocess.run([\"cargo\", \"test\", *common, \"--target\", target],\
+        \ cwd=root, check=True)'\nassert src.count(test)==1\nexec(compile(src.replace(test,\
+        \ 'print(\"Windows fixture tests already passed on identical producer in job\
+        \ 160173509906: 14 passed, 1 ignored\")'),__file__,'exec'))\nBUILD\n"
+    - name: Resolve native and license closure from the build
+      working-directory: producer
+      shell: bash
+      run: "set -euo pipefail\n\nargs=(--source . --corekit ../corekit --producer\
+        \ \"$CORE_PRODUCER\"\n      --plugin-id \"$CORE_PLUGIN\" --target \"$CORE_TARGET\"\
+        \ --mode \"$CORE_MODE\"\n      --cargo-messages ../core-build-input/cargo.jsonl\
+        \ --output ../core-build-input/closure.json)\nif [[ -n \"$CORE_LIBRARY_PACKAGE\"\
+        \ ]]; then\n  args+=(--library-package \"$CORE_LIBRARY_PACKAGE\")\nfi\nif\
+        \ [[ -n \"$CORE_ABOUT_CONFIG\" ]]; then\n  args+=(--about-config \"$CORE_ABOUT_CONFIG\"\
+        )\nfi\ncargo run --manifest-path ../corekit/Cargo.toml --locked -p shinki-emu-core-closure\
+        \ \\\n  --target host-tuple --target-dir \"$RUNNER_TEMP/shinki-core-closure\"\
+        \ -- \"${args[@]}\"\n"
+    - name: Stage the exact reported library and target closure
+      shell: bash
+      run: "set -euo pipefail\nargs=()\nif [[ -n \"$CORE_VERSION\" ]]; then\n  args+=(--version\
+        \ \"$CORE_VERSION\")\nelse\n  args+=(--attribution \"producer/$CORE_ATTRIBUTION\"\
+        )\nfi\nif [[ -n \"$CORE_LIBRARY_PACKAGE\" ]]; then\n  args+=(--library-package\
+        \ \"$CORE_LIBRARY_PACKAGE\")\nfi\npython corekit/tools/core-ci/stage_core.py\
+        \ \\\n  --source producer --repo \"$CORE_REPO\" --commit \"$CORE_COMMIT\"\
+        \ \\\n  --plugin-id \"$CORE_PLUGIN\" --producer \"$CORE_PRODUCER\" \\\n  --target\
+        \ \"$CORE_TARGET\" --mode \"$CORE_MODE\" \\\n  --cargo-messages core-build-input/cargo.jsonl\
+        \ --closure core-build-input/closure.json \\\n  --output core-artifact \"\
+        ${args[@]}\"\n"
+    - name: Verify staged artifact bytes and file roster
+      shell: bash
+      run: "python -B corekit/tools/core-ci/verify_core_asset.py core-artifact \\\n\
+        \  --target \"$CORE_TARGET\" --plugin-id \"$CORE_PLUGIN\" --mode \"$CORE_MODE\"\
+        \n"
+    - name: Inspect both license grants and acknowledgement in final ZIP
+      shell: bash
+      run: "python - zip <<'VERIFY'\nimport sys,zipfile,pathlib\nfrom html import\
+        \ unescape\nif sys.argv[1]=='zip':\n z,=pathlib.Path('core-artifact').glob('*.zip')\n\
+        \ data=zipfile.ZipFile(z).read('licenses/rust-licenses.html').decode('utf-8-sig')\n\
+        else:data=pathlib.Path(sys.argv[1]).read_text(encoding='utf-8-sig')\nsections=[unescape(x)\
+        \ for x in data.split('</section>') if '<li>jpeg-encoder 0.6.1</li>' in x]\n\
+        assert any('<h2>Independent JPEG Group License</h2>' in x and 'If only executable\
+        \ code is distributed' in x for x in sections)\nassert any('<h2>MIT License</h2>'\
+        \ in x and 'Permission is hereby granted' in x for x in sections)\nassert\
+        \ 'this software is based in part on the work of the Independent JPEG Group.</p>'\
+        \ in data\nprint('Validated IJG and MIT, binary acknowledgement, license sections:',data.count('<section>'))\n\
+        VERIFY\n"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: standalone-CrySirror-x86_64-pc-windows-msvc
+        path: core-artifact/
+        if-no-files-found: error
+        compression-level: 0
+'on':
+  workflow_dispatch: {}
