@@ -1,51 +1,102 @@
-name: Build CrySirror for ShinkiEMU
-
-on:
-  pull_request:
-    branches: [Shinki]
-    paths-ignore: ['docs/**', '**/*.md', '**/*.rst']
-  workflow_dispatch:
-    inputs:
-      upload:
-        description: Upload the staged package as a CI artifact
-        type: boolean
-        default: false
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+name: OpenHarmony release input with verified compiler-rt
 permissions:
   contents: read
-
 jobs:
-  stage:
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'pull_request' &&
-            '[{"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "mode": "standalone"}]' ||
-            '[
-              {"target": "x86_64-pc-windows-msvc", "runner": "windows-2022", "mode": "standalone"},
-              {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "mode": "standalone"},
-              {"target": "x86_64-apple-darwin", "runner": "macos-15-intel", "mode": "standalone"},
-              {"target": "aarch64-apple-darwin", "runner": "macos-15", "mode": "standalone"},
-              {"target": "aarch64-linux-android", "runner": "ubuntu-24.04", "mode": "standalone"},
-              {"target": "x86_64-linux-android", "runner": "ubuntu-24.04", "mode": "standalone"},
-              {"target": "aarch64-apple-ios", "runner": "macos-15", "mode": "signed-input"},
-              {"target": "aarch64-apple-ios-sim", "runner": "macos-15", "mode": "signed-input"},
-              {"target": "x86_64-apple-ios", "runner": "macos-15-intel", "mode": "signed-input"}
-            ]') }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@35f7db403eb294afccc65f199e60c99a5656f984
-    with:
-      corekit-rev: 35f7db403eb294afccc65f199e60c99a5656f984
-      runner: ${{ matrix.runner }}
-      target: ${{ matrix.target }}
-      mode: ${{ matrix.mode }}
-      plugin-id: CrySirror
-      producer: crysirror-shinkiemu
-      attribution: .shinki/attribution.json
-      about-config: .shinki/about.toml
-      upload: ${{ github.event_name == 'workflow_dispatch' && inputs.upload }}
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      CORE_TARGET: aarch64-unknown-linux-ohos
+      CORE_ATTRIBUTION: .shinki/attribution.json
+      CARGO_BUILD_JOBS: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      SOURCE_COMMIT: 09641e858e0d064ad2ac3c42d979158da11d2d28
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: producer
+        persist-credentials: false
+        submodules: recursive
+        ref: 09641e858e0d064ad2ac3c42d979158da11d2d28
+    - uses: actions/checkout@v4
+      with:
+        repository: Project-Shinkirou/ShinkiEMU-CoreKit
+        ref: e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
+        path: corekit
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - name: Verify pinned CLI 26.0.0.821 and stage the target SDK
+      shell: bash
+      run: "set -euo pipefail\nexport job=\"$RUNNER_TEMP\"\ncase \"$CORE_TARGET\"\
+        \ in\n  *-linux-ohos)\n    if [[ -z \"${OHOS_SDK_NATIVE:-}\" ]]; then\n  \
+        \    (\n        cd \"$job\"\n        base=https://github.com/ErBWs/ohos-sdk/releases/download/26.0.0.821\n\
+        \        for part in aa ab; do\n          curl -fsSL --retry 3 --proto '=https'\
+        \ --proto-redir '=https' --max-time 1200 \\\n            \"$base/ohos-sdk-linux-amd64.tar.gz.$part\"\
+        \ -o \"sdk.$part\"\n        done\n        sha256sum -c <<'DIGESTS'\n4321eb328558169e9531594139910a42b1c88057fb09f852be85ff2487e6adbc\
+        \  sdk.aa\n26e9ae251e761fbc9ec4e7ad780b5b291130e7824af2324167530941e11ad592\
+        \  sdk.ab\nDIGESTS\n        mkdir ohos-sdk\n        cat sdk.aa sdk.ab | tar\
+        \ -xzf - -C ohos-sdk --wildcards '*/openharmony/native/*'\n      )\n     \
+        \ export OHOS_SDK_NATIVE=\"$job/ohos-sdk/command-line-tools/sdk/default/openharmony/native\"\
+        \n    fi\n    test -x \"$OHOS_SDK_NATIVE/llvm/bin/clang++\"\n    test -d \"\
+        $OHOS_SDK_NATIVE/sysroot/usr/lib/${CORE_TARGET/-unknown/}\"\n    ;;\nesac\n\
+        echo \"OHOS_SDK_NATIVE=$OHOS_SDK_NATIVE\" >> \"$GITHUB_ENV\"\n"
+    - name: Verify AArch64 cache flush with the exact compiler-rt before compiling
+      shell: bash
+      run: "set -euo pipefail\nd=\"$OHOS_SDK_NATIVE\"\nbin=\"$d/llvm/bin\"\ncc=(\"\
+        $bin/clang\" --target=aarch64-linux-ohos --sysroot=\"$d/sysroot\" --ld-path=\"\
+        $bin/ld.lld\")\nlib=$(\"${cc[@]}\" --rtlib=compiler-rt -print-libgcc-file-name)\n\
+        if [[ ! -f \"$lib\" ]]; then\n  mapfile -t libs < <(find \"$d/llvm\" -name\
+        \ 'libclang_rt.builtins.a' -path '*/aarch64-linux-ohos/*' -o -name 'libclang_rt.builtins-aarch64*.a'\
+        \ -path '*ohos*')\n  printf '%s\\n' \"${libs[@]}\"\n  [[ ${#libs[@]} == 1\
+        \ ]]\n  lib=${libs[0]}\nfi\n[[ \"$lib\" == \"$d/\"* && \"$lib\" == *builtins*.a\
+        \ ]]\nsha256sum \"$lib\"\n\"$bin/llvm-nm\" --defined-only \"$lib\" > defined.txt\n\
+        grep -E ' [Tt] __clear_cache$' defined.txt\necho 'extern void __clear_cache(void*,void*);\
+        \ void flush(void *a,void *b){ __clear_cache(a,b); }' > flush.c\n\"${cc[@]}\"\
+        \ -fPIC -fno-builtin -c flush.c -o flush.o\n\"$bin/llvm-nm\" -u flush.o |\
+        \ grep __clear_cache\nlink=(\"${cc[@]}\" -shared -nodefaultlibs -Wl,-z,defs\
+        \ flush.o -o flush.so)\nif \"${link[@]}\" 2>negative.txt; then exit 1; fi\n\
+        grep 'undefined symbol: __clear_cache' negative.txt\n\"${link[@]}\" \"$lib\"\
+        \n\"$bin/llvm-readelf\" -h flush.so | grep AArch64\n\"$bin/llvm-nm\" --defined-only\
+        \ flush.so |grep -E ' [tT] __clear_cache$'\n\"$bin/llvm-objdump\" -d --disassemble-symbols=__clear_cache\
+        \ flush.so > disassembly.txt\ngrep -E 'ic[[:space:]]+ivau|dc[[:space:]]+cvau|isb|dsb'\
+        \ disassembly.txt\necho \"CACHE_RT=$lib\" >> \"$GITHUB_ENV\"\n"
+    - name: Compile and resolve the target closure
+      working-directory: producer
+      shell: bash
+      run: "set -euo pipefail\nif [[ \"$RUNNER_OS\" == Windows ]]; then\n  # Git Bash\
+        \ adds its own link.exe ahead of the Visual Studio paths.\n  vc_bin=\"$(cygpath\
+        \ -u \"$VCToolsInstallDir\")/bin/Hostx64/x64\"\n  test -f \"$vc_bin/link.exe\"\
+        \n  export PATH=\"$vc_bin:$PATH\"\nfi\nRUSTFLAGS=\"-C link-arg=${CACHE_RT:?}\"\
+        \ python -B .shinki/core-ci.py --target \"$CORE_TARGET\" --mode signed-input\
+        \ --out ../build-input\ncargo install cargo-about -j 1 --locked --version\
+        \ 0.9.3 --features cli --bin cargo-about\ncargo run -j 1 --manifest-path ../corekit/Cargo.toml\
+        \ --locked -p shinki-emu-core-closure \\\n  --target host-tuple --target-dir\
+        \ ../closure-target -- --source . --corekit ../corekit \\\n  --producer crysirror-shinkiemu\
+        \ --plugin-id CrySirror --target \"$CORE_TARGET\" --mode signed-input \\\n\
+        \  --about-config .shinki/about.toml --cargo-messages ../build-input/cargo.jsonl\
+        \ \\\n  --output ../build-input/closure.json\n"
+    - name: Stage and validate the v2 ZIP
+      shell: bash
+      run: "set -euo pipefail\npython -B corekit/tools/core-ci/stage_core.py --source\
+        \ producer \\\n  --repo \"https://github.com/$GITHUB_REPOSITORY\" --commit\
+        \ \"$SOURCE_COMMIT\" \\\n  --attribution \"producer/$CORE_ATTRIBUTION\" --target\
+        \ \"$CORE_TARGET\" --mode signed-input \\\n  --plugin-id CrySirror --producer\
+        \ crysirror-shinkiemu --cargo-messages build-input/cargo.jsonl \\\n  --closure\
+        \ build-input/closure.json --output signed-input\npython -B producer/.shinki/mobile-package.py\
+        \ --corekit corekit package \\\n  --source producer --stage signed-input --target\
+        \ \"$CORE_TARGET\" --plugin-id CrySirror \\\n  --producer crysirror-shinkiemu\
+        \ --library-package crysirror-shinkiemu \\\n  --cargo-messages build-input/cargo.jsonl\
+        \ --closure build-input/closure.json --output mobile-zip\n"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: standalone-CrySirror-aarch64-unknown-linux-ohos
+        path: mobile-zip/
+        if-no-files-found: error
+        compression-level: 0
+'on':
+  workflow_dispatch: {}
