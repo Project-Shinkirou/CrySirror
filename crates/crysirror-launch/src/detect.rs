@@ -373,7 +373,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         }
     }
     if with_ext(&names, "hcb").next().is_some() {
-        return rfvp(dir, &names, &name);
+        return rfvp(dir, &names, &name, nls);
     }
     if let Some(adv) = find(&names, "Advdata") {
         let root = dir.join(adv);
@@ -1588,7 +1588,7 @@ fn nscript_canvas(bytes: &[u8]) -> Result<[u32; 2]> {
     Ok(canvas)
 }
 
-fn rfvp(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
+fn rfvp(dir: &SourcePath, names: &[String], name: &str, nls: Option<&str>) -> Result<Plan> {
     let scripts: Vec<_> = with_ext(names, "hcb").collect();
     ensure!(
         scripts.len() == 1,
@@ -1598,7 +1598,7 @@ fn rfvp(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
     let bytes = read_bounded(dir, scripts[0], 64 * 1024 * 1024)?;
     let parser = crysirror_rfvp_vm::script::parser::Parser::from_bytes(
         bytes,
-        crysirror_rfvp_vm::script::parser::Nls::ShiftJIS,
+        nls.filter(|s| !s.is_empty() && *s != "auto").unwrap_or("sjis").parse()?,
     )?;
     ensure!(
         parser.get_game_mode() <= 15,

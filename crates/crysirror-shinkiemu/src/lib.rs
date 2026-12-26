@@ -60,7 +60,7 @@ const ENGINES: [Engine; 34] = [
         upstream: "Siglus",
         family: "siglus",
         plugin: "crysirror-siglus",
-        configuration: COMMON_CONFIGURATION,
+        configuration: SIGLUS_CONFIGURATION,
     },
     Engine {
         upstream: "BGI",
@@ -78,7 +78,7 @@ const ENGINES: [Engine; 34] = [
         upstream: "RFVP",
         family: "fvp",
         plugin: "crysirror-fvp",
-        configuration: FAVORITE_SOFTPAL_CONFIGURATION,
+        configuration: SJIS_GBK_UTF8_CONFIGURATION,
     },
     Engine {
         upstream: "NScripter",
@@ -156,7 +156,7 @@ const ENGINES: [Engine; 34] = [
         upstream: "CMVS",
         family: "cmvs",
         plugin: "crysirror-cmvs",
-        configuration: COMMON_CONFIGURATION,
+        configuration: CMVS_CONFIGURATION,
     },
     Engine {
         upstream: "CVNS",
@@ -494,11 +494,34 @@ const REALLIVE_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
 const AVG32_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
     b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"big5" => b"Big5", b"utf8" => b"UTF-8",
 );
-const FAVORITE_SOFTPAL_CONFIGURATION: &[abi::ConfigField] =
+const SJIS_GBK_UTF8_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"utf8" => b"UTF-8");
 const NSCRIPTER_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Shift-JIS", b"utf8" => b"UTF-8");
-const BGI_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)");
+const FONT_FACE_INDEX: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"font_face_index"),
+    label: abi::Bytes::from_static(b"Font face index"),
+    group: abi::Bytes::from_static(b"Display"),
+    default_value: abi::ConfigValue {
+        kind: abi::VALUE_INTEGER,
+        ..QLIE_DISC_CHECK.default_value
+    },
+    integer_max: 65535,
+    description: abi::Bytes::from_static(b"Zero-based face in the selected font collection."),
+    ..QLIE_DISC_CHECK
+};
+const HIDPI_TEXT: abi::ConfigField = abi::ConfigField {
+    id: abi::Bytes::from_static(b"hidpi_text"),
+    label: abi::Bytes::from_static(b"High DPI text"),
+    group: abi::Bytes::from_static(b"Display"),
+    description: abi::Bytes::from_static(b"Use high-resolution BGI text rasterization when supported."),
+    ..QLIE_DISC_CHECK
+};
+const SIGLUS_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(FONT_FACE_INDEX);
+const CMVS_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
+    b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"utf8" => b"UTF-8"; FONT_FACE_INDEX
+);
+const BGI_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)"; FONT_FACE_INDEX; HIDPI_TEXT);
 const N2SYSTEM_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"utf8" => b"UTF-8");
 const SOFTPAL_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
@@ -541,6 +564,24 @@ static CONFIG_PATHS: abi::ConfigPathsV1 = abi::ConfigPathsV1 {
     fields: CONFIG_PATH_FIELDS.as_ptr(),
     count: CONFIG_PATH_FIELDS.len(),
 };
+
+// Patch profiles use game-relative fonts. Resolve only beneath the game,
+// leaving absolute files selected through the host picker unchanged.
+fn resolve_font(game: &Path, font: &Path) -> Result<std::path::PathBuf, Failure> {
+    if font.is_absolute() {
+        check_font_file(font)?;
+        return Ok(font.to_owned());
+    }
+    let invalid = || Failure::new(abi::INVALID_ARGUMENT, "CRYSIRROR_FONT_PATH", "Invalid game-relative font");
+    if !font.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Err(invalid());
+    }
+    let root = game.canonicalize().map_err(|_| invalid())?;
+    let file = root.join(font).canonicalize().map_err(|_| invalid())?;
+    if !file.starts_with(root) { return Err(invalid()); }
+    check_font_file(&file)?;
+    Ok(file)
+}
 
 fn check_font_file(path: &Path) -> Result<(), Failure> {
     const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
@@ -657,6 +698,8 @@ unsafe fn session_options<const INDEX: usize>(
                     .map(str::to_owned)
             }
             "launch_arguments" => options.launch_arguments = parse_launch_arguments(text_value()?)?,
+            "font_face_index" => options.font_face_index = entry.value.integer as u32,
+            "hidpi_text" => options.hidpi_text = entry.value.integer == 1,
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
             "screen_text" => options.screen_text = entry.value.integer == 1,
             "mixed_resource_names" => options.mixed_resource_names = entry.value.integer == 1,
@@ -1006,8 +1049,9 @@ unsafe extern "C" fn open<const INDEX: usize>(
             options.window_input.as_ref().map(|_| request.host.window),
         );
         session::check_cancelled(&services)?;
+        let mut options = options;
         if let Some(font) = &options.font_path {
-            check_font_file(font)?;
+            options.font_path = Some(resolve_font(path, font)?);
         }
         detect::<INDEX>(path, options.nls.as_deref(), false)?;
         session::check_cancelled(&services)?;
@@ -1378,6 +1422,17 @@ mod tests {
     }
 
     #[test]
+    fn patch_font_is_bounded_by_the_game_root() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        std::fs::create_dir_all(game.join("font")).unwrap();
+        std::fs::write(game.join("font/test.ttf"), b"OTTO").unwrap();
+        std::fs::write(root.path().join("outside.ttf"), b"OTTO").unwrap();
+        assert_eq!(resolve_font(&game,Path::new("font/test.ttf")).unwrap(),game.join("font/test.ttf").canonicalize().unwrap());
+        assert!(resolve_font(&game,Path::new("../outside.ttf")).is_err());
+    }
+
+    #[test]
     fn config_paths_describes_and_checks_fonts() {
         for api in APIS.iter().chain([&PACKAGE_API]) {
             let mut output = ptr::null();
@@ -1477,6 +1532,7 @@ mod tests {
         nls::<5>("bgi", b"utf8");
         nls::<6>("softpal", b"big5");
         nls::<7>("rfvp", b"big5");
+        nls::<20>("cmvs", b"big5");
         nls::<8>("nscripter", b"gbk");
         nls::<17>("n2system", b"gbk");
 
@@ -1631,6 +1687,28 @@ mod tests {
             core::installed_state_dir(&before, "fixture").unwrap(),
             core::installed_state_dir(&after, "fixture").unwrap(),
         );
+    }
+
+    #[test]
+    fn integrated_display_options_follow_their_adapter() {
+        let face = entry(b"font_face_index", abi::VALUE_INTEGER, b"", 2);
+        let hidpi = entry(b"hidpi_text", abi::VALUE_BOOL, b"", 1);
+        assert!(unsafe { session_options::<7>(&[face]) }.is_err());
+        assert!(unsafe { session_options::<4>(&[hidpi]) }.is_err());
+        let options = unsafe { session_options::<5>(&[face, hidpi]) }.unwrap();
+        let mut plan = crysirror_launch::detect::Plan {
+            engine: "BGI",
+            project: serde_json::json!({"clients": [
+                {"adapter": "bgi", "config": {}},
+                {"adapter": "rfvp", "config": {}},
+            ]}),
+            profiles: Default::default(),
+            mounts: Vec::new(),
+            evidence: Vec::new(),
+        };
+        options.configure(&mut plan);
+        assert_eq!(plan.project["clients"][0]["config"], serde_json::json!({"font_face_index":2,"hidpi_text":true}));
+        assert_eq!(plan.project["clients"][1]["config"], serde_json::json!({}));
     }
 
     #[test]
@@ -1839,6 +1917,7 @@ mod tests {
                 "crysirror-reallive" => "reallive",
                 "crysirror-avg32" => "avg32",
                 "crysirror-fvp" => "rfvp",
+                "crysirror-cmvs" => "cmvs",
                 "crysirror-softpal" => "softpal",
                 "crysirror-onscripter" => "nscripter",
                 "crysirror-ethornell" => "bgi",
@@ -1875,6 +1954,8 @@ mod tests {
                 | "crysirror-naughty-dog" => expected.push("rendering_path"),
                 "crysirror-krkr" => expected.extend(["launch_arguments", "locale"]),
                 "crysirror-softpal" => expected.push("lang"),
+                "crysirror-cmvs" | "crysirror-siglus" => expected.push("font_face_index"),
+                "crysirror-ethornell" => expected.extend(["font_face_index", "hidpi_text"]),
                 _ => {}
             }
             assert_eq!(

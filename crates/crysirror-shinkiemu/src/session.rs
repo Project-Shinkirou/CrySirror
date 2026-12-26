@@ -40,6 +40,8 @@ pub(super) struct Options {
     pub(super) captions: Option<crate::captions::Capture>,
     pub(super) font_path: Option<PathBuf>,
     pub(super) nls: Option<String>,
+    pub(super) font_face_index: u32,
+    pub(super) hidpi_text: bool,
     pub(super) softpal_language: Option<String>,
     pub(super) kirikiri_locale: Option<String>,
     pub(super) rendering_path: RenderingPath,
@@ -61,6 +63,8 @@ impl Default for Options {
             captions: None,
             font_path: None,
             nls: None,
+            font_face_index: 0,
+            hidpi_text: false,
             softpal_language: None,
             kirikiri_locale: None,
             rendering_path: RenderingPath::Raster,
@@ -81,6 +85,12 @@ impl Options {
     pub(super) fn configure(&self, plan: &mut crysirror_launch::detect::Plan) {
         // boot_headless_game selects the installed save directory before this callback.
         for client in plan.project["clients"].as_array_mut().into_iter().flatten() {
+            if self.font_face_index != 0 && matches!(client["adapter"].as_str(), Some("cmvs" | "siglus" | "bgi")) {
+                client["config"]["font_face_index"] = self.font_face_index.into();
+            }
+            if self.hidpi_text && client["adapter"] == "bgi" {
+                client["config"]["hidpi_text"] = true.into();
+            }
             if client["adapter"] == "krkr" {
                 let config = &mut client["config"];
                 for (name, value) in &self.launch_arguments {
