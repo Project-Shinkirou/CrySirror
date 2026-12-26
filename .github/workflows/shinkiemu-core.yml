@@ -1,29 +1,28 @@
-name: CrySirror Windows release with jpeg-encoder notices
+name: CrySirror 14 remaining Apple and Android release packages
 permissions:
   contents: read
 jobs:
   core:
-    runs-on: windows-2022
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 359
     env:
       COREKIT_REV: 35f7db403eb294afccc65f199e60c99a5656f984
       CORE_REPO: https://github.com/Project-Shinkirou/CrySirror
       CORE_COMMIT: 09641e858e0d064ad2ac3c42d979158da11d2d28
       CORE_PLUGIN: CrySirror
-      CORE_TARGET: x86_64-pc-windows-msvc
-      CORE_MODE: standalone
+      CORE_TARGET: ${{ matrix.target }}
+      CORE_MODE: ${{ matrix.mode }}
       CORE_PRODUCER: crysirror-shinkiemu
       CORE_LIBRARY_PACKAGE: ''
       CORE_ATTRIBUTION: .shinki/attribution.json
       CORE_VERSION: ''
       CORE_ABOUT_CONFIG: ../ijg-release.toml
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-      CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_BUILD_JOBS: '2'
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: 'false'
       PYTHONUTF8: '1'
+      CARGO_INCREMENTAL: '0'
     steps:
     - name: Verify explicit build inputs
       shell: bash
@@ -74,13 +73,13 @@ jobs:
         '
     - name: Validate notices before compilation
       shell: bash
-      run: "cargo install cargo-about --version 0.9.3 --locked --features cli --bin\
-        \ cargo-about\ncargo-about generate --locked --fail --manifest-path producer/crates/crysirror-shinkiemu/Cargo.toml\
-        \ --config \"$PWD/ijg-release.toml\" --output-file notice.html --target x86_64-pc-windows-msvc\
-        \ --no-default-features \"$PWD/corekit/tools/core-ci/core-closure/about.hbs\"\
-        \npython - notice.html <<'VERIFY'\nimport sys,zipfile,pathlib\nfrom html import\
-        \ unescape\nif sys.argv[1]=='zip':\n z,=pathlib.Path('core-artifact').glob('*.zip')\n\
-        \ data=zipfile.ZipFile(z).read('licenses/rust-licenses.html').decode('utf-8-sig')\n\
+      run: "set -euo pipefail\ncargo install cargo-about --version 0.9.3 --locked\
+        \ --features cli --bin cargo-about\ncargo-about generate --locked --fail --manifest-path\
+        \ producer/crates/crysirror-shinkiemu/Cargo.toml --config \"$PWD/ijg-release.toml\"\
+        \ --output-file notice.html --target \"$CORE_TARGET\" --no-default-features\
+        \ \"$PWD/corekit/tools/core-ci/core-closure/about.hbs\"\npython - notice.html\
+        \ <<'VERIFY'\nimport sys,zipfile,pathlib\nfrom html import unescape\nif sys.argv[1]=='zip':\n\
+        \ z,=pathlib.Path('core-artifact').glob('*.zip')\n data=zipfile.ZipFile(z).read('licenses/rust-licenses.html').decode('utf-8-sig')\n\
         else:data=pathlib.Path(sys.argv[1]).read_text(encoding='utf-8-sig')\nsections=[unescape(x)\
         \ for x in data.split('</section>') if '<li>jpeg-encoder 0.6.1</li>' in x]\n\
         assert any('<h2>Independent JPEG Group License</h2>' in x and 'If only executable\
@@ -89,18 +88,13 @@ jobs:
         \ 'this software is based in part on the work of the Independent JPEG Group.</p>'\
         \ in data\nprint('Validated IJG and MIT, binary acknowledgement, license sections:',data.count('<section>'))\n\
         VERIFY\n"
-    - name: Build release DLL using fixture results from job 160173509906
+    - name: Prepare, test and build the target's core
       working-directory: producer
       shell: bash
       run: "set -euo pipefail\nif [[ -n \"$CORE_VERSION\" ]]; then\n  export SHINKI_EMU_PRODUCT_VERSION=\"\
         $CORE_VERSION\"\n  export SHINKI_EMU_PRODUCT_SOURCE_COMMIT=\"$CORE_COMMIT\"\
-        \nfi\npython - --target \"$CORE_TARGET\" --mode \"$CORE_MODE\" --out \"$GITHUB_WORKSPACE/core-build-input\"\
-        \ <<'BUILD'\nfrom pathlib import Path\nimport hashlib\n__file__=str(Path('.shinki/core-ci.py').resolve())\n\
-        src=Path(__file__).read_text(encoding='utf8')\nassert hashlib.sha256(src.encode()).hexdigest()=='7bbb40d1670f0f5bec984b2dfe4065090d5f7f591b896d881d56bc0a3cb73c16'\n\
-        test='subprocess.run([\"cargo\", \"test\", *common, \"--target\", target],\
-        \ cwd=root, check=True)'\nassert src.count(test)==1\nexec(compile(src.replace(test,\
-        \ 'print(\"Windows fixture tests already passed on identical producer in job\
-        \ 160173509906: 14 passed, 1 ignored\")'),__file__,'exec'))\nBUILD\n"
+        \nfi\npython .shinki/core-ci.py --target \"$CORE_TARGET\" --mode \"$CORE_MODE\"\
+        \ --out \"$GITHUB_WORKSPACE/core-build-input\"\n"
     - name: Resolve native and license closure from the build
       working-directory: producer
       shell: bash
@@ -124,11 +118,27 @@ jobs:
         \ \"$CORE_TARGET\" --mode \"$CORE_MODE\" \\\n  --cargo-messages core-build-input/cargo.jsonl\
         \ --closure core-build-input/closure.json \\\n  --output core-artifact \"\
         ${args[@]}\"\n"
+      if: matrix.mode == 'standalone'
     - name: Verify staged artifact bytes and file roster
       shell: bash
       run: "python -B corekit/tools/core-ci/verify_core_asset.py core-artifact \\\n\
         \  --target \"$CORE_TARGET\" --plugin-id \"$CORE_PLUGIN\" --mode \"$CORE_MODE\"\
         \n"
+      if: matrix.mode == 'standalone'
+    - name: Stage and validate the v2 ZIP
+      shell: bash
+      run: "set -euo pipefail\npython -B corekit/tools/core-ci/stage_core.py --source\
+        \ producer \\\n  --repo \"https://github.com/$GITHUB_REPOSITORY\" --commit\
+        \ \"$CORE_COMMIT\" \\\n  --attribution \"producer/$CORE_ATTRIBUTION\" --target\
+        \ \"$CORE_TARGET\" --mode signed-input \\\n  --plugin-id CrySirror --producer\
+        \ crysirror-shinkiemu --cargo-messages core-build-input/cargo.jsonl \\\n \
+        \ --closure core-build-input/closure.json --output signed-input\npython -B\
+        \ producer/.shinki/mobile-package.py --corekit corekit package \\\n  --source\
+        \ producer --stage signed-input --target \"$CORE_TARGET\" --plugin-id CrySirror\
+        \ \\\n  --producer crysirror-shinkiemu --library-package crysirror-shinkiemu\
+        \ \\\n  --cargo-messages core-build-input/cargo.jsonl --closure core-build-input/closure.json\
+        \ --output core-artifact\n"
+      if: matrix.mode == 'signed-input'
     - name: Inspect both license grants and acknowledgement in final ZIP
       shell: bash
       run: "python - zip <<'VERIFY'\nimport sys,zipfile,pathlib\nfrom html import\
@@ -144,9 +154,29 @@ jobs:
         VERIFY\n"
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
-        name: standalone-CrySirror-x86_64-pc-windows-msvc
+        name: standalone-CrySirror-${{ matrix.target }}
         path: core-artifact/
         if-no-files-found: error
         compression-level: 0
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        include:
+        - target: aarch64-linux-android
+          runner: ubuntu-24.04
+          mode: standalone
+        - target: x86_64-apple-darwin
+          runner: macos-15-intel
+          mode: standalone
+        - target: aarch64-apple-ios
+          runner: macos-15
+          mode: signed-input
+        - target: x86_64-linux-android
+          runner: ubuntu-24.04
+          mode: standalone
+        - target: aarch64-apple-darwin
+          runner: macos-15
+          mode: standalone
 'on':
   workflow_dispatch: {}
