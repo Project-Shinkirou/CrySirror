@@ -27,11 +27,16 @@ def merge_zip_features(base, adapter, upstream, tree):
     theirs, = package(lock(upstream))
     sdk = set(ours.pop("dependencies"))
     deps = set(theirs.pop("dependencies"))
+    # The Web-enabled adapter already uses upstream's Windows binding.
+    # Require exactly one reviewed binding on each side before comparing features.
+    sdk_windows = {d for d in sdk if d.split()[0] == "windows-sys"}
+    upstream_windows = {d for d in deps if d.split()[0] == "windows-sys"}
     if (ours != theirs or ours["version"] != "9.10.1"
             or ours.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
             or not re.fullmatch("[a-f0-9]{64}", ours.get("checksum", ""))
-            or sdk - deps != {"zopfli", "windows-sys 0.61.2"}
-            or "windows-sys 0.101.0" not in deps):
+            or sdk_windows not in ({"windows-sys 0.61.2"}, {"windows-sys 0.101.0"})
+            or upstream_windows != {"windows-sys 0.101.0"}
+            or (sdk - sdk_windows) - deps != {"zopfli"}):
         raise ValueError("review zip dependency resolution")
     # Only this independently added block may contain conflict markers.
     # Cargo selected the upstream Windows binding and the SDK's zopfli feature.

@@ -33,6 +33,21 @@ class ZipReplay(unittest.TestCase):
         self.assertEqual(tomllib.loads(self.merge()), tomllib.loads(
             entry(["aes", "flate2", "windows-sys 0.101.0", "zopfli"])))
 
+    def test_shared_windows_binding_keeps_both_feature_sets(self):
+        self.locks["adapter"] = entry(["flate2", "windows-sys 0.101.0", "zopfli"])
+        self.assertEqual(tomllib.loads(self.merge()), tomllib.loads(
+            entry(["aes", "flate2", "windows-sys 0.101.0", "zopfli"])))
+
+    def test_missing_unknown_or_multiple_windows_bindings_require_review(self):
+        for side in ("adapter", "upstream"):
+            for bindings in ([], ["windows-sys 0.59.0"],
+                             ["windows-sys 0.61.2", "windows-sys 0.101.0"]):
+                with self.subTest(side=side, bindings=bindings), patch.dict(self.locks):
+                    extra = "zopfli" if side == "adapter" else "aes"
+                    self.locks[side] = entry(["flate2", *bindings, extra])
+                    with self.assertRaises(ValueError):
+                        self.merge()
+
     def test_changed_package_or_sdk_feature_requires_review(self):
         for old, new in [("9.10.1", "9.10.2"), ("zopfli", "other"), ("a" * 64, "b" * 64)]:
             with self.subTest(old=old), patch.dict(self.locks):
