@@ -278,7 +278,11 @@ const QLIE_DISC_CHECK: abi::ConfigField = abi::ConfigField {
 const PATH_LIMIT: usize = 32_768;
 const INPUT_LIMIT: usize = 256;
 
-const RENDER_CAPS: abi::BehaviorQuery = abi::behaviors!(abi::CAP_CPU_SURFACE => 1, abi::CAP_RENDER_EXTENT => 1);
+const RENDER_CAPS: abi::BehaviorQuery = abi::behaviors!(
+    abi::CAP_CPU_SURFACE => 1,
+    abi::CAP_RENDER_EXTENT => 1,
+    b"shinki.emu.caption_output" => 1,
+);
 const RENDER_EXTENT: abi::RenderExtentSupport = abi::RenderExtentSupport {
     min: abi::Extent {
         width: 1,
@@ -1898,6 +1902,9 @@ mod tests {
             let selected = unsafe { directory.find(engine.plugin) }.unwrap();
             assert!(!ptr::eq(selected, package_api));
             let descriptor = describe_test_core(selected);
+            // Semantic scene captions do not replace the text rendered by the VM.
+            assert!(unsafe { descriptor.supports(b"shinki.emu.caption_output", 1) }.unwrap());
+            assert!(!unsafe { descriptor.supports(abi::CAP_TEXT_HOOK, 1) }.unwrap());
             assert_eq!(
                 row["plugin_id"],
                 unsafe { descriptor.plugin_id.text(128) }.unwrap()
