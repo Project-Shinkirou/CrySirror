@@ -99,6 +99,11 @@ def replay(adapter, upstream, previous):
     git("read-tree", tree)
     # Never import upstream workflow definitions into the organization fork.
     git("restore", "--source=" + adapter, "--staged", "--", ".github")
+    # The generated nightly has its own three-target inventory. Do not
+    # inherit the signed release plan or its stable-only AVG32 target.
+    git("update-index", "--force-remove", "--", ".shinki/native-release.json",
+        ".shinki/web-target.json", ".shinki/web-runtime.json")
+
     def put(name, content, mode="100644"):
         blob = git("hash-object", "-w", "--stdin", data=content.encode())
         git("update-index", "--add", "--cacheinfo", mode + "," + blob + "," + name)

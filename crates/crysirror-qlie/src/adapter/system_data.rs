@@ -577,7 +577,7 @@ impl QlieVm {
                 })?);
             }
         }
-        let started = std::time::Instant::now();
+        let started = PacingInstant::now();
         let bytes = self.system_data_bytes(m)?;
         let hash = digest(&bytes);
         if self.system_data.written == Some(hash) {

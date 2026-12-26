@@ -30,7 +30,7 @@ fn pacing_budget_exceeded(ms: u64) -> bool {
 }
 /// Structured pacing line for a frame-thread segment: the frozen budget bounds
 /// the `qlie-save-blocking` phases only.
-pub(super) fn log_pacing_frame(phase: &str, started: std::time::Instant) {
+pub(super) fn log_pacing_frame(phase: &str, started: PacingInstant) {
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     log::info!(
         target: "crysirror_qlie::pacing",

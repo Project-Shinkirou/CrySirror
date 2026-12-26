@@ -9,11 +9,24 @@ use crysirror_core::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Bounded overlays per client, matching the common compound-storage budget.
+/// Voice-bank layouts commonly contain more than 64 independently indexed packs.
+#[cfg(target_arch="wasm32")]
+pub const MAX_PROVIDER_MOUNTS: usize = 256;
+#[cfg(not(target_arch="wasm32"))]
+pub use crate::vfs::MAX_PROVIDER_MOUNTS;
+
+#[cfg(target_arch = "wasm32")]
+mod worker;
+
 /// Runtime filesystem router. Each injected handle already has one client's
 /// authority; the Runtime never derives a root from an ambient browser path.
 pub struct RuntimeStorage {
+    #[cfg(target_arch = "wasm32")]
+    mounted: BTreeMap<ClientId, Arc<worker::Mounted>>,
     #[cfg(not(target_arch = "wasm32"))]
     disk: Option<crate::vfs::DiskVfs>,
+    #[cfg(not(target_arch = "wasm32"))]
     clients: BTreeMap<ClientId, Arc<dyn ClientStorage>>,
     redirected: std::sync::RwLock<BTreeMap<ClientId, Arc<crysirror_resource::redirect::RedirectStorage>>>,
 }
@@ -22,6 +35,9 @@ impl RuntimeStorage {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             disk: None,
+            #[cfg(target_arch = "wasm32")]
+            mounted: clients.into_iter().map(|(id, root)| (id, Arc::new(worker::Mounted::new(root)))).collect(),
+            #[cfg(not(target_arch = "wasm32"))]
             clients,
             redirected: Default::default(),
         }
@@ -37,6 +53,9 @@ impl RuntimeStorage {
         if let Some(disk) = &self.disk {
             return disk.storage(client);
         }
+        #[cfg(target_arch="wasm32")]
+        { return Ok(self.mounted.get(&client).ok_or(Error::NotFound)?.clone()); }
+        #[cfg(not(target_arch="wasm32"))]
         self.clients.get(&client).cloned().ok_or(Error::NotFound)
     }
     pub fn mount_provider(
@@ -45,14 +64,18 @@ impl RuntimeStorage {
         point: &str,
         provider: Arc<dyn VfsProvider>,
     ) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = &mut self.disk {
-            return disk.mount_provider(client, point, provider);
+        #[cfg(target_arch="wasm32")]
+        { self.mounted.get(&client).ok_or(Error::NotFound)?.mount(point, provider, false) }
+        #[cfg(not(target_arch="wasm32"))]
+        {
+            if let Some(disk) = &mut self.disk {
+                return disk.mount_provider(client, point, provider);
+            }
+            // Provider-aware injected roots own their container routing. Reject
+            // before mutation rather than acknowledging an uninstalled archive.
+            let _ = (self.storage(client)?, point, provider);
+            Err(Error::Unsupported("mounting providers on injected storage"))
         }
-        // Provider-aware injected roots own their container routing. Reject
-        // before mutation rather than acknowledging an uninstalled archive.
-        let _ = (self.storage(client)?, point, provider);
-        Err(Error::Unsupported("mounting providers on injected storage"))
     }
     pub fn mount_fallback_provider(
         &mut self,
@@ -60,34 +83,44 @@ impl RuntimeStorage {
         point: &str,
         provider: Arc<dyn VfsProvider>,
     ) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = &mut self.disk {
-            return disk.mount_fallback_provider(client, point, provider);
+        #[cfg(target_arch="wasm32")]
+        { self.mounted.get(&client).ok_or(Error::NotFound)?.mount(point, provider, true) }
+        #[cfg(not(target_arch="wasm32"))]
+        {
+            if let Some(disk) = &mut self.disk {
+                return disk.mount_fallback_provider(client, point, provider);
+            }
+            let _ = (self.storage(client)?, point, provider);
+            Err(Error::Unsupported(
+                "mounting fallback providers on injected storage",
+            ))
         }
-        let _ = (self.storage(client)?, point, provider);
-        Err(Error::Unsupported(
-            "mounting fallback providers on injected storage",
-        ))
     }
     pub fn mount_loose_files(
         &mut self,
         client: ClientId,
         files: impl IntoIterator<Item = String>,
     ) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = &mut self.disk {
-            return disk.mount_loose_files(client, files);
+        #[cfg(target_arch="wasm32")]
+        { self.mounted.get(&client).ok_or(Error::NotFound)?.loose_files(files) }
+        #[cfg(not(target_arch="wasm32"))]
+        {
+            if let Some(disk) = &mut self.disk {
+                return disk.mount_loose_files(client, files);
+            }
+            let _ = (self.storage(client)?, files.into_iter().count());
+            Err(Error::Unsupported(
+                "mounting loose files on injected storage",
+            ))
         }
-        let _ = (self.storage(client)?, files.into_iter().count());
-        Err(Error::Unsupported(
-            "mounting loose files on injected storage",
-        ))
     }
     pub fn provider_mounts(&self, client: ClientId) -> Vec<(String, &'static str)> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = &self.disk {
             return disk.provider_mounts(client);
         }
+        #[cfg(target_arch="wasm32")]
+        if let Some(mounted)=self.mounted.get(&client){ return mounted.mounts(); }
         Vec::new()
     }
     #[cfg(not(target_arch = "wasm32"))]

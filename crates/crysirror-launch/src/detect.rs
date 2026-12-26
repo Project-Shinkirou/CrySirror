@@ -6,30 +6,45 @@
 //! profile, and produces a typed engine resource plan. Only data is read;
 //! no native executable or external launcher script runs.
 mod majiro;
+#[cfg(not(target_arch = "wasm32"))]
 mod silky;
+#[cfg(not(target_arch = "wasm32"))]
 mod cocos2d;
+#[cfg(not(target_arch = "wasm32"))]
 mod tyrano;
+#[cfg(not(target_arch = "wasm32"))]
 mod flash;
+#[cfg(not(target_arch = "wasm32"))]
 mod minori;
 mod exhibit;
 #[cfg(not(target_arch = "wasm32"))]
 mod rgss;
+#[cfg(not(target_arch = "wasm32"))]
 mod rpg2k;
+#[cfg(not(target_arch = "wasm32"))]
 mod wolf;
+#[cfg(not(target_arch = "wasm32"))]
 mod rmmv;
 #[cfg(not(target_arch = "wasm32"))]
 mod vnm;
+#[cfg(not(target_arch = "wasm32"))]
 mod renpy;
 mod amanatsu;
 #[cfg(feature = "unity-player")]
 mod unity;
+#[cfg(not(target_arch = "wasm32"))]
 mod naughty_dog;
+#[cfg(not(target_arch = "wasm32"))]
 mod cm3d2;
+#[cfg(not(target_arch = "wasm32"))]
 mod com3d2;
+#[cfg(not(target_arch = "wasm32"))]
 mod cmvs;
 mod system_nnn;
 mod system4;
+#[cfg(not(target_arch = "wasm32"))]
 mod bgi;
+#[cfg(not(target_arch = "wasm32"))]
 mod softpal;
 mod qlie;
 mod sugarpot;
@@ -38,13 +53,21 @@ mod n2system;
 mod malie;
 mod rscript;
 mod willplus;
+#[cfg(not(target_arch = "wasm32"))]
 mod aoi;
+#[cfg(not(target_arch = "wasm32"))]
 mod srpgstudio;
+#[cfg(not(target_arch = "wasm32"))]
 mod artemis;
+#[cfg(not(target_arch = "wasm32"))]
 mod bishop;
+#[cfg(not(target_arch = "wasm32"))]
 mod pasture;
+#[cfg(not(target_arch = "wasm32"))]
 mod kid;
+#[cfg(not(target_arch = "wasm32"))]
 mod livemaker;
+#[cfg(not(target_arch = "wasm32"))]
 mod yuris;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -166,6 +189,9 @@ fn detect_source_with_options(dir: &SourcePath, entry: Option<&str>, nls: Option
     let explicit_exe = executable.filter(|s| s.to_ascii_lowercase().ends_with(".exe"));
     let movie = entry.filter(|s| s.to_ascii_lowercase().ends_with(".swf"));
     let mut plan = match movie {
+        #[cfg(target_arch = "wasm32")]
+        Some(_) => bail!("Flash is unavailable in this browser build"),
+        #[cfg(not(target_arch = "wasm32"))]
         Some(movie) => {
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
             flash::plan(dir, movie, &name)?
@@ -283,30 +309,43 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         if crate::source_path::SourceFile::open(path)?.read_exact(&mut signature).is_err() || signature != *b"KIF\0" { continue; }
         return catsystem2(dir,&local,&name,prefix,&format!("{config}/{startup}"));
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = com3d2::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = cm3d2::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = renpy::detect(dir, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = cocos2d::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = tyrano::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = exhibit::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = rgss::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = rpg2k::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = wolf::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = rmmv::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = vnm::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = amanatsu::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = naughty_dog::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = system4::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = majiro::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = silky::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = cmvs::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = system_nnn::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = bgi::detect(dir,&names,&name)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = softpal::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = qlie::detect(dir,&names,&name,explicit_exe)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = minori::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
@@ -314,13 +353,21 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = n2system::detect(dir,&names,&name,nls)? {return Ok(plan);}
     if let Some(plan) = rscript::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = willplus::detect(dir,&names,&name)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = aoi::detect(dir,&names,&name)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = srpgstudio::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = artemis::detect(dir,&names,&name)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = bishop::detect(dir,&names,&name)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = pasture::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = livemaker::detect(dir,&names,&name)? {return Ok(plan);}
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = yuris::detect(dir, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = kid::detect(dir, &names, &name)? { return Ok(plan); }
     if find(&names, "data.xp3").is_some() || find(&names, "arc").is_some() {
         let archives = krkr_probe::with_archive_directory(dir, &names)?;
@@ -348,15 +395,18 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
             mounts: Vec::new(),
         });
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if ["nscript.dat", "pscript.dat", "0.txt", "00.txt"]
         .iter()
         .any(|s| find(&names, s).is_some())
     {
         return nscripter(dir, &names, &name);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if find(&names, scene_patches::BASE).is_some() {
         return siglus(dir, &names, &name, "", &names);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if ["Gameexe.dat", "Gameexe.ini"].iter().any(|n| find(&names, n).is_some()) {
         if find(&names, scene_patches::PATCH).is_some() {
             return siglus(dir, &names, &name, "", &names);
@@ -372,9 +422,11 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if with_ext(&names, "hcb").next().is_some() {
         return rfvp(dir, &names, &name, nls);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(adv) = find(&names, "Advdata") {
         let root = dir.join(adv);
         let entries = listing(&root)?;
@@ -445,6 +497,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(system)=find(&names,"System.MES") {
         use std::io::Read;
         let mut signature=[0;9];
@@ -459,6 +512,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
             });
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(mes)=find(&names,"MES") {
         let scripts=listing(&dir.join(mes))?;
         if let Some(start)=find(&scripts,"start.mes") {
@@ -475,6 +529,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = flash::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(feature = "unity-player")]
     if let Some(plan) = unity::detect(dir, &names, &name, _unity_executable)? { return Ok(plan); }
@@ -581,7 +636,7 @@ fn voice_packs_in(dir: &SourcePath, root: &SourcePath, folders: &[SourcePath]) -
             ensure!(file.is_file() && file.canonicalize()?.starts_with(root), "RealLive voice pack escapes game capability root");
             let relative = file.strip_prefix(dir)?.to_str().context("RealLive voice path is not UTF-8")?.replace('\\', "/");
             packs.insert(relative, format);
-            ensure!(packs.len() <= crysirror_runtime::vfs::MAX_PROVIDER_MOUNTS, "RealLive voice archive mount budget");
+            ensure!(packs.len() <= crysirror_runtime::storage::MAX_PROVIDER_MOUNTS, "RealLive voice archive mount budget");
         }
     }
     Ok(packs.into_iter().map(|(source, format)| ArchiveMount { fallback:false, target: source.clone(), source, options: json!({"format":format}) }).collect())
@@ -1397,7 +1452,7 @@ mod krkr_probe {
         }];
         let mut points = std::collections::BTreeSet::new();
         for source in companions {
-            ensure!(mounts.len() < crysirror_runtime::vfs::MAX_PROVIDER_MOUNTS, "KiriKiri archive mount limit");
+            ensure!(mounts.len() < crysirror_runtime::storage::MAX_PROVIDER_MOUNTS, "KiriKiri archive mount limit");
             let stem = source[..source.len() - 4].to_ascii_lowercase();
             ensure!(stem != "data" && points.insert(stem.clone()), "ambiguous KiriKiri archive: {source}");
             mounts.push(ArchiveMount {
@@ -1436,6 +1491,7 @@ fn read_bounded(dir: &SourcePath, path: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn nscripter(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
     let script = ["0.txt", "00.txt", "nscript.dat", "pscript.dat"]
         .into_iter()
@@ -1521,6 +1577,7 @@ fn nscripter(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
 
 /// Native ONS header convention: the first semicolon configuration line,
 /// with optional '$', selects logical resolution (ScriptHandler.cpp 1175+).
+#[cfg(not(target_arch = "wasm32"))]
 fn nscript_canvas(bytes: &[u8]) -> Result<[u32; 2]> {
     let prefix = &bytes[..bytes.len().min(65536)];
     let Some(start) = prefix.iter().position(|b| *b == b';') else {
@@ -1588,6 +1645,7 @@ fn nscript_canvas(bytes: &[u8]) -> Result<[u32; 2]> {
     Ok(canvas)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn rfvp(dir: &SourcePath, names: &[String], name: &str, nls: Option<&str>) -> Result<Plan> {
     let scripts: Vec<_> = with_ext(names, "hcb").collect();
     ensure!(
@@ -1621,6 +1679,7 @@ fn rfvp(dir: &SourcePath, names: &[String], name: &str, nls: Option<&str>) -> Re
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn siglus(
     dir: &SourcePath, names: &[String], name: &str, folder: &str, files: &[String],
 ) -> Result<Plan> {
@@ -2193,7 +2252,7 @@ mod tests {
         };
         assert!(make_plan(&ambiguous).unwrap_err().to_string().contains("ambiguous"));
         let mut names = vec!["data.xp3".into()];
-        names.extend((1..crysirror_runtime::vfs::MAX_PROVIDER_MOUNTS).map(|i| format!("voice{i}.xp3")));
+        names.extend((1..crysirror_runtime::storage::MAX_PROVIDER_MOUNTS).map(|i| format!("voice{i}.xp3")));
         assert!(make_plan(&names).is_ok());
         names.push("excess.xp3".into());
         assert!(make_plan(&names).unwrap_err().to_string().contains("mount limit"));

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/crysirror-shinkiemu",
+    "crates/crysirror-shinkiemu-web",
     "crates/crysirror-codec-omv",
     "crates/crysirror-codec-amv",
     "crates/crysirror-codec-theora",

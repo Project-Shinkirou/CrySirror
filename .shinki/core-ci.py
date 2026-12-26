@@ -183,13 +183,20 @@ def main() -> None:
     expected = DESKTOP.get(target, "Darwin" if target in IOS else host)
     if host != expected:
         parser.error(f"{target} requires a {expected} host")
-    if target == "x86_64-apple-darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
-        # Keep the Intel hosted build within its job deadline.
-        os.environ["CARGO_PROFILE_RELEASE_LTO"] = "off"
-        os.environ["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
+    jobs = "1"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Keep both the desktop tests and cdylib build within the hosted
+        # deadline, reserving time for CoreKit's target/license closure.
+        desktop_pc = target in {"x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"}
+        if desktop_pc or target == "x86_64-apple-darwin":
+            os.environ["CARGO_PROFILE_RELEASE_LTO"] = "off"
+            os.environ["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
+        if desktop_pc:
+            os.environ["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "1"
+            jobs = "2"
     configure_host_java(host, target)
     args.out.mkdir(parents=True, exist_ok=True)
-    common = ["-j", "1", "--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
+    common = ["-j", jobs, "--locked", "--release", "--lib", "-p", "crysirror-shinkiemu"]
     if target in ANDROID:
         configure_android(target)
         build = ["cargo", "rustc", *common, "--target", target,

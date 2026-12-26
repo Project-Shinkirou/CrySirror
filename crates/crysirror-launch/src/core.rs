@@ -2,7 +2,9 @@
 //! Host-independent player core: the adapter registry, project validation,
 //! installed-game bootstrap and the renderer-side frame duties every host
 //! (desktop window, offscreen, console) performs between ticks.
-use crate::{desktop_provider, detect::{self, Plan}, integrated_roots, nls, source_path, virtual_window};
+use crate::detect::{self, Plan};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{desktop_provider, integrated_roots, nls, source_path, virtual_window};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::{
     image_processing::RgbaImage,
@@ -54,58 +56,94 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
 fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterRegistry> {
     #[allow(unused_mut)]
     let mut registry = AdapterRegistry::default();
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_siglus_integrated::register(&mut registry)?;
     crysirror_reallive::register(&mut registry)?;
     crysirror_krkr::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_rfvp_integrated::register_with_font_override(&mut registry, font)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_nscripter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_yuris::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_bgi_integrated::register(&mut registry)?;
     #[cfg(not(any(target_os = "vita", target_os = "horizon")))]
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_flash::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_softpal::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_circus::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_cmvs_integrated::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_catsystem2::register(&mut registry)?;
     crysirror_majiro::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_silky::register(&mut registry)?;
     crysirror_qlie::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_minori::register(&mut registry)?;
     crysirror_sugarpot::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_nsystem::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_rscript::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_n2system::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_malie::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_kid::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_system_nnn::installed::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_system4::factory::register(&mut registry)?;
     crysirror_avg32::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_aoi::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_livemaker::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_willplus::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_cm3d2::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_exhibit::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_rgss::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_rpg2k::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_wolf::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_rmmv::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_vnm::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_renpy::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_cocos2d::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_tyrano::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_amanatsu::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_pasture::adapter::register(&mut registry)?;
     #[cfg(feature = "unity-player")]
     crysirror_unity::player::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_naughty_dog::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_srpgstudio::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_artemis::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_bishop::adapter::register(&mut registry)?;
     Ok(registry)
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_project(path: &Path) -> Result<Project> {
     let project = Project::load(path)?;
     for client in project.clients.iter().filter(|client|client.adapter=="system4") {
@@ -222,6 +260,7 @@ fn installed_state_dir_in(base: &Path, project: &Project, source: &str) -> Resul
 
 /// Prepare an installed game for an offscreen host. Use the desktop player's
 /// save root unless the caller supplies an explicit directory.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn boot_headless_game(
     game: &Path,
     state_override: Option<&Path>,
@@ -416,6 +455,9 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
         Ok(Core::Scripted(Box::new(engine)))
     }
 }
+
+#[cfg(all(target_arch="wasm32", target_os="unknown"))]
+include!(concat!(env!("OUT_DIR"), "/browser_bootstrap.rs"));
 
 /// Admit committed host text through the current editable widget or native
 /// text-input session. Both presenters use the same focus/owner policy.

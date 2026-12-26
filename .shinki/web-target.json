@@ -1,0 +1,4 @@
+{
+  "target": "wasm32-unknown-unknown",
+  "descriptor": ".shinki/web/web.json"
+}

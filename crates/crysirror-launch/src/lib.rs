@@ -8,6 +8,7 @@ mod compressed_archive;
 mod rgss_rtp;
 mod rgss_fonts;
 pub mod core;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod desktop_provider;
 pub mod detect;
 pub mod input_track;

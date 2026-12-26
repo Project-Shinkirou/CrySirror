@@ -15,6 +15,25 @@ use std::{
     },
 };
 use wasm_bindgen::prelude::*;
+#[cfg(feature = "shinki-worker")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = crysirrorLoadFiles)]
+    async fn load_files(namespace: &str) -> std::result::Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = crysirrorCommitFileSync)]
+    fn commit_file_sync(
+        namespace: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = crysirrorCommitFile)]
+    async fn commit_file(
+        namespace: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), JsValue>;
+}
+#[cfg(not(feature = "shinki-worker"))]
 #[wasm_bindgen(module = "/web/storage.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = loadFiles)]
@@ -44,6 +63,45 @@ pub(crate) struct BrowserStorage {
     busy: Arc<AtomicBool>,
 }
 impl BrowserStorage {
+    // Both write paths share quotas and exclusion. The caller releases busy
+    // only after the Manager receipt has been processed, including failures.
+    fn admit_write(&self, path: &VfsPath, bytes: &[u8]) -> Result<String> {
+        let name = key(path)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(Error::Limit("browser atomic write"));
+        }
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return Err(Error::Limit("browser storage write pending"));
+        }
+        let admitted = (|| -> Result<()> {
+            let map = self.writable.lock().map_err(error)?;
+            if map.keys().any(|old| {
+                old.starts_with(&format!("{name}/")) || name.starts_with(&format!("{old}/"))
+            }) {
+                return Err(Error::Invalid("browser save shadows a directory"));
+            }
+            if !map.contains_key(&name) && map.len() >= 4096 {
+                return Err(Error::Limit("browser save files"));
+            }
+            if map
+                .iter()
+                .filter(|(k, _)| **k != name)
+                .map(|(_, b)| b.len())
+                .sum::<usize>()
+                + bytes.len()
+                > 64 * 1024 * 1024
+            {
+                return Err(Error::Limit("browser save bytes"));
+            }
+            Ok(())
+        })();
+        if let Err(e) = admitted {
+            self.busy.store(false, Ordering::Release);
+            return Err(e);
+        }
+        Ok(name)
+    }
+
     pub async fn refreshed(&self) -> Result<Arc<Self>> {
         Self::open(self.assets.clone(), self.namespace.clone()).await
     }
@@ -151,39 +209,7 @@ impl ClientStorage for BrowserStorage {
         path: &VfsPath,
         bytes: Arc<[u8]>,
     ) -> Result<Box<dyn StorageWrite>> {
-        let name = key(path)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(Error::Limit("browser atomic write"));
-        }
-        if self.busy.swap(true, Ordering::AcqRel) {
-            return Err(Error::Limit("browser storage write pending"));
-        }
-        let admitted = (|| -> Result<()> {
-            let map = self.writable.lock().map_err(error)?;
-            if map.keys().any(|old| {
-                old.starts_with(&format!("{name}/")) || name.starts_with(&format!("{old}/"))
-            }) {
-                return Err(Error::Invalid("browser save shadows a directory"));
-            }
-            if !map.contains_key(&name) && map.len() >= 4096 {
-                return Err(Error::Limit("browser save files"));
-            }
-            if map
-                .iter()
-                .filter(|(k, _)| **k != name)
-                .map(|(_, b)| b.len())
-                .sum::<usize>()
-                + bytes.len()
-                > 64 * 1024 * 1024
-            {
-                return Err(Error::Limit("browser save bytes"));
-            }
-            Ok(())
-        })();
-        if let Err(e) = admitted {
-            self.busy.store(false, Ordering::Release);
-            return Err(e);
-        }
+        let name = self.admit_write(path, &bytes)?;
         let state = Arc::new(Mutex::new(StorageWriteState::Pending));
         let done = state.clone();
         let map = self.writable.clone();
@@ -203,6 +229,24 @@ impl ClientStorage for BrowserStorage {
         });
         Ok(Box::new(Receipt(state)))
     }
+    #[cfg(feature = "shinki-worker")]
+    fn write_atomic(&self, path: &VfsPath, bytes: &[u8]) -> Result<()> {
+        let name = self.admit_write(path, bytes)?;
+        let result = (|| {
+            let receipt = commit_file_sync(&self.namespace, &name, bytes).map_err(error)?;
+            if receipt.as_bool() != Some(true) {
+                return Err(Error::Io("Manager rejected synchronous write".into()));
+            }
+            self.writable
+                .lock()
+                .map_err(error)?
+                .insert(name, Arc::from(bytes));
+            Ok(())
+        })();
+        self.busy.store(false, Ordering::Release);
+        result
+    }
+    #[cfg(not(feature = "shinki-worker"))]
     fn write_atomic(&self, path: &VfsPath, _: &[u8]) -> Result<()> {
         key(path)?;
         Err(Error::Unsupported(

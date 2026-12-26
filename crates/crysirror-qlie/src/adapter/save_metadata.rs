@@ -696,7 +696,7 @@ impl QlieVm {
                 .filter(|(id, o)| Self::is_game_save_object(id, o))
                 .count();
             let capture_started = h.now_ms();
-            let capture_instant = std::time::Instant::now();
+            let capture_instant = PacingInstant::now();
             let body = super::save_state::capture_body(self.capture_state(h, m, flags)?)?;
             super::save_state::log_pacing_frame("capture", capture_instant);
             log::info!(
@@ -734,7 +734,7 @@ impl QlieVm {
                     let path = VfsPath::new(Mount::Save, name)?;
                     job.phase = SavePhase::Write(self.pool.spawn(move |cancel| {
                         cancel.check()?;
-                        let started = std::time::Instant::now();
+                        let started = PacingInstant::now();
                         storage.write_atomic(&path, &envelope)?;
                         super::save_state::log_pacing_pool(
                             "write",
@@ -854,7 +854,7 @@ impl QlieVm {
         let date = date.unwrap_or(0.);
         self.save_job.as_mut().unwrap().phase = SavePhase::Encode(self.pool.spawn(move |cancel| {
             cancel.check()?;
-            let started = std::time::Instant::now();
+            let started = PacingInstant::now();
             // 6E22A0 -> 560720 reduces the capture to ThumWidth/ThumHeight;
             // 6B6F78 stores a pf24bit TJPEGImage at CompressionQuality 94.
             let jpeg = match thumbnail {
@@ -965,7 +965,7 @@ impl QlieVm {
                 Ok(None) => return Ok(false),
                 Err(error) => Err(error),
             };
-            let started = std::time::Instant::now();
+            let started = PacingInstant::now();
             if !self.install_parsed(h, m, parsed)? {
                 return Ok(true);
             }
@@ -1060,7 +1060,7 @@ impl QlieVm {
         let key = self.save_key();
         Ok(self.pool.spawn(move |cancel| {
             cancel.check()?;
-            let started = std::time::Instant::now();
+            let started = PacingInstant::now();
             let parsed = super::save_state::parse_save_body(&bytes, key);
             super::save_state::log_pacing_pool(
                 "parse",

@@ -22,8 +22,8 @@ nfs-rs = { version = "=0.11.3", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time", "net", "macros"] }
 futures = { version = "0.3", optional = true }
 
-# reqwest/rustls (ring) and tokio have no Horizon/Vita backends. On console
+# reqwest/rustls (ring) and tokio have no synchronous Horizon/Vita or Web backends. On those
 # targets the HTTP capability reports an explicit transport failure.
-[target.'cfg(not(any(target_os = "horizon", target_os = "vita")))'.dependencies]
+[target.'cfg(not(any(target_os = "horizon", target_os = "vita", target_arch = "wasm32")))'.dependencies]
 httparse = { version = "1.10", optional = true }
 reqwest = { version = "=0.12.28", optional = true, default-features = false, features = ["blocking", "rustls-tls"] }

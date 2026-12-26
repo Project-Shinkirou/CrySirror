@@ -1,0 +1,54 @@
+{
+  "plugin_id": "CrySirror",
+  "display_name": "CrySirror",
+  "version": "0.2.0-web.1",
+  "target": "wasm32-unknown-unknown",
+  "abi_layout": "53484b4900040002",
+  "implementations": [
+    {
+      "plugin_id": "crysirror-avg32",
+      "family_id": "avg32"
+    },
+    {
+      "plugin_id": "crysirror-krkr",
+      "family_id": "krkr"
+    },
+    {
+      "plugin_id": "crysirror-majiro",
+      "family_id": "majiro"
+    },
+    {
+      "plugin_id": "crysirror-qlie",
+      "family_id": "qlie"
+    },
+    {
+      "plugin_id": "crysirror-reallive",
+      "family_id": "reallive"
+    },
+    {
+      "plugin_id": "crysirror-sugarpot",
+      "family_id": "sugarpot"
+    }
+  ],
+  "crate": "crysirror-shinkiemu-web",
+  "settings": [],
+  "userFiles": [
+    "crysirror/"
+  ],
+  "profile": {
+    "font_path": {
+      "file": "font"
+    }
+  },
+  "fileCommit": 1,
+  "license": "MPL-2.0",
+  "licenses": [
+    "LICENSE",
+    "crates/crysirror-shinkiemu/MODIFICATIONS.md",
+    "crates/crysirror-codec-wmv/COPYING.LGPLv2.1",
+    "crates/crysirror-codec-wmv/NOTICE.md",
+    ".shinki/IJG-NOTICE.txt",
+    "crates/crysirror-formats-arc/LICENSE.md"
+  ],
+  "requiresSharedMemory": true
+}

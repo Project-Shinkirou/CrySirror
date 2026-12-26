@@ -14,3 +14,7 @@ accepted = [
 # Build dependencies can supply linked code (for example luau0-src).
 ignore-dev-dependencies = true
 workarounds = ["ring", "rustls", "unicode-ident"]
+
+# The locked jpeg-encoder ships its IJG notice inside src/fdct.rs.
+[jpeg-encoder]
+accepted = ["IJG"]

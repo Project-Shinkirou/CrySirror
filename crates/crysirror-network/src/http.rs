@@ -7,7 +7,7 @@ use crysirror_core::{
     state::ClientId,
 };
 use crysirror_tasks::{Task, TaskPool};
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(not(any(target_os = "horizon", target_os = "vita", target_arch = "wasm32")))]
 use std::{
     io::Read,
     time::{Duration, Instant},
@@ -102,15 +102,15 @@ pub fn begin(
     {
         return Err(Error::Limit("HTTP request"));
     }
-    #[cfg(any(target_os = "horizon", target_os = "vita"))]
+    #[cfg(any(target_os = "horizon", target_os = "vita", target_arch = "wasm32"))]
     let task = pool
         .spawn(move |cancel| -> anyhow::Result<HttpResponse> {
             cancel.check()?;
             let _ = request;
-            anyhow::bail!("HTTP transport is unavailable on this console target")
+            anyhow::bail!("Blocking HTTP transport is unavailable on this target")
         })
         .map_err(|_| Error::Limit("HTTP task admission"))?;
-    #[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+    #[cfg(not(any(target_os = "horizon", target_os = "vita", target_arch = "wasm32")))]
     let task = pool
         .spawn(move |cancel| {
             cancel.check()?;

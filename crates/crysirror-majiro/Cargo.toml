@@ -19,6 +19,8 @@ encoding_rs = "0.8"
 crysirror-text-legacy.workspace = true
 crysirror-image = { workspace = true, optional = true }
 crysirror-formats-arc = { workspace = true, optional = true }
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+web-time = "1"
 [features]
 runtime = ["dep:crysirror-runtime", "dep:crysirror-vfx", "dep:crysirror-image", "dep:crysirror-formats-arc"]
 [dev-dependencies]

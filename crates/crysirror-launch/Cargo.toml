@@ -15,49 +15,24 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 crysirror-translation.workspace = true
 crysirror-unity = {workspace=true, optional=true, features=["player"]}
 crysirror-malie.workspace = true
-crysirror-kid.workspace = true
-crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
-crysirror-cocos2d.workspace = true
-crysirror-tyrano.workspace = true
 crysirror-exhibit.workspace = true
-crysirror-renpy.workspace = true
 crysirror-amanatsu = { workspace = true, features = ["runtime"] }
-crysirror-pasture = { workspace = true, features = ["runtime"] }
-crysirror-naughty-dog = { workspace = true, features = ["runtime"] }
-crysirror-cmvs-native = { workspace = true, features = ["std-fs"] }
-crysirror-cmvs-integrated.workspace = true
 crysirror-vita-io.workspace = true
 crysirror-qlie = {workspace=true,features=["runtime"]}
-crysirror-minori.workspace = true
 crysirror-sugarpot = {workspace=true,features=["runtime"]}
 crysirror-nsystem = {workspace=true,features=["runtime"]}
 crysirror-rscript = {workspace=true,features=["runtime"]}
 crysirror-n2system = {workspace=true,features=["runtime"]}
 crysirror-reallive.workspace = true
 crysirror-avg32.workspace = true
-crysirror-aoi.workspace = true
-crysirror-livemaker.workspace = true
 crysirror-krkr = { workspace = true, features = ["flash"] }
-crysirror-rfvp.workspace = true
-crysirror-rfvp-integrated = {path="../crysirror-rfvp-integrated"}
-crysirror-rfvp-vm.workspace = true
-crysirror-siglus-integrated.workspace = true
-crysirror-nscripter.workspace = true
-crysirror-yuris.workspace = true
-crysirror-bgi-integrated.workspace = true
-crysirror-softpal.workspace = true
-crysirror-circus = {workspace=true,features=["runtime"]}
 crysirror-catsystem2 = {workspace=true,features=["runtime"]}
 crysirror-majiro = {workspace=true,features=["runtime"]}
-crysirror-silky.workspace = true
 crysirror-system-nnn = {workspace=true,features=["runtime"]}
 crysirror-system4 = {path="../crysirror-system4",features=["runtime"]}
 crysirror-core.workspace = true
 crysirror-tasks.workspace = true
 crysirror-willplus.workspace = true
-crysirror-srpgstudio.workspace = true
-crysirror-artemis.workspace = true
-crysirror-bishop.workspace = true
 crysirror-resource.workspace = true
 crysirror-network = { workspace = true, default-features = false, features = ["http"] }
 crysirror-formats-arc.workspace = true
@@ -65,11 +40,9 @@ crysirror-tjs2.workspace = true
 crysirror-runtime = { workspace = true, features = ["arc-formats", "blackcyc-formats"] }
 crysirror-wgpu.workspace = true
 crysirror-audio.workspace = true
-crysirror-siglus.workspace = true
 crysirror-engine = { workspace = true, features = ["arc-formats", "blackcyc-formats"] }
 crysirror-puppet.workspace = true
 crysirror-puppet-eluna = { path = "../crysirror-puppet-eluna" }
-crysirror-script-js.workspace = true
 crysirror-scene.workspace = true
 encoding_rs = "0.8"
 anyhow.workspace = true
@@ -91,6 +64,33 @@ core-foundation = "=0.10.1"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Power", "Win32_UI_Input_Ime", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crysirror-kid.workspace = true
+crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
+crysirror-pasture = { workspace = true, features = ["runtime"] }
+crysirror-aoi.workspace = true
+crysirror-livemaker.workspace = true
+crysirror-siglus-integrated.workspace = true
+crysirror-bgi-integrated.workspace = true
+crysirror-softpal.workspace = true
+crysirror-silky.workspace = true
+crysirror-srpgstudio.workspace = true
+crysirror-artemis.workspace = true
+crysirror-bishop.workspace = true
+crysirror-script-js.workspace = true
+crysirror-cocos2d.workspace = true
+crysirror-tyrano.workspace = true
+crysirror-renpy.workspace = true
+crysirror-naughty-dog = { workspace = true, features = ["runtime"] }
+crysirror-cmvs-native = { workspace = true, features = ["std-fs"] }
+crysirror-cmvs-integrated.workspace = true
+crysirror-minori.workspace = true
+crysirror-rfvp.workspace = true
+crysirror-rfvp-integrated = {path="../crysirror-rfvp-integrated"}
+crysirror-rfvp-vm.workspace = true
+crysirror-nscripter.workspace = true
+crysirror-yuris.workspace = true
+crysirror-circus = {workspace=true,features=["runtime"]}
+crysirror-siglus.workspace = true
 crysirror-rgss.workspace = true
 crysirror-rpg2k.workspace = true
 crysirror-wolf.workspace = true
@@ -99,10 +99,17 @@ crysirror-vnm.workspace = true
 bzip2 = "0.6.1"
 sha2 = "0.10"
 
+[build-dependencies]
+sha2 = "0.10"
+
+[target.'cfg(all(target_arch="wasm32", target_os="unknown"))'.dependencies]
+web-time = "1"
+gloo-timers = {version="0.3", features=["futures"]}
+
 [dev-dependencies]
 tempfile = "3.12"
 wgpu.workspace = true
 pollster.workspace = true
 
-[target.'cfg(not(any(target_os="vita",target_os="horizon")))'.dependencies.crysirror-flash]
+[target.'cfg(not(any(target_os="vita",target_os="horizon",target_arch="wasm32")))'.dependencies.crysirror-flash]
 workspace = true

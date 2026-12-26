@@ -877,7 +877,7 @@ impl VmAdapter for NativeAdapter {
             // HLL dispatch is an owner/worker handoff, not a display-frame
             // boundary. Drain ready completions within one bounded quantum;
             // real sleeps, resource waits and presentation still yield.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4);
+            let deadline = web_time::Instant::now() + std::time::Duration::from_millis(4);
             let start = self.completed_instructions;
             let mut first = true;
             crysirror_tasks::with_completion_deadline(deadline, || {
@@ -888,7 +888,7 @@ impl VmAdapter for NativeAdapter {
                     let result = self.advance(h, input, remaining, first)?;
                     first = false;
                     if result != VmYield::BudgetExhausted || self.job.is_none()
-                        || !self.boot_ready || std::time::Instant::now() >= deadline {
+                        || !self.boot_ready || web_time::Instant::now() >= deadline {
                         return Ok(result);
                     }
                 }

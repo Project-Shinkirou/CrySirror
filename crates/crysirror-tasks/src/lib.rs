@@ -24,13 +24,13 @@ use std::{
 };
 
 thread_local! {
-    static COMPLETION_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static COMPLETION_DEADLINE: Cell<Option<web_time::Instant>> = const { Cell::new(None) };
 }
 
 /// Opt an owner into a bounded completion quantum. Nested scopes can shorten
 /// the deadline but cannot extend it. Workers do not inherit this scope.
-pub fn with_completion_deadline<T>(deadline: std::time::Instant, run: impl FnOnce() -> T) -> T {
-    struct Reset(Option<std::time::Instant>);
+pub fn with_completion_deadline<T>(deadline: web_time::Instant, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<web_time::Instant>);
     impl Drop for Reset {
         fn drop(&mut self) { COMPLETION_DEADLINE.with(|d| d.set(self.0)); }
     }
@@ -413,7 +413,7 @@ impl<T> Task<T> {
                 match Pin::new(&mut *self).poll(&mut context) {
                     Poll::Ready(result) => return result.map(Some),
                     Poll::Pending => {
-                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        let remaining = deadline.saturating_duration_since(web_time::Instant::now());
                         if remaining.is_zero() { return Ok(None); }
                         thread::park_timeout(remaining);
                     }

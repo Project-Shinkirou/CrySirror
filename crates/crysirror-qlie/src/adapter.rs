@@ -21,6 +21,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+// Pacing diagnostics need the browser's monotonic clock on wasm32-unknown-unknown.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use web_time::Instant as PacingInstant;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant as PacingInstant;
 mod abmp_native;
 mod animated_transition;
 mod animation;

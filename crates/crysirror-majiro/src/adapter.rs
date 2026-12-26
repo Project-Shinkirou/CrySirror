@@ -20,6 +20,11 @@ use crysirror_tasks::{Task, TaskPool};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
+// The browser has no std wall clock. Keep the native Unix epoch and units.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use web_time as wall_time;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time as wall_time;
 mod native_services;
 mod controllers;
 mod media;
@@ -441,8 +446,8 @@ impl MajiroVm {
                     // Original startup424d06 calls srand(time(0)). Capture it
                     // once on this startup dependency, never from elapsed_ms
                     // or on each native rand call.
-                    let seed = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let seed = wall_time::SystemTime::now()
+                        .duration_since(wall_time::UNIX_EPOCH)
                         .context("Majiro native Unix-second seed unavailable")?
                         .as_secs() as u32;
                     let module_catalog=libraries::ModuleCatalog::prepare(storage.as_ref(),path.relative(),&cancel)?;

@@ -27,6 +27,9 @@ crysirror-scene = {workspace=true,optional=true}
 crysirror-formats-arc = {workspace=true,optional=true}
 crysirror-asset = {workspace=true,optional=true}
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+web-time = "1"
+
 [features]
 runtime = ["dep:regex","dep:crysirror-audio","dep:crysirror-image","dep:crysirror-text", "dep:crysirror-runtime", "dep:crysirror-scene", "dep:crysirror-formats-arc", "dep:crysirror-asset"]
 

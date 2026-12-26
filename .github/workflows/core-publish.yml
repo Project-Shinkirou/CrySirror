@@ -20,6 +20,7 @@ jobs:
     outputs:
       attribution: ${{ steps.release.outputs.attribution }}
       matrix: ${{ steps.release.outputs.matrix }}
+      web: ${{ steps.release.outputs.web }}
       targets: ${{ steps.release.outputs.targets }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -56,17 +57,21 @@ jobs:
           git ls-files --error-unmatch -- "$plan" >/dev/null
           targets=$(jq -ce --arg tag "$GITHUB_REF_NAME" '
             select(.plugin_id == "CrySirror" and .tag == $tag) | .targets' "$plan")
-          matrix=$(jq -ce '
+          web=$(jq -er '.target | select(. == "wasm32-unknown-unknown")' .shinki/web-target.json)
+          jq -e --arg web "$web" 'length == 9 and length == (unique | length) and index($web) != null' <<< "$targets" >/dev/null
+          matrix=$(jq -ce --arg web "$web" '
+            map(select(. != $web)) |
             def runner:
               if . == "x86_64-pc-windows-msvc" then "windows-2022"
               elif . == "x86_64-unknown-linux-gnu" or endswith("-linux-android") then "ubuntu-24.04"
-              elif . == "x86_64-apple-darwin" then "macos-15-intel"
-              elif . == "aarch64-apple-darwin" or . == "aarch64-apple-ios" then "macos-15"
+              elif . == "x86_64-apple-darwin" then "macos-26-intel"
+              elif . == "aarch64-apple-darwin" or . == "aarch64-apple-ios" then "macos-26"
               elif . == "aarch64-unknown-linux-ohos" then "windows-2025"
               else error("unrecognized target") end;
             {include: map({target: ., runner: runner,
               mobile: (endswith("-apple-ios") or endswith("-linux-ohos"))})}' <<< "$targets")
           {
+            printf 'web=%s\n' "$web"
             printf 'attribution=%s\n' "$CORE_ATTRIBUTION"
             printf 'matrix=%s\ntargets=%s\n' "$matrix" "$targets"
           } >> "$GITHUB_OUTPUT"
@@ -77,9 +82,9 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@c612e75901bfaba6ba1ab543f3eb254d337e7c32
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@281c8a936f3ee644a36f08f85b73b94b412b80ce
     with:
-      corekit-rev: c612e75901bfaba6ba1ab543f3eb254d337e7c32
+      corekit-rev: 281c8a936f3ee644a36f08f85b73b94b412b80ce
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: ${{ matrix.mobile && 'signed-input' || 'standalone' }}
@@ -92,14 +97,20 @@ jobs:
       timeout-minutes: 330
       upload: true
 
+  web:
+    needs: preflight
+    uses: ./.github/workflows/crysirror-web.yml
+    with:
+      target: ${{ needs.preflight.outputs.web }}
+
   publish:
-    needs: [preflight, stage]
+    needs: [preflight, stage, web]
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@c612e75901bfaba6ba1ab543f3eb254d337e7c32
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@281c8a936f3ee644a36f08f85b73b94b412b80ce
     with:
-      corekit-rev: c612e75901bfaba6ba1ab543f3eb254d337e7c32
+      corekit-rev: 281c8a936f3ee644a36f08f85b73b94b412b80ce
       plugin-id: CrySirror
       attribution: ${{ needs.preflight.outputs.attribution }}
       targets: ${{ needs.preflight.outputs.targets }}

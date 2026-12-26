@@ -1647,6 +1647,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "console_error_panic_hook"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3184,6 +3194,7 @@ dependencies = [
  "crysirror-wolf",
  "crysirror-yuris",
  "encoding_rs",
+ "gloo-timers",
  "image 0.24.9",
  "log",
  "pollster",
@@ -3191,6 +3202,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "web-time",
  "wgpu",
  "windows-sys 0.61.2",
 ]
@@ -3254,6 +3266,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "web-time",
 ]
 
 [[package]]
@@ -3521,6 +3534,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "web-time",
 ]
 
 [[package]]
@@ -3941,6 +3955,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-shinkiemu-web"
+version = "0.2.0"
+dependencies = [
+ "console_error_panic_hook",
+ "crysirror-core",
+ "crysirror-web",
+ "js-sys",
+ "shinki-emu-abi",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "crysirror-siglus"
 version = "0.2.0"
 dependencies = [
@@ -4183,6 +4209,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "web-time",
 ]
 
 [[package]]
@@ -4396,7 +4423,9 @@ dependencies = [
  "crysirror-audio",
  "crysirror-core",
  "crysirror-engine",
+ "crysirror-launch",
  "crysirror-library",
+ "crysirror-network",
  "crysirror-runtime",
  "crysirror-script-js",
  "crysirror-tasks",
@@ -11229,7 +11258,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12686,7 +12715,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -15107,7 +15136,7 @@ dependencies = [
  "memchr",
  "nix 0.31.4",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zopfli",
 ]

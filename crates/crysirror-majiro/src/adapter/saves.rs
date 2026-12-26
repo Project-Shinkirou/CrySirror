@@ -27,8 +27,8 @@ pub(super) struct Saves {
     writes: Vec<Box<dyn StorageWrite>>,
 }
 fn stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = wall_time::SystemTime::now()
+        .duration_since(wall_time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let days = secs.div_euclid(86400);

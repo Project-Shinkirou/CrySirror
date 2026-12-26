@@ -15,7 +15,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::OffscreenCanvas;
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
-    js_sys::Error::new(&error.to_string()).into()
+    js_sys::Error::new(&format!("{error:#}")).into()
 }
 /// Dedicated-worker browser host. GPU objects and Runtime ownership never
 /// leave this worker; messages contain only input, imported bytes and PCM.
@@ -24,17 +24,23 @@ fn js_error(error: impl std::fmt::Display) -> JsValue {
 /// launcher). Dereferences to the runtime either way.
 enum Core {
     Plain(Runtime),
+    #[cfg(any(feature="scripted-host", feature="shinki-installed"))]
     Scripted(Box<crysirror_engine::App>),
 }
 impl Core {
     fn tick(&mut self, elapsed: u64, input: InputFrame) -> Result<()> {
         match self {
             Self::Plain(rt) => rt.tick_control(elapsed, input),
+            #[cfg(any(feature="scripted-host",feature="shinki-installed"))]
             Self::Scripted(app) => app.frame(elapsed, input),
         }
     }
     fn quit_requested(&self) -> bool {
-        matches!(self, Self::Scripted(app) if app.quit_requested())
+        match self {
+            Self::Plain(_) => false,
+            #[cfg(any(feature="scripted-host", feature="shinki-installed"))]
+            Self::Scripted(app) => app.quit_requested(),
+        }
     }
 }
 impl std::ops::Deref for Core {
@@ -43,6 +49,7 @@ impl std::ops::Deref for Core {
         match self {
             Self::Plain(rt) => rt,
             // The App owns its runtime until into_runtime, never called here.
+            #[cfg(any(feature="scripted-host",feature="shinki-installed"))]
             Self::Scripted(app) => app.runtime().expect("engine runtime"),
         }
     }
@@ -51,6 +58,7 @@ impl std::ops::DerefMut for Core {
     fn deref_mut(&mut self) -> &mut Runtime {
         match self {
             Self::Plain(rt) => rt,
+            #[cfg(any(feature="scripted-host",feature="shinki-installed"))]
             Self::Scripted(app) => app.runtime_mut().expect("engine runtime"),
         }
     }
@@ -59,6 +67,8 @@ impl std::ops::DerefMut for Core {
 #[wasm_bindgen]
 pub struct BrowserPlayer {
     runtime: Core,
+    #[cfg(feature = "shinki-installed")]
+    window: Option<crysirror_launch::virtual_window::VirtualWindow>,
     snapshot_storage: Arc<BrowserStorage>,
     scene_audio: crysirror_audio::scene::SceneAudio,
     mixer: crysirror_audio::mixer::Mixer,
@@ -205,8 +215,6 @@ impl BrowserPlayer {
             json.len() <= crysirror_runtime::model::MAX_PROJECT_BYTES,
             "browser project exceeds 4 MiB"
         );
-        let project: Project = serde_json::from_str(json).context("browser project JSON")?;
-        project.validate()?;
         ensure!(
             !save_key.is_empty()
                 && save_key.len() <= 128
@@ -222,6 +230,11 @@ impl BrowserPlayer {
         let mut imported = ImportedFiles::default();
         for i in 0..names.length() {
             let name = names.get(i).as_string().context("browser filename")?;
+            #[cfg(feature = "shinki-worker")]
+            if let Some(size) = data.get(i).as_f64() {
+                imported.grant(&name, i, size)?;
+                continue;
+            }
             let bytes = data
                 .get(i)
                 .dyn_into::<js_sys::Uint8Array>()
@@ -233,12 +246,31 @@ impl BrowserPlayer {
             imported.insert(&name, bytes.to_vec())?;
         }
         let imported = Arc::new(imported);
-        // Project.assets has the same meaning as native project-file launch.
+        #[cfg(feature = "shinki-installed")]
+        let installed = if json.is_empty() {
+            ensure!(scripts.length() == 0, "unexpected supplemental browser scripts");
+            let plan = imported.installed_plan().context("detect granted game")?;
+            Some(plan)
+        } else {
+            None
+        };
+        #[cfg(feature = "shinki-installed")]
+        let project: Project = match &installed {
+            Some(plan) => serde_json::from_value(plan.project.clone())?,
+            None => serde_json::from_str(json).context("browser project JSON")?,
+        };
+        #[cfg(not(feature = "shinki-installed"))]
+        let project: Project = serde_json::from_str(json).context("browser project JSON")?;
+        project.validate().context("validate detected project")?;
+        // Keep the canonical asset name in the project. The installed root
+        // is mounted directly by the browser, as it is by a native launcher.
         let root = if project.assets == "." {
             ""
         } else {
             &project.assets
         };
+        #[cfg(feature = "shinki-installed")]
+        let root = if installed.is_some() { "" } else { root };
         let project_storage = imported.scoped(root)?;
         let mut clients: BTreeMap<ClientId, Arc<dyn ClientStorage>> = BTreeMap::new();
         for (i, spec) in project.clients.iter().enumerate() {
@@ -259,11 +291,18 @@ impl BrowserPlayer {
             BrowserStorage::open(project_storage.clone(), format!("{save_key}/host"))
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let registry = AdapterRegistry::default();
+        #[cfg(feature = "shinki-installed")]
+        let registry = if installed.is_some() {
+            crysirror_launch::core::adapter_registry()?
+        } else {
+            registry
+        };
         let mut runtime = Runtime::with_storage(
             project,
             project_storage,
             clients,
-            AdapterRegistry::default(),
+            registry,
         )?;
         runtime.assets.set_nonblocking(true);
         runtime.set_audio_nonblocking(true);
@@ -277,9 +316,28 @@ impl BrowserPlayer {
             let bytes = imported.read_file(&name).with_context(|| format!("script {name}"))?;
             sources.push((name, String::from_utf8(bytes).context("script is not UTF-8")?));
         }
+        #[cfg(feature = "shinki-installed")]
+        let mut window = None;
         let runtime = if sources.is_empty() {
+            #[cfg(feature = "shinki-installed")]
+            if let Some(plan) = installed {
+                let presenter = crysirror_launch::virtual_window::VirtualWindow::new(runtime.project.canvas);
+                presenter.publish(&mut runtime);
+                window = Some(presenter);
+                match crysirror_launch::core::bootstrap_browser(runtime, &plan, || false).await? {
+                    crysirror_launch::core::Core::Plain(runtime) => Core::Plain(runtime),
+                    crysirror_launch::core::Core::Scripted(app) => Core::Scripted(app),
+                }
+            } else {
+                Core::Plain(runtime)
+            }
+            #[cfg(not(feature = "shinki-installed"))]
             Core::Plain(runtime)
         } else {
+            #[cfg(not(feature="scripted-host"))]
+            anyhow::bail!("supplemental scripts are disabled in hosted sessions");
+            #[cfg(feature="scripted-host")]
+            {
             let mut app = crysirror_engine::App::new(runtime, script_client)?;
             use crysirror_engine::ScriptHost as _;
             let mut host = crysirror_script_js::JsHost::new("scripts");
@@ -290,6 +348,7 @@ impl BrowserPlayer {
             app.init()?;
             app.start()?;
             Core::Scripted(Box::new(app))
+            }
         };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::BROWSER_WEBGPU,
@@ -329,6 +388,8 @@ impl BrowserPlayer {
         let renderer = Renderer::new(gpu.clone(), view_format);
         Ok(Self {
             runtime,
+            #[cfg(feature = "shinki-installed")]
+            window,
             snapshot_storage,
             scene_audio: Default::default(),
             mixer: crysirror_audio::mixer::Mixer::new(crysirror_audio::mixer::MixerConfig {
@@ -435,6 +496,20 @@ impl BrowserPlayer {
             .min(100);
         self.pressed |= u64::from(pressed);
         if self.poll_audio()? {
+            #[cfg(feature = "shinki-installed")]
+            let (x, y) = if let Some(window) = self.window.as_mut() {
+                let [w, h] = self.runtime.project.canvas;
+                window.canvas_changed([w,h]);
+                window.begin_tick(&mut self.runtime);
+                // Manager sends coordinates in the current output raster.
+                let scale = (width.max(1) as f64 / w as f64).min(height.max(1) as f64 / h as f64);
+                let project = |value: i32, raster: u32, logical: u32| {
+                    ((value as f64 - (raster as f64 - logical as f64 * scale) * 0.5) / scale).floor() as i32
+                };
+                (project(x, width, w), project(y, height, h))
+            } else {
+                (x,y)
+            };
             let input = InputFrame {
                 buttons_down: down.into(),
                 buttons_pressed: self.pressed,
@@ -542,6 +617,7 @@ impl Drop for BrowserPlayer {
 /// page's entries: `entries` is JSON `[{id, name, detail}]`, `covers` holds
 /// an optional image file (PNG/JPEG bytes) per entry. Returns `[names,
 /// files]` for `BrowserPlayer.create`, with `launcher.js` as the script.
+#[cfg(feature="scripted-host")]
 #[wasm_bindgen(js_name = libraryProject)]
 pub fn library_project(
     entries: &str,
