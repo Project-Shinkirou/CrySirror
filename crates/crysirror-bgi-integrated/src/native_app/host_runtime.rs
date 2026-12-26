@@ -283,11 +283,14 @@ impl HostRuntime {
         Self::create_with_bootstrap(config, "system.arc:ipl._bp")
     }
     pub fn create_with_bootstrap(config: HostConfig, bootstrap: &str) -> Result<Self> {
+        Self::create_with_encoding(config, bootstrap, None)
+    }
+    pub(crate) fn create_with_encoding(config: HostConfig, bootstrap: &str, nls: Option<&str>) -> Result<Self> {
         if config.backend > 2 {
             return Err(EthornellError::Other("invalid GPU backend".into()));
         }
         let policy = file_policy::FilePolicy::new(&config.resource_root, &config.user_root)?;
-        Self::create_with_policy(config, bootstrap, policy)
+        Self::create_with_policy(config, bootstrap, policy, nls)
     }
     #[cfg(all(any(fd_policy, windows), any(feature = "nfs", feature = "smb")))]
     pub fn create_with_resources(
@@ -295,23 +298,33 @@ impl HostRuntime {
         bootstrap: &str,
         resources: game_network::Directory,
     ) -> Result<Self> {
+        Self::create_with_resource_encoding(config, bootstrap, resources, None)
+    }
+    #[cfg(all(any(fd_policy, windows), any(feature = "nfs", feature = "smb")))]
+    pub(crate) fn create_with_resource_encoding(
+        config: HostConfig, bootstrap: &str, resources: game_network::Directory, nls: Option<&str>,
+    ) -> Result<Self> {
         if config.backend > 2 {
             return Err(EthornellError::Other("invalid GPU backend".into()));
         }
         let policy = file_policy::FilePolicy::from_network_directory(resources, &config.user_root)?;
-        Self::create_with_policy(config, bootstrap, policy)
+        Self::create_with_policy(config, bootstrap, policy, nls)
     }
     fn create_with_policy(
         config: HostConfig,
         bootstrap: &str,
         mut policy: file_policy::FilePolicy,
+        nls: Option<&str>,
     ) -> Result<Self> {
         let writer_lock = policy.lock_writer()?;
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
         })?;
         let mut encoding = GameEncodings::from_file(policy.read_loose("bgi-resource/config.toml"))?;
-        if config.gbk && encoding.nls.is_none() {
+        // Scenario overrides must not change the archive or bootstrap code page.
+        if let Some(label) = nls {
+            encoding.nls = Some(label.parse::<TextEncoding>().map_err(EthornellError::Other)?);
+        } else if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);
         }
         let manager = policy.open_manager_with_encoding(encoding.system())?;

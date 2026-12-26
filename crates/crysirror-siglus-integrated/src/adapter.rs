@@ -156,6 +156,8 @@ pub(crate) fn install_scope_with(config: &Config, root: &std::path::Path, system
     let scene_bytes = read(base, crysirror_translation::siglus::MAX_BYTES as u64)?;
     let material = crate::decode_material::resolve(&game_bytes, &scene_bytes, material)?;
     crate::host_scope::install(crate::host_scope::Scope {
+        chinese_resources: config.scene.eq_ignore_ascii_case("Scene.chs")
+            && config.gameexe.eq_ignore_ascii_case("Gameexe.chs"),
         resource_root: root.clone(),
         user_root,
         font: config.font_file.as_deref().map(canonical),

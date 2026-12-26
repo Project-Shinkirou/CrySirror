@@ -3,6 +3,7 @@ use std::{cell::RefCell, path::PathBuf};
 #[derive(Clone)]
 pub struct Scope {
     pub resource_root: PathBuf,
+    pub chinese_resources: bool,
     pub user_root: PathBuf,
     pub font: Option<PathBuf>,
     pub font_face_index: u32,
@@ -14,6 +15,9 @@ pub struct Scope {
 thread_local! {static SCOPE:RefCell<Option<Scope>>=const {RefCell::new(None)};}
 pub fn install(scope: Scope) {
     SCOPE.with(|s| *s.borrow_mut() = Some(scope));
+}
+pub(crate) fn chinese_resources() -> bool {
+    SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.chinese_resources))
 }
 pub fn user_root() -> Option<PathBuf> {
     SCOPE.with(|s| s.borrow().as_ref().map(|s| s.user_root.clone()))

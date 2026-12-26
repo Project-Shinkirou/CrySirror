@@ -13,7 +13,7 @@ schema. Use the following settings only where the selected schema offers them.
 | SoftPAL | `nls`, `lang` |
 | BGI | `nls`, `font_face_index`, `hidpi_text` |
 | CMVS | `nls`, `font_face_index` |
-| Siglus | `font_face_index` |
+| Siglus | `font_face_index`, `resource_language` |
 | KiriKiri | `locale`, `launch_arguments` |
 | QLIE | `font_locale`, `mixed_resource_names`, `skip_disc_check` |
 | CM3D2, COM3D2, Unity, Naughty Dog | `rendering_path` |
@@ -21,3 +21,15 @@ schema. Use the following settings only where the selected schema offers them.
 The RFVP integrated runtime uses the selected encoding for HCB detection
 and gameplay. Its native font override applies to the default font. External
 RFVP subtitle maps are not implemented in the CrySirror adapter.
+
+### Converted resources
+
+BGI accepts SJIS, GBK, Big5 and UTF-8 for scenario text. This setting
+leaves the system archive code page unchanged. Siglus supports
+`resource_language=chs` for paired Scene.chs and Gameexe.chs files. It
+prefers G01 images and mov_chs movies when available.
+
+CMVS checks game-local localized/cmvs/sc for already expanded PS2A
+memory images, and localized/cmvs/pic for PNG overlays. These are flat
+directories. Archive scripts and compressed PS2A files do not belong in
+the memory image directory. The host still verifies the edition.

@@ -677,7 +677,21 @@ pub fn decode_with(
             pixels: msk::decode(bytes)?,
             alpha: false,
         })),
-        [0x89, b'P', b'N', b'G'] | [b'B', b'M', ..] => Err(unsupported),
+        [0x89, b'P', b'N', b'G'] => {
+            let mut reader = ::image::io::Reader::with_format(
+                std::io::Cursor::new(bytes), ::image::ImageFormat::Png,
+            );
+            let mut limits = ::image::io::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(128 * 1024 * 1024);
+            reader.limits(limits);
+            let frame = reader.decode().map_err(|_| FormatError("invalid PNG overlay"))?;
+            let alpha = frame.color().has_alpha();
+            let pixels = RgbaImage::new(frame.width(), frame.height(), frame.into_rgba8().into_raw())?;
+            Ok(Some(DecodedImage { pixels, alpha }))
+        }
+        [b'B', b'M', ..] => Err(unsupported),
         _ => Ok(None),
     }
 }

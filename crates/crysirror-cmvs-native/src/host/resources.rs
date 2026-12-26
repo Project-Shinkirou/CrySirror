@@ -489,6 +489,19 @@ pub struct RegisteredResources<'a> {
     extra: &'static [(u16, u32)],
 }
 
+impl RegisteredResources<'_> {
+    fn localized_image(&self, name: &[u8]) -> Option<Vec<u8>> {
+        if self.command != ResourceKind::Image.command() || name.is_empty() || name.len() > 255
+            || !name.iter().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+        {
+            return None;
+        }
+        // Use the same scoped filesystem and cache precedence as native loose files.
+        let suffix: &[u8] = if name.to_ascii_lowercase().ends_with(b".png") { b"" } else { b".png" };
+        Some([b"localized\\cmvs\\pic\\".as_slice(), name, suffix].concat())
+    }
+}
+
 impl ResourceSource for RegisteredResources<'_> {
     fn read(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
         Ok(self.read_with_key(name)?.map(|read| read.bytes))
@@ -498,6 +511,11 @@ impl ResourceSource for RegisteredResources<'_> {
         &mut self,
         name: &[u8],
     ) -> Result<Option<ResourceRead>, Box<dyn Error + Send + Sync>> {
+        if let Some(path) = self.localized_image(name) {
+            if let Some(bytes) = self.archives.read_file(&path)? {
+                return Ok(Some(ResourceRead { bytes, key: None }));
+            }
+        }
         let tables =
             std::iter::once((self.command, self.entries)).chain(self.extra.iter().copied());
         for (command, entries) in tables {
@@ -527,6 +545,11 @@ impl ResourceSource for RegisteredResources<'_> {
         &mut self,
         name: &[u8],
     ) -> Result<Option<ArchiveEntryKey>, Box<dyn Error + Send + Sync>> {
+        if let Some(path) = self.localized_image(name) {
+            if resolve_present(&*self.archives.fs, &self.archives.root, &path)?.is_some() {
+                return Ok(None);
+            }
+        }
         let tables =
             std::iter::once((self.command, self.entries)).chain(self.extra.iter().copied());
         for (command, entries) in tables {

@@ -521,11 +521,18 @@ const HIDPI_TEXT: abi::ConfigField = abi::ConfigField {
     description: abi::Bytes::from_static(b"Use high-resolution BGI text rasterization when supported."),
     ..QLIE_DISC_CHECK
 };
-const SIGLUS_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(FONT_FACE_INDEX);
+const SIGLUS_CONFIGURATION: &[abi::ConfigField] = configuration_fields!(
+    FONT_FACE_INDEX,
+    enum_field(
+        b"resource_language", b"Resource language", b"Language",
+        &[abi::Bytes::from_static(b"original"), abi::Bytes::from_static(b"chs")],
+        &[abi::Bytes::from_static(b"Original"), abi::Bytes::from_static(b"Simplified Chinese")],
+    ),
+);
 const CMVS_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
     b"sjis" => b"Shift-JIS", b"gbk" => b"GBK", b"utf8" => b"UTF-8"; FONT_FACE_INDEX
 );
-const BGI_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)"; FONT_FACE_INDEX; HIDPI_TEXT);
+const BGI_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"gbk" => b"Simplified Chinese (GBK)", b"big5" => b"Traditional Chinese (Big5)", b"utf8" => b"UTF-8"; FONT_FACE_INDEX; HIDPI_TEXT);
 const N2SYSTEM_CONFIGURATION: &[abi::ConfigField] =
     nls_configuration!(b"sjis" => b"Japanese (CP932 / Shift-JIS)", b"utf8" => b"UTF-8");
 const SOFTPAL_CONFIGURATION: &[abi::ConfigField] = nls_configuration!(
@@ -702,6 +709,7 @@ unsafe fn session_options<const INDEX: usize>(
                     .map(str::to_owned)
             }
             "launch_arguments" => options.launch_arguments = parse_launch_arguments(text_value()?)?,
+            "resource_language" => options.siglus_chs = text_value()? == "chs",
             "font_face_index" => options.font_face_index = entry.value.integer as u32,
             "hidpi_text" => options.hidpi_text = entry.value.integer == 1,
             "skip_disc_check" => options.skip_disc_check = entry.value.integer == 1,
@@ -1533,7 +1541,7 @@ mod tests {
         }
         nls::<1>("avg32", b"western");
         nls::<2>("reallive", b"utf16");
-        nls::<5>("bgi", b"utf8");
+        nls::<5>("bgi", b"western");
         nls::<6>("softpal", b"big5");
         nls::<7>("rfvp", b"big5");
         nls::<20>("cmvs", b"big5");
@@ -1691,6 +1699,29 @@ mod tests {
             core::installed_state_dir(&before, "fixture").unwrap(),
             core::installed_state_dir(&after, "fixture").unwrap(),
         );
+    }
+
+    #[test]
+    fn patch_languages_are_scoped_to_the_selected_engine() {
+        let mut plan = crysirror_launch::detect::Plan {
+            engine: "Siglus",
+            project: serde_json::json!({"clients":[
+                {"adapter":"siglus","config":{"scene":"Scene.pck","gameexe":"Gameexe.dat"}},
+                {"adapter":"bgi","config":{}}
+            ]}),
+            profiles: Default::default(), mounts: Vec::new(), evidence: Vec::new(),
+        };
+        let language = entry(b"resource_language", abi::VALUE_ENUM, b"chs", 0);
+        assert!(unsafe { session_options::<5>(&[language]) }.is_err());
+        unsafe { session_options::<4>(&[language]) }.unwrap().configure(&mut plan);
+        assert_eq!(plan.project["clients"][0]["config"]["scene"], "Scene.chs");
+        assert_eq!(plan.project["clients"][0]["config"]["gameexe"], "Gameexe.chs");
+        assert_eq!(plan.project["clients"][1]["config"], serde_json::json!({}));
+        for label in ["sjis", "gbk", "big5", "utf8"] {
+            let mut p = serde_json::json!({"clients":[{"adapter":"bgi","config":{}}]});
+            crysirror_launch::nls::apply(&mut p, Some(label)).unwrap();
+            assert_eq!(p["clients"][0]["config"]["scenario_encoding"], label);
+        }
     }
 
     #[test]
@@ -1961,7 +1992,8 @@ mod tests {
                 | "crysirror-naughty-dog" => expected.push("rendering_path"),
                 "crysirror-krkr" => expected.extend(["launch_arguments", "locale"]),
                 "crysirror-softpal" => expected.push("lang"),
-                "crysirror-cmvs" | "crysirror-siglus" => expected.push("font_face_index"),
+                "crysirror-cmvs" => expected.push("font_face_index"),
+                "crysirror-siglus" => expected.extend(["font_face_index", "resource_language"]),
                 "crysirror-ethornell" => expected.extend(["font_face_index", "hidpi_text"]),
                 _ => {}
             }

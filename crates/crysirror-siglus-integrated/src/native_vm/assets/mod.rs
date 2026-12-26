@@ -32,7 +32,7 @@ pub fn load_image_any(path: &Path, g00_frame_index: usize) -> Result<RgbaImage> 
         .to_ascii_lowercase();
 
     match ext.as_str() {
-        "g00" => {
+        "g00" | "g01" => {
             let bytes = crate::native_vm::resource::read_file_bytes(path)
                 .with_context(|| format!("read {:?}", path))?;
             let decoded =

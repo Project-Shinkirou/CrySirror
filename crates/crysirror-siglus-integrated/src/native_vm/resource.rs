@@ -12,7 +12,7 @@
 //! We keep the existing explicit-path behavior for the port, but normal resource
 //! resolution follows the original directory search order.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use crysirror_translation::siglus as patches;
 use std::collections::HashMap;
 #[cfg(any(feature="nfs", feature="smb"))]
@@ -1085,6 +1085,10 @@ pub(crate) fn scene_packs(project_dir: &Path, configured: &Path) -> Result<patch
 /// The original lexer uses only the selected append. Never fall back to
 /// translations from a different append on save/load or return to menu.
 pub fn find_scene_pck_path_for_append(project_dir: &Path, append_dir: &str) -> Result<PathBuf> {
+    if append_dir.is_empty() && crate::host_scope::chinese_resources() {
+        return resolve_windows_case_insensitive_file(&project_dir.join("Scene.chs"))?
+            .context("selected Simplified Chinese scene pack is missing");
+    }
     let original = find_base_scene_pck_path_for_append(project_dir, append_dir)?;
     Ok(scene_packs(project_dir, &original)?.active)
 }
@@ -1129,6 +1133,10 @@ const GAMEEXE_CANDIDATES: &[&str] = &[
 /// selected from the same initial append as Scene.pck, not independently from
 /// the project root. Localized candidate names are retained for this port.
 pub fn find_initial_gameexe_path(project_dir: &Path) -> Result<PathBuf> {
+    if crate::host_scope::chinese_resources() {
+        return resolve_windows_case_insensitive_file(&project_dir.join("Gameexe.chs"))?
+            .context("selected Simplified Chinese game configuration is missing");
+    }
     let append = initial_select_ini_append(project_dir);
     let mut base = project_dir.to_path_buf();
     if !append.dir.is_empty() {
@@ -1357,10 +1365,13 @@ pub fn find_omv_path_with_append_dir(
     }
 
     for append_dir in ordered_append_dirs(project_dir, current_append_dir) {
-        let base = base_in_append(project_dir, &append_dir, "mov");
-        let p = base.join(format!("{stem}.omv"));
-        if let Some(path) = resolve_windows_case_insensitive_file(&p)? {
-            return Ok(path);
+        let dirs: &[&str] = if crate::host_scope::chinese_resources() { &["mov_chs", "mov"] } else { &["mov"] };
+        for movie_dir in dirs {
+            let base = base_in_append(project_dir, &append_dir, movie_dir);
+            let p = base.join(format!("{stem}.omv"));
+            if let Some(path) = resolve_windows_case_insensitive_file(&p)? {
+                return Ok(path);
+            }
         }
     }
 
@@ -1395,21 +1406,24 @@ pub fn find_mov_path_with_append_dir(
 
     let (stem, explicit_ext) = split_name_ext(file_name);
     for append_dir in ordered_append_dirs(project_dir, current_append_dir) {
-        let base = base_in_append(project_dir, &append_dir, "mov");
-        if let Some(ext) = explicit_ext {
-            let ty = movie_type_from_ext(ext)?;
-            let p = base.join(format!("{stem}.{ext}"));
-            if let Some(path) = resolve_windows_case_insensitive_file(&p)? {
-                return Ok((path, ty));
+        let dirs: &[&str] = if crate::host_scope::chinese_resources() { &["mov_chs", "mov"] } else { &["mov"] };
+        for movie_dir in dirs {
+            let base = base_in_append(project_dir, &append_dir, movie_dir);
+            if let Some(ext) = explicit_ext {
+                let ty = movie_type_from_ext(ext)?;
+                let p = base.join(format!("{stem}.{ext}"));
+                if let Some(path) = resolve_windows_case_insensitive_file(&p)? {
+                    return Ok((path, ty));
+                }
+                continue;
             }
-            continue;
-        }
 
-        for (ext, ty_id) in MOV_ORDER {
-            let p = base.join(format!("{stem}.{ext}"));
-            if let Some(path) = resolve_windows_case_insensitive_file(&p)? {
-                let ty = MovieType::from_id(ty_id).expect("valid movie type");
-                return Ok((path, ty));
+            for (ext, ty_id) in MOV_ORDER {
+                let p = base.join(format!("{stem}.{ext}"));
+                if let Some(path) = resolve_windows_case_insensitive_file(&p)? {
+                    let ty = MovieType::from_id(ty_id).expect("valid movie type");
+                    return Ok((path, ty));
+                }
             }
         }
     }
@@ -1681,6 +1695,13 @@ fn find_in_subdir(
     let base = base_in_append(project_dir, append_dir, subdir);
 
     let (stem, explicit_ext) = split_name_ext(name);
+    if crate::host_scope::chinese_resources() && subdir == "g00"
+        && explicit_ext.is_none_or(|ext| ext.eq_ignore_ascii_case("g00"))
+    {
+        if let Some(path) = resolve_windows_case_insensitive_file(&base.join(format!("{stem}.g01")))? {
+            return Ok((path, PctType::G00));
+        }
+    }
     if let Some(ext) = explicit_ext {
         let pct = pct_from_ext(ext)?;
         let p = base.join(format!("{stem}.{ext}"));
@@ -1721,7 +1742,7 @@ fn pct_from_path(p: &Path) -> Result<PctType> {
 
 fn pct_from_ext(ext: &str) -> Result<PctType> {
     match ext.to_ascii_lowercase().as_str() {
-        "g00" => Ok(PctType::G00),
+        "g00" | "g01" => Ok(PctType::G00),
         "bmp" => Ok(PctType::Bmp),
         "png" => Ok(PctType::Png),
         "jpg" | "jpeg" => Ok(PctType::Jpg),

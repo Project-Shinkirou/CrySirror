@@ -476,6 +476,16 @@ impl RegisteredScripts {
 
 impl ScriptSource for RegisteredScripts {
     fn load(&mut self, name: &[u8]) -> Result<Script, LoadError> {
+        // Patch recipes place validated scenario files alongside the native archives.
+        // Only a flat PS3 filename may participate in this optional layer.
+        if name.len() > 4 && name.len() <= 255
+            && name[name.len()-4..].eq_ignore_ascii_case(b".ps3")
+            && name.iter().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+        {
+            if let Some(script) = read_directory_script(&*self.fs, &self.root, b"localized\\cmvs\\sc\\", name)? {
+                return Ok(script);
+            }
+        }
         if self.paths.iter().all(Option::is_none) {
             return self.fallback.load(name);
         }
@@ -545,6 +555,11 @@ fn read_directory_script(
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_PAYLOAD {
         return Err("script file exceeds research limit".into());
+    }
+    // The MAI translations contain complete in-memory script images.
+    // Their old on-disk packed length does not describe the supplied payload.
+    if dir == b"localized\\cmvs\\sc\\" {
+        return Ok(Some(Script::from_memory_image(&bytes)?));
     }
     Ok(Some(Script::decode(&bytes)?))
 }

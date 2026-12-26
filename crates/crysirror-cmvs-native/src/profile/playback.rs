@@ -5,6 +5,7 @@ use super::{
 use crate::format::exe::Arch;
 
 mod data;
+mod localized;
 
 struct FileData {
     path: &'static str,
@@ -122,6 +123,6 @@ impl GameData {
 pub(super) fn registry() -> Registry {
     Registry::new(
         data::PROFILES.iter().map(ProfileData::owned).collect(),
-        data::GAMES.iter().map(GameData::owned).collect(),
+        data::GAMES.iter().chain(localized::GAMES).map(GameData::owned).collect(),
     )
 }

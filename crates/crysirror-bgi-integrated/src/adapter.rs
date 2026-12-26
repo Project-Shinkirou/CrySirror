@@ -37,6 +37,8 @@ pub struct Config {
     pub font_face_index: u32,
     #[serde(default)]
     pub gbk: bool,
+    #[serde(default)]
+    pub scenario_encoding: Option<String>,
     /// Use high-DPI text rasterization on renderers that support it.
     #[serde(default)]
     pub hidpi_text: bool,
@@ -161,10 +163,10 @@ impl Worker {
                             };
                         #[cfg(all(any(fd_policy,windows),any(feature="nfs",feature="smb")))]
                         let mut session=if let Some(prefix)=&config.remote_root {
-                            HostRuntime::create_with_resources(host_config,&config.script,game_network::Directory::from_client_storage(storage,prefix)?)?
-                        } else {HostRuntime::create_with_bootstrap(host_config,&config.script)?};
+                            HostRuntime::create_with_resource_encoding(host_config,&config.script,game_network::Directory::from_client_storage(storage,prefix)?,config.scenario_encoding.as_deref())?
+                        } else {HostRuntime::create_with_encoding(host_config,&config.script,config.scenario_encoding.as_deref())?};
                         #[cfg(not(all(any(fd_policy,windows),any(feature="nfs",feature="smb"))))]
-                        let mut session={ensure!(config.remote_root.is_none(),"BGI remote resources require a desktop policy backend");HostRuntime::create_with_bootstrap(host_config,&config.script)?};
+                        let mut session={ensure!(config.remote_root.is_none(),"BGI remote resources require a desktop policy backend");HostRuntime::create_with_encoding(host_config,&config.script,config.scenario_encoding.as_deref())?};
                         outgoing
                             .send(WorkerOutput::Ready)
                             .map_err(|_| anyhow::anyhow!("BGI owner disconnected"))?;

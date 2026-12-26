@@ -10,7 +10,7 @@ pub fn options(adapter: &str) -> &'static [&'static str] {
         "kid" => &["sjis", "gbk", "big5", "western"],
         "rfvp" | "softpal" | "cmvs" => &["sjis", "gbk", "utf8"],
         "nscripter" | "n2system" => &["sjis", "utf8"],
-        "bgi" => &["sjis", "gbk"],
+        "bgi" => &["sjis", "gbk", "big5", "utf8"],
         _ => &[],
     }
 }
@@ -49,7 +49,7 @@ pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
             "reallive" | "avg32" | "nscripter" | "cmvs" | "kid" => config["encoding"] = json!(selected),
             "rfvp" | "softpal" => config["nls"] = json!(selected),
             "n2system" => config["encoding"] = json!(n2system_encoding(Some(selected))?),
-            "bgi" => config["gbk"] = json!(selected == "gbk"),
+            "bgi" => config["scenario_encoding"] = json!(selected),
             _ => bail!("native NLS configuration unavailable"),
         }
     }
@@ -67,7 +67,7 @@ mod tests {
             ("softpal", "nls", json!("gbk")),
             ("cmvs", "encoding", json!("gbk")),
             ("kid", "encoding", json!("gbk")),
-            ("bgi", "gbk", json!(true)),
+            ("bgi", "scenario_encoding", json!("gbk")),
         ] {
             let mut p = json!({"clients":[{"adapter":adapter,"config":{}}]});
             let original = p.clone();

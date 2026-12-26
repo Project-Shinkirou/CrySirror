@@ -42,6 +42,7 @@ pub(super) struct Options {
     pub(super) nls: Option<String>,
     pub(super) font_face_index: u32,
     pub(super) hidpi_text: bool,
+    pub(super) siglus_chs: bool,
     pub(super) softpal_language: Option<String>,
     pub(super) kirikiri_locale: Option<String>,
     pub(super) rendering_path: RenderingPath,
@@ -65,6 +66,7 @@ impl Default for Options {
             nls: None,
             font_face_index: 0,
             hidpi_text: false,
+            siglus_chs: false,
             softpal_language: None,
             kirikiri_locale: None,
             rendering_path: RenderingPath::Raster,
@@ -87,6 +89,10 @@ impl Options {
         for client in plan.project["clients"].as_array_mut().into_iter().flatten() {
             if self.font_face_index != 0 && matches!(client["adapter"].as_str(), Some("cmvs" | "siglus" | "bgi")) {
                 client["config"]["font_face_index"] = self.font_face_index.into();
+            }
+            if self.siglus_chs && client["adapter"] == "siglus" {
+                client["config"]["scene"] = "Scene.chs".into();
+                client["config"]["gameexe"] = "Gameexe.chs".into();
             }
             if self.hidpi_text && client["adapter"] == "bgi" {
                 client["config"]["hidpi_text"] = true.into();
@@ -555,6 +561,12 @@ fn run(
             crysirror_launch::detect::simplified_chinese_system_font()
                 .ok_or_else(|| anyhow::anyhow!("No installed Simplified Chinese system font"))?,
         )
+    } else if options.font_path.is_none()
+        && (options.nls.as_deref() == Some("gbk") || options.siglus_chs)
+    {
+        // GBK glyphs may be absent from a Japanese system face. Keep an
+        // explicit game font authoritative and allow the normal fallback.
+        crysirror_launch::detect::simplified_chinese_system_font()
     } else {
         options.font_path.clone()
     };
