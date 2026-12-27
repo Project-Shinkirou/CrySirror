@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Drawing preset and advanced libwebp encoder controls.
+//! Drawing preset and WebP controls shared by desktop, console and browser hosts.
 use crate::{ImageSurface, rgba_len};
 use anyhow::{Result, ensure};
 
@@ -85,59 +85,9 @@ pub fn encode(surface: &ImageSurface, options: Options) -> Result<Vec<u8>> {
         options.quality.is_finite() && options.target_psnr.is_finite(),
         "nonfinite WebP control"
     );
-    encode_checked(surface, options)
+    encode_portable(surface, options)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn encode_checked(surface: &ImageSurface, options: Options) -> Result<Vec<u8>> {
-    use libwebp_sys::WebPImageHint::*;
-    let (w, h) = (surface.width, surface.height);
-    let config = webp::WebPConfig {
-        image_hint: match options.image_hint {
-            0 => WEBP_HINT_DEFAULT,
-            1 => WEBP_HINT_PICTURE,
-            2 => WEBP_HINT_PHOTO,
-            3 => WEBP_HINT_GRAPH,
-            _ => anyhow::bail!("invalid WebP image_hint"),
-        },
-        lossless: options.lossless,
-        quality: options.quality,
-        method: options.method,
-        target_size: options.target_size,
-        target_PSNR: options.target_psnr,
-        segments: options.segments,
-        sns_strength: options.sns_strength,
-        filter_strength: options.filter_strength,
-        filter_sharpness: options.filter_sharpness,
-        filter_type: options.filter_type,
-        autofilter: options.autofilter,
-        alpha_compression: options.alpha_compression,
-        alpha_filtering: options.alpha_filtering,
-        alpha_quality: options.alpha_quality,
-        pass: options.pass,
-        show_compressed: options.show_compressed,
-        preprocessing: options.preprocessing,
-        partitions: options.partitions,
-        partition_limit: options.partition_limit,
-        emulate_jpeg_size: options.emulate_jpeg_size,
-        thread_level: options.thread_level,
-        low_memory: options.low_memory,
-        near_lossless: options.near_lossless,
-        exact: options.exact,
-        use_delta_palette: options.use_delta_palette,
-        use_sharp_yuv: options.use_sharp_yuv,
-        qmin: options.qmin,
-        qmax: options.qmax,
-    };
-    let bytes = webp::Encoder::from_rgba(&surface.rgba, w, h)
-        .encode_advanced(&config)
-        .map_err(|e| anyhow::anyhow!("WebP encode failed: {e:?}"))?;
-    Ok(bytes.to_vec())
-}
-
-// wasm32-unknown-unknown has no C library. Keep the browser encoder on
-// the shared Rust codecs and reject overrides they cannot represent.
-#[cfg(any(target_arch = "wasm32", test))]
 fn encode_portable(surface: &ImageSurface, o: Options) -> Result<Vec<u8>> {
     let byte = |v: i32, max: i32| -> Result<u8> {
         ensure!((0..=max).contains(&v), "invalid WebP parameter {v}");
@@ -162,38 +112,171 @@ fn encode_portable(surface: &ImageSurface, o: Options) -> Result<Vec<u8>> {
     config.filter_sharpness = byte(o.filter_sharpness, 7)?;
     config.simple_filter = byte(o.filter_type, 1)? == 0;
     config.exact = byte(o.exact, 1)? != 0;
-    let defaults = Options::default();
-    macro_rules! require_defaults {
-        ($($field:ident),*) => {
-            $(ensure!(o.$field == defaults.$field, "WebP control {} requires libwebp", stringify!($field));)*
+    config.partitions = byte(o.partitions, 3)?;
+    config.partition_limit = byte(o.partition_limit, 100)?;
+    config.alpha_compression = byte(o.alpha_compression, 1)? != 0;
+    config.alpha_filtering = byte(o.alpha_filtering, 2)?;
+    config.passes = byte(o.pass, 10)?;
+    config.quality_range = [byte(o.qmin, 100)?, byte(o.qmax, 100)?];
+    ensure!(o.pass > 0 && o.qmin <= o.qmax, "invalid WebP search bounds");
+    let hint = byte(o.image_hint, 3)?;
+    let preprocess = byte(o.preprocessing, 7)?;
+    let thread = byte(o.thread_level, 1)? != 0;
+    let low_mem = byte(o.low_memory, 1)? != 0;
+    let near = byte(o.near_lossless, 100)?;
+    let sharp = byte(o.use_sharp_yuv, 1)? != 0 || preprocess & 4 != 0;
+    let jpeg = byte(o.emulate_jpeg_size, 1)? != 0;
+    let preview = byte(o.show_compressed, 1)? != 0;
+    let palette = byte(o.use_delta_palette, 1)? != 0;
+    let lossless = byte(o.lossless, 1)? != 0;
+    if lossless {
+        let mut pixels = std::borrow::Cow::Borrowed(surface.rgba.as_slice());
+        if !config.exact && pixels.chunks_exact(4).any(|p| p[3] == 0) {
+            for p in pixels.to_mut().chunks_exact_mut(4) {
+                if p[3] == 0 {
+                    p[..3].fill(0);
+                }
+            }
+        }
+        if near < 100 {
+            // Keep flat fields and edges exact. Round interior samples only
+            // when all four neighbours fall in the same local error budget.
+            let mut data = pixels.to_vec();
+            let step = 1i32 << (5 - near / 20);
+            let stride = surface.width as usize * 4;
+            for y in 1..surface.height.saturating_sub(1) as usize {
+                for x in 1..surface.width.saturating_sub(1) as usize {
+                    let offset = y * stride + x * 4;
+                    if config.exact && pixels[offset + 3] == 0 {
+                        continue;
+                    }
+                    for i in offset..offset + 3 {
+                        let v = i32::from(pixels[i]);
+                        let neighbors =
+                            [i - 4, i + 4, i - stride, i + stride].map(|j| i32::from(pixels[j]));
+                        if neighbors.iter().any(|&a| a != v)
+                            && neighbors.iter().all(|&a| (a - v).abs() < step)
+                        {
+                            data[i] = (((v + step / 2) / step) * step).min(255) as u8;
+                        }
+                    }
+                }
+            }
+            pixels = std::borrow::Cow::Owned(data);
+        }
+        let produce = |predictor| -> Result<Vec<u8>> {
+            let mut bytes = vec![];
+            let mut encoder = image_webp::WebPEncoder::new(&mut bytes);
+            let mut params = image_webp::EncoderParams::default();
+            params.use_predictor_transform = predictor;
+            encoder.set_params(params);
+            encoder.encode(
+                &pixels,
+                surface.width,
+                surface.height,
+                image_webp::ColorType::Rgba8,
+            )?;
+            Ok(bytes)
+        };
+        let predictor = o.method > 0 && hint != 3;
+        let mut data = produce(predictor)?;
+        if !low_mem && (palette || o.method >= 5) {
+            let alt = produce(!predictor)?;
+            if alt.len() < data.len() {
+                data = alt;
+            }
+        }
+        return Ok(data);
+    }
+    if jpeg {
+        // Match a JPEG-style quality curve using the same PSNR search.
+        if config.target_size.is_none() && config.target_psnr.is_none() {
+            config.target_psnr = Some(20. + 0.22 * o.quality);
+            config.passes = config.passes.max(4);
+        }
+    }
+    if low_mem {
+        config.method = config.method.min(2);
+    }
+    if hint != 0 {
+        config.sns_strength = match hint {
+            1 => config.sns_strength / 2,
+            2 => config.sns_strength.max(50),
+            _ => 0,
         };
     }
-    require_defaults!(
-        image_hint,
-        alpha_compression,
-        alpha_filtering,
-        pass,
-        show_compressed,
-        preprocessing,
-        partitions,
-        partition_limit,
-        emulate_jpeg_size,
-        thread_level,
-        low_memory,
-        near_lossless,
-        use_delta_palette,
-        use_sharp_yuv,
-        qmin,
-        qmax
-    );
-    if byte(o.lossless, 1)? != 0 {
-        return crate::encode_webp_lossless(surface);
+    let mut pixels = std::borrow::Cow::Borrowed(surface.rgba.as_slice());
+    if sharp || preprocess & 3 != 0 {
+        let mut adjusted = surface.rgba.clone();
+        let stride = surface.width as usize * 4;
+        let process = |start: usize, chunk: &mut [u8]| {
+            for (n, p) in chunk.chunks_exact_mut(4).enumerate() {
+                let i = start + n * 4;
+                if i < stride
+                    || i + stride >= surface.rgba.len()
+                    || i % stride == 0
+                    || i % stride + 4 == stride
+                {
+                    continue;
+                }
+                let mut diff = [0i32; 3];
+                for c in 0..3 {
+                    let j = i + c;
+                    let neighbors =
+                        [j - 4, j + 4, j - stride, j + stride].map(|k| i32::from(surface.rgba[k]));
+                    diff[c] = i32::from(p[c]) - (neighbors.iter().sum::<i32>() + 2) / 4;
+                }
+                let luma = (77 * diff[0] + 150 * diff[1] + 29 * diff[2]) / 256;
+                for c in 0..3 {
+                    let mut v = i32::from(p[c]);
+                    if sharp {
+                        v += (diff[c] - luma) / 2;
+                    }
+                    if preprocess & 1 != 0 && diff[c].abs() < 8 {
+                        v -= diff[c] / 2;
+                    }
+                    if preprocess & 2 != 0 {
+                        v += [-1, 1, 1, -1][(i / 4 % 2) + 2 * (i / stride % 2)];
+                    }
+                    p[c] = v.clamp(0, 255) as u8;
+                }
+            }
+        };
+        if thread
+            && !cfg!(any(
+                target_arch = "wasm32",
+                target_os = "vita",
+                target_os = "horizon"
+            ))
+            && adjusted.len() >= 256 * 1024
+        {
+            let middle = adjusted.len() / 8 * 4;
+            let (left, right) = adjusted.split_at_mut(middle);
+            std::thread::scope(|scope| {
+                let handle = std::thread::Builder::new().spawn_scoped(scope, || process(0, left));
+                process(middle, right);
+                handle?
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("WebP preprocessing worker failed"))
+            })?;
+        } else {
+            process(0, &mut adjusted);
+        }
+        pixels = std::borrow::Cow::Owned(adjusted);
     }
-    crate::encode_webp_lossy(surface.width, surface.height, &surface.rgba, config)
+    if preview {
+        // The drawing API returns bytes only. Ask for reconstruction but
+        // never overwrite the caller's read-only surface.
+        return Ok(webp_lossy::Encoder::new(config)
+            .encode(webp_lossy::Picture::Rgba {
+                width: surface.width,
+                height: surface.height,
+                data: &pixels,
+            })?
+            .data);
+    }
+    crate::encode_webp_lossy(surface.width, surface.height, &pixels, config)
 }
-
-#[cfg(target_arch = "wasm32")]
-use encode_portable as encode_checked;
 
 #[test]
 fn lossless_exact_keeps_hidden_rgb() -> Result<()> {
@@ -229,7 +312,7 @@ fn lossless_exact_keeps_hidden_rgb() -> Result<()> {
 }
 
 #[test]
-fn browser_webp_modes_and_unsupported_controls() -> Result<()> {
+fn webp_modes_and_control_validation() -> Result<()> {
     let surface = ImageSurface {
         width: 2,
         height: 1,
@@ -258,11 +341,52 @@ fn browser_webp_modes_and_unsupported_controls() -> Result<()> {
             ..Options::default()
         },
         Options {
-            near_lossless: 70,
+            near_lossless: 101,
             ..Options::default()
         },
     ] {
         assert!(encode_portable(&surface, options).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn webp_token_partitions_and_alpha_round_trip() -> Result<()> {
+    let s = ImageSurface {
+        width: 33,
+        height: 147,
+        rgba: (0..33 * 147)
+            .flat_map(|i| {
+                [
+                    (i * 13) as u8,
+                    (i / 7) as u8,
+                    (i * 21) as u8,
+                    (i * 31) as u8,
+                ]
+            })
+            .collect(),
+    };
+    let mut reference = None;
+    for partitions in 0..4 {
+        let bytes = encode(
+            &s,
+            Options {
+                quality: 65.,
+                partitions,
+                method: 2,
+                alpha_compression: partitions % 2,
+                alpha_filtering: partitions % 3,
+                ..Default::default()
+            },
+        )?;
+        let actual = image::load_from_memory(&bytes)?.into_rgba8().into_raw();
+        assert!(
+            actual
+                .chunks_exact(4)
+                .zip(s.rgba.chunks_exact(4))
+                .all(|(a, b)| a[3] == b[3])
+        );
+        assert_eq!(reference.get_or_insert_with(|| actual.clone()), &actual);
     }
     Ok(())
 }

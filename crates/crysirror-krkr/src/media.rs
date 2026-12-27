@@ -37,6 +37,8 @@ pub(crate) fn list(rt: &mut Rt, name: &str) -> Option<Result<Vec<String>>> {
         Some(crate::varfile_plugin::list(rt, name))
     } else if crate::memfile_plugin::is_uri(name) {
         Some(crate::memfile_plugin::list(rt, name))
+    } else if crate::psbfile_plugin::is_uri(name) {
+        Some(crate::psbfile_plugin::list(rt, name))
     } else if crate::minizip_plugin::is_uri(name) {
         Some(crate::minizip_plugin::list(rt, name))
     } else {

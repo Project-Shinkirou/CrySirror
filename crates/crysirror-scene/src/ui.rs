@@ -100,6 +100,9 @@ pub struct WidgetKeyEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WidgetSpec {
+    /// Image content in the widget box, clipped along with the control.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub bitmap: Option<menu::MenuBitmap>,
     /// Optional retained key events. Only the topmost eligible binding widget
     /// receives them, within the current modal subtree and client owner.
     #[serde(default)]
@@ -350,6 +353,8 @@ pub struct UiSystem {
     #[serde(skip)]
     ignore_held: bool,
     #[serde(skip)]
+    unfocused_buttons: u64,
+    #[serde(skip)]
     input: InputState,
     #[serde(skip)]
     key_event_down: BTreeMap<(u32,u32),u64>,
@@ -429,6 +434,9 @@ pub enum UiCommand {
     /// Open a modal message dialog; its choice arrives as `dialog_result`.
     OpenDialog {
         dialog: dialog::DialogSpec,
+        /// Optional non-closing button, also activated by F1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        help: Option<u32>,
     },
     /// Close an open dialog without a result.
     CloseDialog {
@@ -563,6 +571,7 @@ pub enum UiCommand {
         id: u32,
         value: f32,
     },
+    SetBitmap { id:u32, bitmap:Option<menu::MenuBitmap> },
     SetText {
         id: u32,
         text: String,
@@ -688,8 +697,8 @@ impl UiSystem {
                     }
                 }
                 UiCommand::SetMenu { menu } => staged.menus.put(client.0, menu.clone())?,
-                UiCommand::OpenDialog { dialog } => {
-                    staged.dialogs.open(client.0, dialog.clone())?
+                UiCommand::OpenDialog { dialog, help } => {
+                    staged.dialogs.open_with_help(client.0, dialog.clone(), *help)?
                 }
                 UiCommand::CloseDialog { id } => staged.dialogs.close(client.0, *id)?,
                 UiCommand::RemoveMenu { id } => staged.menus.remove(client.0, *id)?,
@@ -896,6 +905,7 @@ impl UiSystem {
                         | UiCommand::SetVisible { id, .. }
                         | UiCommand::SetEnabled { id, .. }
                         | UiCommand::SetValue { id, .. }
+                        | UiCommand::SetBitmap { id, .. }
                         | UiCommand::SetText { id, .. } => id,
                         _ => unreachable!(),
                     };
@@ -911,6 +921,7 @@ impl UiSystem {
                             w.value = *value;
                             w.checked = *value > 0.5;
                         }
+                        UiCommand::SetBitmap { bitmap, .. } => w.spec.bitmap=bitmap.clone(),
                         UiCommand::SetText { text, font, .. } => {
                             w.spec.text = text.clone();
                             if let Some(editor) = &mut w.editor { editor.reset(text); }
@@ -1015,6 +1026,7 @@ impl UiSystem {
     }
     pub fn focused_multiline_field(&self)->bool{self.focus.is_some_and(|id|self.get(id.owner,id.id).is_some_and(|w|w.multiline&&!w.read_only))}
     pub fn reset_input_after_restore(&mut self) {
+        self.unfocused_buttons = 0;
         self.widget_pointer=None;
         self.text_actions.clear();
         self.menus.reset_input();
@@ -1169,6 +1181,11 @@ impl UiSystem {
             );
             for (id, widget) in owner {
                 let s = &widget.spec;
+                match &s.bitmap {
+                    Some(menu::MenuBitmap::Pixels(p))=>ensure!(p.len()==menu::MenuBitmap::SIDE.pow(2),"invalid control bitmap"),
+                    Some(menu::MenuBitmap::Asset(a))=>ensure!(!a.is_empty() && a.len()<=4096,"invalid control asset"),
+                    None=>{}
+                }
                 // A retained viewport can bind press/release/held separately
                 // for every control in the engine's 64-bit input namespace.
                 ensure!(s.key_events.len()<=3*64 && s.key_events.iter().all(|event|event.buttons!=0&&!event.event.is_empty()&&event.event.len()<=128),"invalid widget key events");
@@ -1382,6 +1399,24 @@ impl UiSystem {
             if !motion.finished() {
                 self.pointer_motion = Some((owner, motion, aspect_fit));
             }
+        }
+        if self.pointer_window_focused == Some(false) {
+            // The host can zero its button snapshot on deactivation. Drop
+            // capture before any release handler sees that snapshot, keeping
+            // the current dialog, menu branch and keyboard focus intact.
+            self.unfocused_buttons |= self.key_previous_down | frame.buttons_down;
+            self.input.clear_all();
+            self.pressed = None;
+            self.key_event_down.clear();
+            self.key_held_since.clear();
+            self.key_previous_down = 0;
+            self.dialogs.reset_input();
+            self.menus.cancel_press();
+            frame.buttons_pressed = 0;
+            frame.buttons_down = 0;
+        } else {
+            self.unfocused_buttons &= frame.buttons_down & !frame.buttons_pressed;
+            frame.buttons_down &= !self.unfocused_buttons;
         }
         if self.ignore_held {
             if frame.buttons_down == 0 {
@@ -1828,6 +1863,9 @@ impl UiSystem {
                     Some(l.clip),
                     order,
                 ));
+            }
+            if let Some(bitmap)=&s.bitmap {
+                bitmap.draw(&mut out,l.id.owner,l.id.id,l.rect,l.clip,order);
             }
             if s.kind == WidgetKind::Toggle && w.checked {
                 let mut r = l.rect;

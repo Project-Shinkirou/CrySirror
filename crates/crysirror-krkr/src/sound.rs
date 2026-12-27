@@ -40,6 +40,7 @@ pub struct Buffer {
     frequency: Option<i64>,
     /// The `filters` chain the open resource was prepared with.
     filtered: Vec<WaveFilter>,
+    decode: AudioDecodePolicy,
     /// wumultitrack stems the open resource was prepared with.
     multitrack: Option<std::sync::Arc<[crysirror_core::service::MultiTrackStem]>>,
 }
@@ -286,6 +287,7 @@ pub fn install(rt: &mut Rt) {
             opening: false,
             frequency: None,
             filtered: vec![],
+            decode: Default::default(),
             multitrack: None,
         };
         let group = b.group();
@@ -338,12 +340,6 @@ pub fn install(rt: &mut Rt) {
                 rt.host_mut().multitrack.retire(h.0);
                 if crate::multitrack::handles(rt, &name) {
                     let d = crate::multitrack::describe(rt, &name)?;
-                    if !rt.host().sounds.buffers[&h.0].filtered.is_empty() {
-                        return Err(unsupported(
-                            "WaveSoundBuffer.filters on multi-track music",
-                            "an unfiltered multi-track resource",
-                        ));
-                    }
                     let b = rt.host_mut().sounds.buffers.get_mut(&h.0).unwrap();
                     b.sli = None;
                     b.multitrack = Some(d.stems.clone().into());
@@ -388,10 +384,7 @@ pub fn install(rt: &mut Rt) {
                 if b.resource.is_none() && !b.opening {
                     return Err(err("WaveSoundBuffer.play requires open"));
                 }
-                let filters = crate::wf_plugins::chain(rt, h)?;
-                if b.multitrack.is_some() && !filters.is_empty() {
-                    return Err(err("WaveSoundBuffer.filters on multi-track music"));
-                }
+                crate::wf_plugins::chain(rt, h)?;
                 let result = park(rt, Op::Play(h.0))?;
                 crate::multitrack::replay(rt, h.0)?;
                 Ok(result)
@@ -653,10 +646,6 @@ pub fn drive(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> anyhow:
                             let info = status.info.ok_or_else(|| {
                                 anyhow::anyhow!("ready native audio preparation has no metadata")
                             })?;
-                            if rt.host().loaded_plugins.contains("wuvorbis.dll") && info.has_replay_gain {
-                                h.release_audio_resource(client,resource)?;
-                                anyhow::bail!("wuvorbis ReplayGain-tagged audio requires a shared explicit metadata gain policy; playback refused");
-                            }
                             let s = rt
                                 .host_mut()
                                 .sounds
@@ -758,7 +747,10 @@ pub fn drive(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> anyhow:
                                 .get_mut(&object)
                                 .ok_or_else(|| anyhow::anyhow!("native sound owner invalidated"))?
                                 .status = "play";
-                            if live { continue; }
+                            if live {
+                                crate::multitrack::replay(rt, object)?;
+                                continue;
+                            }
                             let old = rt.host().can_suspend;
                             rt.host_mut().can_suspend = false;
                             let called = rt.call_object_method_during_suspend(
@@ -785,6 +777,7 @@ pub fn drive(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> anyhow:
             }
             Op::Open { object, path } => {
                 let mounted = rt.host().storage()?.is_mounted_asset(&path);
+                let decode = rt.host().audio_decode;
                 let b = rt
                     .host_mut()
                     .sounds
@@ -800,7 +793,7 @@ pub fn drive(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> anyhow:
                 )?;
                 b.source_path = Some(path.clone());
                 let reusable = mounted && b.filtered.is_empty() && b.multitrack.is_none();
-                if reusable && b.resource.is_some() && b.prepared_path.as_ref() == Some(&path) {
+                if reusable && b.decode == decode && b.resource.is_some() && b.prepared_path.as_ref() == Some(&path) {
                     b.opening = false;
                     b.status = "stop";
                     b.start = 0;
@@ -816,13 +809,11 @@ pub fn drive(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> anyhow:
                     path: path.clone(),
                     frame_limit: None,
                 };
-                let ticket = if let Some(stems) = b.multitrack.clone() {
-                    h.begin_transformed_audio_resource(client, asset, AudioResourceTransform::MultiTrack(stems))?
-                } else if b.filtered.is_empty() {
-                    h.begin_audio_resource(client, asset, true)?
+                b.decode = decode;
+                let ticket = if let Some(t) = b.pipeline(b.filtered.clone()) {
+                    h.begin_transformed_audio_resource(client, asset, t)?
                 } else {
-                    let chain = b.filtered.clone().into();
-                    h.begin_transformed_audio_resource(client, asset, AudioResourceTransform::WaveFilters(chain))?
+                    h.begin_audio_resource(client, asset, true)?
                 };
                 rt.host_mut().sounds.pending = Some(Pending::Resource {
                     object, ticket, path: reusable.then_some(path),
@@ -834,18 +825,16 @@ pub fn drive(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> anyhow:
                 if live && b.status != "play" { continue; }
                 let filters = crate::wf_plugins::chain(rt, ObjectHandle(object))?;
                 if filters != b.filtered {
-                    anyhow::ensure!(b.multitrack.is_none(), "filters on multi-track music");
                     let path = b.source_path.clone().ok_or_else(|| anyhow::anyhow!("filter source missing"))?;
                     let asset = AudioAsset { path, frame_limit: None };
-                    let ticket = if filters.is_empty() {
-                        h.begin_audio_resource(client, asset, true)?
+                    let prepared = if live && !filters.is_empty() {
+                        let start = h.audio_info(client, b.channel)?.map_or(b.start, |i| i.position_frames);
+                        crate::wf_plugins::prepare_chain(rt, ObjectHandle(object), &b.filtered, start)?
+                    } else { filters.clone() };
+                    let ticket = if let Some(t) = b.pipeline(prepared) {
+                        h.begin_transformed_audio_resource(client, asset, t)?
                     } else {
-                        let prepared = if live {
-                            let start = h.audio_info(client, b.channel)?.map_or(b.start, |i| i.position_frames);
-                            crate::wf_plugins::prepare_chain(rt, ObjectHandle(object), &b.filtered, start)?
-                        } else { filters.clone() };
-                        h.begin_transformed_audio_resource(client, asset,
-                            AudioResourceTransform::WaveFilters(prepared.into()))?
+                        h.begin_audio_resource(client, asset, true)?
                     };
                     rt.host_mut().sounds.pending = Some(Pending::Refilter { object, ticket, filters, live });
                     continue;
@@ -947,7 +936,7 @@ pub fn observations(
     // become a single transform, with no second status-change notification.
     let mut changed = vec![];
     for (&id, b) in &rt.host().sounds.buffers {
-        if b.status == "play" && !b.opening && b.multitrack.is_none()
+        if b.status == "play" && !b.opening
             && crate::wf_plugins::chain(rt, ObjectHandle(id))? != b.filtered
         {
             changed.push(Op::Replace(id));
@@ -1018,4 +1007,17 @@ fn delayed_fade_consumes_blank_beats_and_catches_up_once() {
     assert_eq!(volume, 50000);
     assert!(fade.advance(400, &mut volume));
     assert_eq!(volume, 0);
+}
+
+impl Buffer {
+    fn pipeline(&self, filters: Vec<WaveFilter>) -> Option<AudioResourceTransform> {
+        if self.decode == AudioDecodePolicy::default() && filters.is_empty() && self.multitrack.is_none() {
+            return None;
+        }
+        Some(AudioResourceTransform::WavePipeline {
+            decode: self.decode,
+            stems: self.multitrack.clone().unwrap_or_default(),
+            filters: filters.into(),
+        })
+    }
 }

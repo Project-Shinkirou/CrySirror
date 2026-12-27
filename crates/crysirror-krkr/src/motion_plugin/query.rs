@@ -42,7 +42,7 @@ fn flatten<'a>(
     }
     Ok(())
 }
-fn source(rt: &mut Rt, r: &Resource, name: &str) -> Result<Variant> {
+pub(super) fn source(rt: &mut Rt, r: &Resource, name: &str) -> Result<Variant> {
     let Some(sources) = r.model.psb().root.field("source") else {
         return Ok(Variant::Void);
     };
@@ -118,6 +118,7 @@ fn getter(
     layer: &PsbValue,
     state: Option<&EmoteStepFrameLayerState>,
     tick: f64,
+    scene: Option<&EmoteStaticScene>,
 ) -> Variant {
     let h = rt.alloc_ordinary_object();
     rt.add_object_class_info(h, "LayerGetter");
@@ -209,6 +210,60 @@ fn getter(
         ("opacity", opacity),
     ] {
         rt.set_object_member(h, k, Variant::Real(v.into()));
+    }
+    for (key, short) in [
+        ("bezierPatch", "bp"),
+        ("shape", "shape"),
+        ("motion", "motion"),
+        ("particle", "particle"),
+    ] {
+        let v = local
+            .and_then(|v| v.field(key).or_else(|| v.field(short)))
+            .or_else(|| layer.field(key));
+        let out = if key == "shape" {
+            v.map(|shape| geometry::shape(rt, shape, x, y))
+                .unwrap_or(Variant::Void)
+        } else {
+            v.map(|v| value(rt, v)).unwrap_or(Variant::Void)
+        };
+        rt.set_object_member(h, key, out);
+    }
+    let sprite = scene.and_then(|s| {
+        s.sprites.iter().find(|sprite| {
+            state.is_some_and(|st| {
+                st.draw_frame_info.native_draw_key == sprite.draw_frame_info.native_draw_key
+            })
+        })
+    });
+    let corners = sprite
+        .map(|s| {
+            let (w, h) = s.mesh.map_or((1, 1), |m| {
+                (m.division_x.max(1) as usize, m.division_y.max(1) as usize)
+            });
+            [(0, 0), (w, 0), (w, h), (0, h)].map(|(u, v)| s.mesh_vertex(u, v))
+        })
+        .unwrap_or([[x, y]; 4]);
+    let vtx = rt.alloc_array_object(
+        corners
+            .into_iter()
+            .flatten()
+            .map(|n| Variant::Real(n.into()))
+            .collect(),
+    );
+    rt.set_object_member(h, "vtx", Variant::Object(vtx));
+    let colors = sprite.map_or([0x808080ff; 4], |s| s.corner_colors);
+    let color = rt.alloc_array_object(colors.map(|n| Variant::Integer(n.into())).to_vec());
+    rt.set_object_member(h, "color", Variant::Object(color));
+    if let Some(patch) = sprite.and_then(|s| s.mesh) {
+        let bp = rt.alloc_array_object(
+            patch
+                .control_points
+                .into_iter()
+                .flatten()
+                .map(|n| Variant::Real(n.into()))
+                .collect(),
+        );
+        rt.set_object_member(h, "bezierPatch", Variant::Object(bp));
     }
     let m = rt.alloc_array_object([a, b, c, d, x, y].map(|v| Variant::Real(v.into())).to_vec());
     rt.set_object_member(h, "mtx", Variant::Object(m));
@@ -458,7 +513,14 @@ pub(super) fn install(rt: &mut Rt, c: ObjectHandle) {
             if op == "getLayerGetterList" {
                 let mut items = Vec::with_capacity(layers.len());
                 for (key, l, path) in layers {
-                    items.push(getter(rt, key, l, poses.get(path.as_str()).copied(), tick));
+                    items.push(getter(
+                        rt,
+                        key,
+                        l,
+                        poses.get(path.as_str()).copied(),
+                        tick,
+                        scene.as_deref(),
+                    ));
                 }
                 return Ok(Variant::Object(rt.alloc_array_object(items)));
             }
@@ -476,7 +538,7 @@ pub(super) fn install(rt: &mut Rt, c: ObjectHandle) {
                 return Ok(value(rt, layer));
             }
             let state = poses.get(path.as_str()).copied();
-            let initial = getter(rt, &key, layer, state, tick);
+            let initial = getter(rt, &key, layer, state, tick, scene.as_deref());
             if op == "getLayerSetter" {
                 setter(rt, h, path, initial)
             } else {

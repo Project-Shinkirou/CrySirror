@@ -1182,6 +1182,20 @@ fn read_value(
         PSB_TYPE_FLOAT0 => Ok(PsbValue::Float(0.0)),
         PSB_TYPE_FLOAT => Ok(PsbValue::Float(r.read_f32()?)),
         PSB_TYPE_DOUBLE => Ok(PsbValue::Double(r.read_f64()?)),
+        // Integer arrays can be values in their own right as well as PSB
+        // offset tables. The TJS PSBArray surface exposes signed int32 items.
+        ty if (PSB_TYPE_INTEGER_ARRAY_N + 1..=PSB_TYPE_INTEGER_ARRAY_N + 8).contains(&ty) => {
+            let (len, stride) = read_array_layout(r, ty)?;
+            if len > 2_000_000 {
+                return Err(PsbError::IntegerOverflow);
+            }
+            let mut values = Vec::with_capacity(len);
+            for _ in 0..len {
+                let n = r.read_partial_u64(stride)?;
+                values.push(PsbValue::Int(i64::from(n as i32)));
+            }
+            Ok(PsbValue::List(values))
+        }
         PSB_TYPE_LIST => read_list_value(r, names, strings, depth),
         PSB_TYPE_OBJECT => read_object_value(r, names, strings, depth),
         PSB_COMPILER_INTEGER => Ok(PsbValue::Compiler(PsbCompilerTag::Integer)),
@@ -1271,6 +1285,15 @@ fn read_object_value(
 
 fn read_uint_array(r: &mut Reader<'_>) -> Result<Vec<u64>, PsbError> {
     let len_ty = r.read_u8()?;
+    let (len, item_size) = read_array_layout(r, len_ty)?;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(r.read_partial_u64(item_size)?);
+    }
+    Ok(out)
+}
+
+fn read_array_layout(r: &mut Reader<'_>, len_ty: u8) -> Result<(usize, u8), PsbError> {
     if !(PSB_TYPE_INTEGER_ARRAY_N + 1..=PSB_TYPE_INTEGER_ARRAY_N + 8).contains(&len_ty) {
         return Err(PsbError::InvalidArrayType(len_ty));
     }
@@ -1280,7 +1303,7 @@ fn read_uint_array(r: &mut Reader<'_>) -> Result<Vec<u64>, PsbError> {
     // An empty PSB array may encode an element width of zero. The width
     // byte still belongs to this array, including inside lists and objects.
     if len == 0 && item_ty == PSB_TYPE_INTEGER_ARRAY_N {
-        return Ok(Vec::new());
+        return Ok((0, 0));
     }
     if !(PSB_TYPE_INTEGER_ARRAY_N + 1..=PSB_TYPE_INTEGER_ARRAY_N + 8).contains(&item_ty) {
         return Err(PsbError::InvalidArrayType(item_ty));
@@ -1293,11 +1316,7 @@ fn read_uint_array(r: &mut Reader<'_>) -> Result<Vec<u64>, PsbError> {
     if len_bytes > r.data.len().saturating_sub(r.pos) {
         return Err(PsbError::UnexpectedEof);
     }
-    let mut out = Vec::with_capacity(checked_usize(len)?);
-    for _ in 0..len {
-        out.push(r.read_partial_u64(item_size)?);
-    }
-    Ok(out)
+    Ok((checked_usize(len)?, item_size))
 }
 
 fn read_u16_at(data: &[u8], offset: usize) -> Result<u16, PsbError> {

@@ -458,7 +458,12 @@ pub fn draw(target: &mut Target, batch: &Batch, textures: &[&Texture], check: &d
             let gu = grad([uv[0][0], uv[1][0], uv[2][0]]);
             let gv = grad([uv[0][1], uv[1][1], uv[2][1]]);
             // Edge functions with the top-left fill rule on both windings.
-            let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+            // Use the same origin for both directions of a shared edge.
+            // Reversing the edge then exchanges the two rounded products
+            // exactly, so adjacent triangles cannot both exclude the sample.
+            let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| {
+                (a[0] - x) * (b[1] - y) - (a[1] - y) * (b[0] - x)
+            };
             let sign = area.signum();
             let top_left = |a: [f32; 2], b: [f32; 2]| {
                 let (dx, dy) = ((b[0] - a[0]) * sign, (b[1] - a[1]) * sign);
@@ -557,6 +562,21 @@ mod tests {
         assert_eq!(px(2, 2), [128, 0, 0, 128]);
         assert_eq!(px(0, 0), [0; 4]);
         assert_eq!(px(3, 3), [0; 4]);
+    }
+
+    #[test]
+    fn shared_fractional_edge_covers_sample_once() {
+        let mut tex = Texture::new(1, 1, TEXTURE_RGBA).unwrap();
+        tex.update(0, 0, 1, 1, &[128, 0, 0, 128], 4, PIXEL_RGBA).unwrap();
+        let mut b = batch(vec![Item { texture: Some(0), blend: BLEND_PREMULTIPLIED, index_count: 6, ..Item::default() }], &[[0., 0., 9., 11.]]);
+        b.positions = vec![[0.996557, 0.044556383], [8.860161, 10.04496], [0., 10.], [9., 0.]];
+        for order in [[0, 1, 2, 1, 0, 3], [1, 0, 2, 0, 1, 3]] {
+            b.indices = order.to_vec();
+            let mut rgba = vec![0; 9 * 11 * 4];
+            let mut target = Target { width: 9, height: 11, rgba: &mut rgba, stencil: None, matrix: [1., 0., 0., 1., 0., 0.], clip: None, stencil_clip: None };
+            draw(&mut target, &b, &[&tex], &|| Ok(())).unwrap();
+            assert_eq!(rgba[(4 * 9 + 4) * 4], 128);
+        }
     }
 
     #[test]

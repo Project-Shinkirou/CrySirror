@@ -62,6 +62,39 @@ impl Writer {
         self.decoded += coverage.len();
         Ok(())
     }
+    /// Import a glyph from the alpha channel of a straight RGBA cell.
+    /// The origin is the top-left bearing relative to the pen's baseline,
+    /// positive down. Advance is independent of the cell's ink width.
+    pub fn push_alpha_cell(
+        &mut self,
+        character: char,
+        cell: &crysirror_image::ImageSurface,
+        bearing: [i16; 2],
+        advance: i16,
+    ) -> Result<()> {
+        cell.validate()?;
+        ensure!(
+            cell.rgba.len() <= 4 * 4 * 1024 * 1024,
+            "TFT cell pixel limit"
+        );
+        let y = bearing[1]
+            .checked_neg()
+            .ok_or_else(|| anyhow::anyhow!("TFT cell bearing overflow"))?;
+        let coverage = cell
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| ((u16::from(pixel[3]) * 64 + 127) / 255) as u8)
+            .collect::<Vec<_>>();
+        self.push(
+            u16::try_from(character as u32)?,
+            [u16::try_from(cell.width)?, u16::try_from(cell.height)?],
+            [bearing[0], y, advance, 0, advance],
+            &coverage,
+        )
+    }
+
     /// Emit character and glyph indexes after the compressed data.
     pub fn finish(mut self) -> Result<Vec<u8>> {
         ensure!(!self.index.is_empty(), "empty TFT");
@@ -97,6 +130,30 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alpha_cell_keeps_bearings_advance_and_quantized_coverage() -> Result<()> {
+        let mut cell = crysirror_image::ImageSurface {
+            width: 3,
+            height: 1,
+            rgba: vec![255, 255, 255, 0, 0, 0, 0, 128, 12, 13, 14, 255],
+        };
+        let mut writer = Writer::default();
+        assert!(
+            writer
+                .push_alpha_cell('字', &cell, [0, i16::MIN], 1)
+                .is_err()
+        );
+        writer.push_alpha_cell('字', &cell, [-1, -4], 5)?;
+        cell.rgba.pop();
+        assert!(writer.push_alpha_cell('音', &cell, [0, 0], 1).is_err());
+        let font =
+            crate::precomputed_font::PrecomputedFont::from_tft(&writer.finish()?, 6, &|| Ok(()))?;
+        let glyph = font.glyph(1)?;
+        assert_eq!(glyph.bearing, [-1, -4]);
+        assert_eq!(glyph.advance, [5, 0]);
+        assert_eq!(font.coverage(1)?, [0, 32, 64]);
+        Ok(())
+    }
     #[test]
     fn tft_long_runs_and_empty_glyphs() -> Result<()> {
         let mut w = Writer::default();

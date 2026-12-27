@@ -56,10 +56,15 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_rscript::register(&mut registry)?;
     crysirror_n2system::register(&mut registry)?;
     crysirror_malie::register(&mut registry)?;
+    crysirror_mages::adapter::register(&mut registry)?;
     crysirror_kid::adapter::register(&mut registry)?;
+    crysirror_leaf::adapter::register(&mut registry)?;
+    crysirror_luca::adapter::register(&mut registry)?;
     crysirror_system_nnn::installed::register(&mut registry)?;
     crysirror_system4::factory::register(&mut registry)?;
     crysirror_avg32::register(&mut registry)?;
+    crysirror_system35::register(&mut registry)?;
+    crysirror_system3::register(&mut registry)?;
     crysirror_aoi::adapter::register(&mut registry)?;
     crysirror_livemaker::register(&mut registry)?;
     crysirror_willplus::adapter::register(&mut registry)?;
@@ -90,6 +95,12 @@ pub fn load_project(path: &Path) -> Result<Project> {
     let project = Project::load(path)?;
     for client in project.clients.iter().filter(|client|client.adapter=="system4") {
         serde_json::from_value::<crysirror_system4::worker_adapter::Config>(client.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_system35::ENGINE_ID) {
+        serde_json::from_value::<crysirror_system35::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_system3::ENGINE_ID) {
+        serde_json::from_value::<crysirror_system3::Config>(c.config.clone())?.validate()?;
     }
     for client in project.clients.iter().filter(|client|client.adapter=="system-nnn") {
         serde_json::from_value::<crysirror_system_nnn::installed::Config>(client.config.clone())?.validate()?;
@@ -136,8 +147,17 @@ pub fn load_project(path: &Path) -> Result<Project> {
     for c in project.clients.iter().filter(|c| c.adapter == "avg32") {
         serde_json::from_value::<crysirror_avg32::Config>(c.config.clone())?.validate()?;
     }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_mages::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_mages::adapter::Config>(c.config.clone())?.validate()?;
+    }
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_kid::adapter::ENGINE_ID) {
         serde_json::from_value::<crysirror_kid::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_luca::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_luca::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_leaf::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_leaf::adapter::Config>(c.config.clone())?.validate()?;
     }
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_aoi::ENGINE_ID) {
         serde_json::from_value::<crysirror_aoi::adapter::Config>(c.config.clone())?.validate()?;

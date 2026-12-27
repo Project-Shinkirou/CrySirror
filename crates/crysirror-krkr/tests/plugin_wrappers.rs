@@ -1002,8 +1002,11 @@ fn multitrack_descriptions_open_register_and_mask() {
                     global.opened.add(id + ":" + count + ":" + names["drums"] + names["bass"] + names["a"] + names["b"]);
                 });
                 var w = new Window();
+                Plugins.link("wfBasicEffect.dll");
                 var g = new WaveSoundBuffer(w);
+                g.filters.add(new WaveSoundBuffer.DelayEffect(100,0.5,0.8,500));
                 g.open("bgm/song.mchx");
+                if (g.totalSamples != 12000) throw "filtered stem tail "+g.totalSamples;
                 var m = new WaveSoundBuffer(w);
                 m.open("bgm/a|b|mix.mtrk");
                 if (opened.count != 2 || opened[0] != "quad.wav:2:01" || opened[1] != "mix.mtrk:2:01")
@@ -1111,6 +1114,19 @@ fn javascript_context_returns_values_functions_and_scoped_storage() {
         if(apply(plusOne,9)!=10)throw "bridge did not recover";
         Debug.message("boa-ok");
     "#.to_vec()),("script.js",br#"var base=40;function plus(n){return base+n;}({list:[plus(2),"ok"],good:true})"#.to_vec())],json!({}),"boa-ok");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn squirrel_context_reads_foreign_compiled_storage() {
+    let mut vm = crysirror_squirrel::Interpreter::new(|_| Ok(serde_json::Value::Null)).unwrap();
+    let bytes = vm.bytecode("local n=vargv[0];return function(delta=2){n+=delta;return n;};", true).unwrap();
+    drop(vm);
+    run(&[("startup.tjs", br#"
+        Plugins.link("squirrel.dll");
+        var f=Scripts.execStorageSQ("foreign.cnut",40);
+        if(f()!=42 || f(1)!=43)throw "foreign closure";
+        Debug.message("foreign-sq-ok");"#.to_vec()), ("foreign.cnut",bytes)], serde_json::json!({}), "foreign-sq-ok");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1406,6 +1422,11 @@ fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
         Plugins.link("oleclass.dll");
         var Stream=Scripts.createOleClass("ADODB.Stream");
         var s=new Stream();
+        var ad=%[];s.getConstant(ad);
+        if(ad.adTypeBinary!=1 || ad.adReadLine!=-2 || ad.adSaveCreateOverWrite!=2)throw "Stream constants";
+        var enumDoc=new WIN32OLE("{88D96A05-F192-11D4-A65F-0040963251E5}");
+        enumDoc.getConstant();
+        if(enumDoc.NODE_DOCUMENT!=9 || enumDoc.NODE_TEXT!=3)throw "DOM constants";
         s.Charset="utf-8";s.Open();s.WriteText("abc");
         if(s.Size!=6||!s.EOS)throw "write";
         s.Position=0;s.Type=1;s.Position=3;
@@ -1426,6 +1447,8 @@ fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
         target.Close();
         s.Close();
         var fs=new WIN32OLE("Scripting.FileSystemObject");
+        fs.getConstant();
+        if(fs.ForReading!=1||fs.ForAppending!=8||fs.TristateTrue!=-1)throw "FSO constants";
         var txt="savedata/stream.txt", f=fs.CreateTextFile(txt,true,true);
         f.WriteLine("one");f.WriteBlankLines(1);f.Write("two");f.Close();
         f=fs.OpenTextFile(txt,8,false,-1);f.Write("!");f.Close();
@@ -1434,6 +1457,16 @@ fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
         f.SkipLine();if(f.ReadLine()!=""||f.Line!=3)throw "blank line";
         f.Skip(1);if(f.ReadAll()!="wo!"||!f.AtEndOfStream)throw "append";
         f.Close();
+        var entry=fs.GetFile(txt);
+        if(entry.Name!="stream.txt"||entry.Size<=0||entry.ParentFolder.Name!="savedata")throw "file";
+        if(!fs.FolderExists("savedata")||fs.GetFolder("savedata").Files.Count<2)throw "folder";
+        var opened=entry.OpenAsTextStream(1,-1);
+        if(opened.ReadLine()!="one")throw "open by object";
+        opened.Close();
+        entry.Copy("savedata/renamed.txt");
+        var renamed=fs.GetFile("savedata/renamed.txt");renamed.Name="new.txt";
+        if(renamed.Name!="new.txt"||!fs.FileExists("savedata/new.txt"))throw "rename";
+        renamed.Delete();
         var dst=fs.BuildPath("savedata","copy.bin");
         fs.CopyFile("savedata/stream.dat",dst,false);
         if(!fs.FileExists(dst)||fs.GetBaseName(dst)!="copy")throw "copy";
@@ -1605,6 +1638,14 @@ fn gamepad_port_samples_physical_controllers_and_observes_disconnect(){
         var p=new GamepadPort();p.initialize(0);
         var pad=p.getController(0);
         if(p.count!=1||pad.id!=7||pad.buttons[0]!=1||pad.axes[0]!=-0.5||p.getController(1)!==null)throw "snapshot";
+        var second=p.getController(0);
+        pad.update();
+        if(!(pad instanceof "Gamepad") || pad.name!="Controller 7" || pad.type!=gpXInput || gpDIButton32!=43)throw "controller";
+        if(pad.keyState!=(gpButtonA|gpButtonDpadUp|gpLeftAxisX|gpRightAxisY|gpRightTrigger))throw "keys "+pad.keyState;
+        if(pad.leftThumbStickX >= 0 || pad.leftThumbStickX <= -0.5 || pad.rightThumbStickY != 1 || pad.rightTrigger!=0.75)throw "axes";
+        if(pad.buttonACount!=gpTouchDown || pad.degitalUpCount!=1 || pad.analogLeftLeftCount!=1 || pad.analogRightUpCount!=1 || pad.buttonRightTriggerCount!=1 || pad.buttonBCount!=-1)throw "press";
+        pad.update();
+        if(second.buttonACount!=0||pad.buttonACount!=2||pad.buttonBCount!=-2)throw "hold";
         var denied=false;
         try { var readback=pad.leftVibration; } catch(e) { denied=true; }
         if(!denied)throw "vibration must be write-only";
@@ -1618,6 +1659,10 @@ fn gamepad_port_samples_physical_controllers_and_observes_disconnect(){
             global.p.update();
             if(!global.p.count && global.p.getController(0)===null){
                 global.timer.enabled=false;
+                global.pad.update();
+                if(global.pad.keyState!=0 || global.pad.buttonACount!=gpTouchLiftoff || global.pad.analogLeftLeftCount!=0 || global.pad.rightTrigger!=0)throw "release";
+                global.pad.update();
+                if(global.pad.buttonACount!=-1)throw "idle";
                 Debug.message("controller-disconnected");
             }
         },"");
@@ -1629,7 +1674,7 @@ fn gamepad_port_samples_physical_controllers_and_observes_disconnect(){
     crysirror_krkr::register(&mut registry).unwrap();
     let mut rt=Runtime::with_asset_root(project,&assets,&tmp.path().join("state"),registry).unwrap();
     let mut sample=ControllerInputSample{id:7,..Default::default()};
-    sample.buttons[0]=1.;sample.axes[0]=-0.5;
+    sample.buttons[0]=1.;sample.buttons[13]=1.;sample.axes[0]=-0.5;sample.axes[3]=1.;sample.axes[5]=0.75;
     let mut controllers=vec![sample];
     for _ in 0..100{
         rt.host.publish_input_sources(InputSourcesFrame{controller_backend:true,controllers:controllers.clone(),..Default::default()}).unwrap();
@@ -2096,4 +2141,51 @@ fn gpu_canvas_hosts_mesh_plugins_and_effects() {
         json!({}),
         "gpu-mesh-ok",
     );
+}
+
+#[test]
+fn squirrel_context_constructs_tjs_class_and_overrides_callback(){
+    run(&[("startup.tjs",br#"
+        Plugins.link("squirrel.dll");
+        class BridgeParent {
+            var value=0;
+            function BridgeParent(n) { value=n; }
+            function readValue() { return value; }
+        }
+        class BridgeChild extends BridgeParent {
+            function BridgeChild(n) { super.BridgeParent(n); }
+            function onChange(n) { return n; }
+        }
+        var obj=Scripts.execStorageSQ("bridge.nut");
+        if(obj.readValue()!=40 || obj.onChange(2)!=42)throw "SQ method";
+        if(obj.callSQ("extra",2)!=82||obj.extra(3)!=83||obj.step!=2)throw "SQ extension";
+        obj.step=3;
+        if(obj.extra(2)!=122||!Scripts.execSQ("return vargv[0]==derived;",obj))throw "SQ receiver";
+        obj.value=12;
+        if(Scripts.execSQ("return derived.readValue();")!=12 || obj.onChange(2)!=14)throw "SQ update";
+        if(!Scripts.execSQ("return derived.tjsIsValid();"))throw "SQ valid";
+        invalidate obj;
+        if(Scripts.execSQ("return derived.tjsIsValid();"))throw "SQ invalid";
+        Debug.message("SQ-bridge-ok");
+    "#.to_vec()),("bridge.nut",br#"
+        local Base=createTJSClass("BridgeChild","BridgeParent");
+        class Child extends Base {
+            step=2;
+            function extra(n){return this.readValue()*this.step+n;}
+            constructor(n){base.constructor(n);this.tjsOverride("onChange");}
+            function onChange(n){return this.readValue()+n;}
+        }
+        derived <- Child(39);
+        derived.value+=1;
+        return derived;
+    "#.to_vec())],json!({}),"SQ-bridge-ok");
+}
+
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[test]
+#[ignore = "needs a wgpu offscreen adapter"]
+fn core_flash_avm1_controls(){
+    // Authored FWS v7, one labelled frame on a 16x16 stage.
+    let swf=vec![70,87,83,7,35,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0,198,10,105,110,116,114,111,0,64,0,0,0];
+    run(&[("startup.tjs",include_bytes!("fixtures/flash_behavior.tjs").to_vec()),("test.swf",swf)],json!({}),"classic-ok");
 }

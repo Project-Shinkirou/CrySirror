@@ -15,7 +15,10 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 crysirror-translation.workspace = true
 crysirror-unity = {workspace=true, optional=true, features=["player"]}
 crysirror-malie.workspace = true
+crysirror-luca.workspace = true
+crysirror-mages.workspace = true
 crysirror-kid.workspace = true
+crysirror-leaf.workspace = true
 crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
 crysirror-cocos2d.workspace = true
 crysirror-tyrano.workspace = true
@@ -52,6 +55,8 @@ crysirror-majiro = {workspace=true,features=["runtime"]}
 crysirror-silky.workspace = true
 crysirror-system-nnn = {workspace=true,features=["runtime"]}
 crysirror-system4 = {path="../crysirror-system4",features=["runtime"]}
+crysirror-system3 = {path="../crysirror-system3"}
+crysirror-system35 = {path="../crysirror-system35"}
 crysirror-core.workspace = true
 crysirror-tasks.workspace = true
 crysirror-willplus.workspace = true

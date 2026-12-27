@@ -93,6 +93,19 @@ At least one release uses the listed engine. **Unverified** means this page has 
 
 <!-- vndb:end -->
 
+## Limits
+
+Chipmunk's `VIEW_SetOffsetPos` moves the presented frame. The corresponding
+Stoat export has no implementation in the reference source and leaves the
+view unchanged. Its behaviour in original games remains unverified.
+
+The screens of later games (*Daiteikoku*, *Rance Quest*, *Rance IX*, *Evenicle*), the dungeons of *Rance VI*,
+*Pastel Chime Continue* and *GALZOO Island*, and the 3D scenes of *Rance Quest* and *Rance IX* were
+written from xsystem4 and tested on constructed data only. *Rance 03*, *Rance X*, *Beat Valkyrie Ixseal*,
+*Heartful Maman* and later games use a newer program format (AIN 11 and up); the player names it
+and stops. To see what a game of yours needs, run
+`cargo run -p crysirror-system4 --example system4_inspect -- GAME_DIR`.
+
 ## Implementation and references
 
 - [Adapter guide](../../../crates/crysirror-system4/README.md)

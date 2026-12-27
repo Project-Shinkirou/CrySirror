@@ -11,11 +11,7 @@
 //! A missing storage file gives [`Unopened`], the result an original open
 //! reports (`SQLITE_CANTOPEN`, "unable to open database file").
 use crysirror_core::service::AssetReader;
-use rusqlite::{
-    Connection, MAIN_DB,
-    hooks::{AuthAction, AuthContext, Authorization},
-    limits::Limit::*,
-};
+use crysirror_sqlite_vfs::{self as sqlite, Connection};
 
 /// `SQLITE_CANTOPEN`.
 pub const CANTOPEN: i64 = 14;
@@ -70,88 +66,27 @@ pub fn read_image(reader: &dyn AssetReader, limits: Limits) -> anyhow::Result<Ve
     Ok(data)
 }
 
-/// A connection over `image` (or an empty database) that reaches no file.
-///
-/// `readonly` matches `SQLITE_OPEN_READONLY`: every write reports
-/// `SQLITE_READONLY`. Attach, pragmas other than the page count read by
-/// serialization, virtual tables and extension loading are denied.
+/// Open a database image without a host path. Each connection owns its
+/// page cache and journals. Writes are only visible through a snapshot.
 pub fn connection(
     image: Option<&[u8]>,
     readonly: bool,
     limits: Limits,
-) -> rusqlite::Result<Connection> {
-    if image.is_some_and(|b| b.len() > limits.max_bytes) {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    let mut c = Connection::open_in_memory()?;
-    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
-    if readonly {
-        c.execute_batch("PRAGMA query_only=ON;")?;
-    }
-    if let Some(data) = image {
-        c.deserialize_read_exact(MAIN_DB, data, data.len(), readonly)?;
-    }
-    configure(c, limits)
+) -> sqlite::Result<Connection> {
+    let c = Connection::image(image.unwrap_or_default(), readonly, limits.max_bytes)?;
+    c.limit_pages(limits.max_pages)?;
+    Ok(c)
 }
 
-/// Open a private pager over a storage capability. The byte cap applies to
-/// writable overlays only. Read-only assets are bounded by SQLite's pager.
+/// Open an asset without materializing it. Only writable overlays must fit
+/// the contiguous snapshot limit.
 pub fn paged(
     reader: std::sync::Arc<dyn AssetReader>,
     readonly: bool,
     limits: Limits,
-) -> rusqlite::Result<Connection> {
-    let c = crysirror_sqlite_vfs::open(reader, readonly, limits.max_bytes as u64)?;
-    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
-    if readonly {
-        c.execute_batch("PRAGMA query_only=ON;")?;
-    } else {
-        c.execute_batch("PRAGMA journal_mode=MEMORY;")?;
-    }
-    configure(c, limits)
-}
-
-fn configure(mut c: Connection, limits: Limits) -> rusqlite::Result<Connection> {
-    // Keep malformed files open so the first statement reports SQLITE_NOTADB.
-    match c.execute_batch(&format!(
-        "PRAGMA cache_size=-2048; PRAGMA max_page_count={};",
-        limits.max_pages
-    )) {
-        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {}
-        r => r?,
-    }
-    for (kind, n) in [
-        (SQLITE_LIMIT_ATTACHED, 0),
-        (SQLITE_LIMIT_COLUMN, 256),
-        (
-            SQLITE_LIMIT_LENGTH,
-            i32::try_from(limits.max_bytes).unwrap_or(i32::MAX),
-        ),
-        (SQLITE_LIMIT_SQL_LENGTH, 1 << 20),
-        (SQLITE_LIMIT_VARIABLE_NUMBER, 1024),
-        (SQLITE_LIMIT_EXPR_DEPTH, 128),
-        (SQLITE_LIMIT_TRIGGER_DEPTH, 32),
-    ] {
-        c.set_limit(kind, n)?;
-    }
-    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        // sqlite3_serialize uses PRAGMA main.page_count internally.
-        AuthAction::Pragma {
-            pragma_name,
-            pragma_value: None,
-        } if pragma_name.eq_ignore_ascii_case("page_count") => Authorization::Allow,
-        AuthAction::Attach { .. }
-        | AuthAction::Detach { .. }
-        | AuthAction::Pragma { .. }
-        | AuthAction::CreateVtable { .. }
-        | AuthAction::DropVtable { .. } => Authorization::Deny,
-        AuthAction::Function { function_name }
-            if function_name.eq_ignore_ascii_case("load_extension") =>
-        {
-            Authorization::Deny
-        }
-        _ => Authorization::Allow,
-    }))?;
+) -> sqlite::Result<Connection> {
+    let c = Connection::new(reader, readonly, limits.max_bytes)?;
+    c.limit_pages(limits.max_pages)?;
     Ok(c)
 }
 
@@ -162,10 +97,10 @@ mod tests {
     use std::sync::Arc;
 
     fn image() -> Vec<u8> {
-        let mut c = Connection::open_in_memory().unwrap();
+        let c = Connection::open_in_memory().unwrap();
         c.execute_batch("create table t(k text, v integer); insert into t values('a', 7);")
             .unwrap();
-        c.serialize(MAIN_DB).unwrap().to_vec()
+        c.snapshot().unwrap().to_vec()
     }
 
     #[test]
@@ -226,7 +161,7 @@ mod tests {
             .unwrap();
         assert_eq!(v, 7);
         let e = c.execute("delete from t", []).unwrap_err();
-        assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
+        assert_eq!(e.code(), 8);
         assert!(c.execute_batch("attach database 'x.db' as x").is_err());
         let small = Limits {
             max_bytes: bytes.len() - 1,
@@ -236,9 +171,21 @@ mod tests {
     }
 
     #[test]
+    fn paging_limits_and_read_only_sorting(){
+        let c=connection(None,false,Limits{max_pages:3,max_bytes:1<<20}).unwrap();
+        c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (2),(1)").unwrap();
+        let bytes=c.snapshot().unwrap();
+        let e=c.execute("INSERT INTO t VALUES(zeroblob(65536))",[]).unwrap_err();
+        assert_eq!(e.code(),13);
+        let ro=connection(Some(&bytes),true,Limits::default()).unwrap();
+        assert_eq!(ro.query_row("SELECT x FROM t UNION SELECT 3 ORDER BY 1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(ro.execute("DELETE FROM t",[]).unwrap_err().code(),8);
+    }
+
+    #[test]
     fn non_database_bytes_report_notadb_at_the_first_statement() {
         let c = connection(Some(&[7u8; 1024]), true, Limits::default()).unwrap();
         let e = c.prepare("select * from sqlite_master").unwrap_err();
-        assert_eq!(e.sqlite_error().map(|e| e.extended_code & 255), Some(26));
+        assert_eq!(e.code(), 26);
     }
 }

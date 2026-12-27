@@ -44,16 +44,32 @@ pub(crate) fn confirm(rt: &mut Rt, _: Option<ObjectHandle>, args: Vec<Variant>) 
 }
 
 pub(crate) fn open(rt: &mut Rt, method: &str, dialog: DialogSpec) -> Result<Variant> {
+    open_modal(rt, method, dialog, None)
+}
+pub(crate) fn open_modal(
+    rt: &mut Rt,
+    method: &str,
+    dialog: DialogSpec,
+    help: Option<(u32, Option<ObjectHandle>)>,
+) -> Result<Variant> {
     let host = rt.host_mut();
     if !host.can_suspend {
         return Err(unsupported(method, "a resumable TJS boundary"));
     }
-    show(rt, method, dialog)?;
+    display(rt, method, dialog, help)?;
     rt.request_suspend();
     Ok(Variant::Integer(0))
 }
 
-pub(crate) fn show(rt: &mut Rt, method: &str, mut dialog: DialogSpec) -> Result<()> {
+pub(crate) fn show(rt: &mut Rt, method: &str, dialog: DialogSpec) -> Result<()> {
+    display(rt, method, dialog, None)
+}
+fn display(
+    rt: &mut Rt,
+    method: &str,
+    mut dialog: DialogSpec,
+    help: Option<(u32, Option<ObjectHandle>)>,
+) -> Result<()> {
     let host = rt.host_mut();
     if host.dialog_pending.is_some() {
         return Err(TjsError::runtime(format!(
@@ -64,7 +80,8 @@ pub(crate) fn show(rt: &mut Rt, method: &str, mut dialog: DialogSpec) -> Result<
     dialog
         .validate()
         .map_err(|e| TjsError::runtime(format!("{method}: {e}")))?;
-    host.ui_op(json!({"op": "open_dialog", "dialog": dialog}));
+    host.dialog_help = help;
+    host.ui_op(json!({"op": "open_dialog", "dialog": dialog,"help":help.map(|(id,_)|id)}));
     host.dialog_serial = dialog.id;
     host.dialog_pending = Some(dialog.id);
     Ok(())
@@ -88,12 +105,29 @@ pub(crate) fn poll(
     else {
         return Ok(false);
     };
+    if let Some((id, owner)) = rt.host().dialog_help
+        && id == event.value as u32
+    {
+        if let Some(owner) = owner
+            && rt.object_valid(owner)
+        {
+            // WM_HELP. Native HELPINFO pointers cannot cross the host boundary.
+            crate::plugin_ports::window_ex::dispatch_message(rt, owner, 0x53, 0, 0)?;
+        }
+        return Ok(false);
+    }
+    rt.host_mut().dialog_help = None;
     rt.host_mut().dialog_pending = None;
     if let Some(picker) = rt.host_mut().directory_picker.take() {
-        return picker.advance(rt, event.value as u32).map_err(|e| anyhow::anyhow!("{e}"));
+        return picker
+            .advance(rt, event.value as u32)
+            .map_err(|e| anyhow::anyhow!("{e}"));
     }
     let now = rt.host().now;
-    let result = rt.host_mut().record.dialog_result(id, event.value as i64, now);
+    let result = rt
+        .host_mut()
+        .record
+        .dialog_result(id, event.value as i64, now);
     rt.set_resume_value(Variant::Integer(result));
     Ok(true)
 }

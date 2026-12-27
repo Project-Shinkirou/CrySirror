@@ -2,7 +2,7 @@
 //! Isolated CLIP writes. Layout follows clipencode.cpp and clipwrite.cpp at
 //! the revision in the parent module. The source is never edited in place.
 use super::*;
-use rusqlite::{params, params_from_iter, types::Value};
+use sqlite::{params,Value};
 use std::{borrow::Cow, io::Write};
 
 pub type Pixels = ([u32; 2], Arc<[u8]>);
@@ -112,7 +112,7 @@ fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
     let mut q = db.prepare("SELECT name FROM pragma_table_info(?1) WHERE name != '_PW_ID'")?;
     let names = q
         .query_map([table], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<sqlite::Result<Vec<_>>>()?;
     ensure!(!names.is_empty() && names.len() <= 512 && names.iter().all(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')), "invalid CLIP table {table}");
     Ok(names)
 }
@@ -189,7 +189,7 @@ fn copy(db: &Connection, table: &str, from: i64, changes: &[(&str, Value)]) -> R
         expr.join(",")
     );
     ensure!(
-        db.execute(&sql, params_from_iter(values))? == 1,
+        db.execute(&sql, values)? == 1,
         "CLIP template row missing"
     );
     Ok(new_id)
@@ -544,7 +544,7 @@ impl Writer<'_> {
             .db
             .prepare("SELECT MainId FROM Mipmap LIMIT 16385")?
             .query_map([], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<sqlite::Result<Vec<_>>>()?;
         ensure!(mips.len() <= 16384, "CLIP mipmap budget");
         for mip in mips {
             (self.check)()?;
@@ -601,7 +601,7 @@ impl Writer<'_> {
             .db
             .prepare("SELECT ThumbnailOffscreen FROM LayerThumbnail LIMIT 16385")?
             .query_map([], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<sqlite::Result<Vec<_>>>()?;
         ensure!(thumbs.len() <= 16384, "CLIP thumbnail budget");
         for off in thumbs {
             let attr: Vec<u8> = self.db.query_row(
@@ -661,7 +661,7 @@ impl Writer<'_> {
             .db
             .prepare("SELECT ExternalID FROM ExternalChunk LIMIT 65537")?
             .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+            .collect::<sqlite::Result<std::collections::BTreeSet<_>>>()?;
         ensure!(
             stale.len() <= 65536 && self.chunks.len() <= 65536,
             "CLIP external count"
@@ -694,7 +694,8 @@ impl Writer<'_> {
         }
         let offset = out.len() as u64;
         out[48..56].copy_from_slice(&offset.to_be_bytes());
-        let bytes = self.db.serialize(MAIN_DB)?;
+        self.db.execute_batch("COMMIT").context("commit CLIP edit")?;
+        let bytes = self.db.snapshot().context("checkpoint CLIP edit")?;
         ensure!(
             bytes.len() <= 64 << 20 && out.len() + bytes.len() + 32 <= 256 << 20,
             "CLIP output limit"
@@ -746,6 +747,8 @@ impl Document {
             chunks.len() == self.external_count && self.db.end + 16 == self.source.len(),
             "CLIP noncanonical layout"
         );
+        // Keep the linked layer, mip and chunk updates in one transaction.
+        db.execute_batch("BEGIN IMMEDIATE").context("begin CLIP edit")?;
         let mut writer = Writer {
             db,
             chunks,
@@ -796,10 +799,10 @@ impl Document {
                     after == 0 || children.iter().any(|&i| self.layers[i].id == after),
                     "CLIP sibling belongs to another parent"
                 );
-                writer.add(template, name, pixels, after, parent)?
+                writer.add(template, name, pixels, after, parent).context("insert CLIP layer")?
             }
             Change::Resize(size, dpi) => {
-                writer.resize(size, dpi)?;
+                writer.resize(size, dpi).context("resize CLIP canvas")?;
                 1
             }
         };
@@ -890,7 +893,7 @@ mod tests {
     use super::*;
 
     fn fixture() -> Result<Document> {
-        let mut c = Connection::open_in_memory()?;
+        let c = Connection::open_in_memory()?;
         c.execute_batch("
         CREATE TABLE Canvas(CanvasWidth,CanvasHeight,CanvasRootFolder,CanvasCurrentLayer,CanvasUnit,CanvasResolution);
         INSERT INTO Canvas VALUES(4,3,1,2,0,300);
@@ -936,7 +939,7 @@ mod tests {
             "INSERT INTO Offscreen VALUES(1,2,?,?)",
             params![a, vec![b'X'; 40]],
         )?;
-        let db = c.serialize(MAIN_DB)?;
+        let db = c.snapshot()?;
         let mut bytes = b"CSFCHUNK".to_vec();
         for n in [db.len() as u64 + 88, 24] {
             bytes.extend(n.to_be_bytes());

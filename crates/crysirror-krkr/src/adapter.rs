@@ -231,7 +231,7 @@ impl KrkrVm {
         host.client = self.client.0;
         host.httpserv.grant = h.loopback_http(self.client);
         host.record.capture_available = h.audio_capture_available(self.client);
-        for codec in ["opus","vorbis","ms-adpcm"] {
+        for codec in ["opus","vorbis","ms-adpcm","tcwf"] {
             if h.audio_codec_supported(self.client,codec).map_err(err)? { host.audio_codecs.insert(codec.into()); }
         }
         host.input = input;
@@ -740,7 +740,7 @@ impl KrkrVm {
             crate::get_sample::poll(self.rt.as_mut().unwrap(),h,self.client)?;
             if !crate::wv_decoder::poll(self.rt.as_mut().unwrap(),h,self.client)? {return Ok(false);}
             if !crate::clipboard::poll(self.rt.as_mut().unwrap(), h, self.client)? {return Ok(false);}
-            #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+            #[cfg(all(feature="flash",not(target_arch="wasm32")))]
             if !crate::flash_player::poll(self.rt.as_mut().unwrap(), h, self.client)? {return Ok(false);}
             crate::http_plugin::poll(self.rt.as_mut().unwrap(),h,self.client)?;
             crate::native_pad::poll(self.rt.as_mut().unwrap(),h,self.client)?;
@@ -782,6 +782,12 @@ impl KrkrVm {
                     && std::mem::take(&mut rt.host_mut().program_close_pending)
                     && rt.host().close_decision
                 {
+                    if let Some((&id,_))=rt.host().windows.iter().find(|(_,w)|w.output) {
+                        natives::finish_output_close(rt,ObjectHandle(id))?;
+                    }
+                }
+                if std::mem::take(&mut rt.host_mut().startup_pending)
+                    && rt.host().windows.is_empty() && rt.host().exit_on_no_window {
                     rt.host_mut().exit_requested = true;
                 }
                 if rt.host().modal_windows.is_empty() {
@@ -848,6 +854,7 @@ impl KrkrVm {
             return Ok(VmYield::BudgetExhausted);
         }
         if self.pass.is_none() {
+            crate::edit_dialog::modeless::poll_children(self.rt.as_mut().unwrap(),h,self.client,None)?;
             self.observe_focus(h)?;
             crate::video::observe(self.rt.as_mut().unwrap(), h, self.client)?;
             crate::alpha_movie::observe(self.rt.as_mut().unwrap(), h, self.client)?;
@@ -861,7 +868,7 @@ impl KrkrVm {
             for target in crate::clipboard::watchers(self.rt.as_mut().unwrap()) {
                 self.call(target, "onDrawClipboard", vec![])?;
             }
-            #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+            #[cfg(all(feature="flash",not(target_arch="wasm32")))]
             for target in self.rt.as_mut().unwrap().host_mut().flash.updates() {
                 self.call(target, "onFrameUpdate", vec![])?;
             }
@@ -1021,6 +1028,8 @@ impl KrkrVm {
                 }
                 natives::compact_continuous_handlers(self.rt.as_mut().unwrap());
                 p.phase = 4;
+                crate::irrlicht::events::tick(self.rt.as_mut().unwrap())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 crate::script_plugins::tick(self.rt.as_mut().unwrap(), p.now as i64)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 continue;

@@ -3,6 +3,8 @@
 //! factories described in krkr2_extra_plugin a2b1f666 oleclass/manual.tjs.
 //! No registry, native automation objects, process launch or arbitrary paths.
 mod ado;
+mod files;
+mod constants;
 mod dom;
 pub(crate) use dom::DomState;
 mod text;
@@ -28,6 +30,7 @@ where
 
 #[derive(Clone, Copy)]
 enum Kind {
+    Shell,
     FileSystem,
     RegExp,
     Dictionary,
@@ -37,11 +40,14 @@ enum Kind {
 }
 fn kind(name: &str) -> Option<Kind> {
     Some(match name.to_ascii_lowercase().as_str() {
-        "scripting.filesystemobject" => Kind::FileSystem,
+        "wscript.shell" | "wscript.shell.1" | "{72c24dd5-d70a-438b-8a42-98424b88afb8}" => Kind::Shell,
+        "scripting.filesystemobject" | "{0d43fe01-f093-11cf-8940-00a0c9054228}" => Kind::FileSystem,
         "vbscript.regexp" | "vbscript.regexp.55" => Kind::RegExp,
         "scripting.dictionary" | "{ee09b103-97e0-11cf-978f-00a02463e06f}" => Kind::Dictionary,
         "adodb.stream" | "{00000566-0000-0010-8000-00aa006d2ea4}" => Kind::Stream,
-        "microsoft.xmldom"
+        "{2933bf90-7b36-11d2-b20e-00c04f983e60}"
+        | "{88d96a05-f192-11d4-a65f-0040963251e5}"
+        | "microsoft.xmldom"
         | "msxml2.domdocument"
         | "msxml2.domdocument.3.0"
         | "msxml2.domdocument.6.0" => Kind::Dom,
@@ -86,6 +92,7 @@ pub(crate) fn bind(rt: &mut Rt, h: H, prog: &str) -> Result<bool> {
         return Ok(false);
     };
     let (methods, props): (&[&'static str], &[&'static str]) = match k {
+        Kind::Shell => (&["RegRead", "RegWrite", "RegDelete", "ExpandEnvironmentStrings"], &[]),
         Kind::FileSystem => (
             &[
                 "BuildPath",
@@ -94,6 +101,10 @@ pub(crate) fn bind(rt: &mut Rt, h: H, prog: &str) -> Result<bool> {
                 "GetExtensionName",
                 "GetParentFolderName",
                 "FileExists",
+                "FolderExists",
+                "GetFolder",
+                "GetFile",
+                "GetAbsolutePathName",
                 "CreateTextFile",
                 "OpenTextFile",
                 "CopyFile",
@@ -211,6 +222,23 @@ pub(crate) fn bind(rt: &mut Rt, h: H, prog: &str) -> Result<bool> {
             );
         }
     }
+    if !matches!(k,Kind::Http) {
+        rt.register_object_native(h,"getConstant",move |rt:&mut Rt,t,a:Vec<V>| {
+            let owner=this_of(rt,t,"WIN32OLE.getConstant")?;
+            let target=match a.first() {
+                None|Some(V::Void)=>owner,
+                Some(V::Null)=>return Ok(V::Void),
+                Some(v)=>v.object_handle().ok_or_else(TjsError::invalid_param)?
+            };
+            if !rt.object_valid(target){return Err(error("invalid constant target"))}
+            // win32ole/main.cpp getConstant(ITypeLib*, target) uses a raw
+            // property write. Only expose enums of the local automation type.
+            for &(name,value) in constants::values(k) {
+                rt.set_object_member(target,name,V::Integer(value));
+            }
+            Ok(V::Void)
+        });
+    }
     for op in ["invoke", "get", "set"] {
         rt.register_object_native(h, op, move |rt: &mut Rt, t, mut a: Vec<V>| {
             let h = this_of(rt, t, op)?;
@@ -234,6 +262,13 @@ pub(crate) fn bind(rt: &mut Rt, h: H, prog: &str) -> Result<bool> {
 }
 fn dispatch(rt: &mut Rt, h: H, k: Kind, name: &str, set: bool, a: &[V]) -> Result<V> {
     let n = name.to_ascii_lowercase();
+    if matches!(k, Kind::Shell) {
+        if set {return Err(error("unknown shell property"))}
+        if n=="expandenvironmentstrings"{
+            return crate::plugin_ports::window_ex::system_expand_env_string(rt,None,a.to_vec())
+        }
+        return crate::system_ex::shell_registry(rt,&n,a)
+    }
     if matches!(k, Kind::Dom) {
         return dom::dispatch(rt, h, &n, set, a);
     }
@@ -518,7 +553,10 @@ fn filesystem(rt: &mut Rt, n: &str, a: &[V]) -> Result<V> {
         "getparentfoldername" => Ok(V::String(
             path.rsplit_once('\\').map_or("", |(p, _)| p).into(),
         )),
-        "fileexists" => Ok(V::Integer(exists(&path).into())),
+        "fileexists" => Ok(V::Integer((exists(&path)&&!s.metadata(&path).ok().flatten().is_some_and(|m|m.is_directory)).into())),
+        "folderexists"=>Ok(V::Integer(s.metadata(&path).ok().flatten().is_some_and(|m|m.is_directory).into())),
+        "getabsolutepathname"=>Ok(V::String(s.full_name(&path).map_err(io)?.replace('/',"\\"))),
+        "getfile"|"getfolder"=>files::entry(rt,path,n=="getfolder"),
         "deletefile" | "copyfile" | "movefile" => {
             if path.contains(['*', '?']) {
                 return Err(error("wildcard file operation unavailable"));
@@ -597,14 +635,15 @@ fn regexp(rt: &mut Rt, h: H, n: &str, set: bool, a: &[V]) -> Result<V> {
     if pattern.len() > 65536 || text.len() > 4 * 1024 * 1024 {
         return Err(error("regexp input limit"));
     }
-    let re = regex::RegexBuilder::new(&pattern)
+    let re = fancy_regex::RegexBuilder::new(&pattern)
         .case_insensitive(rt.object_member(h, "__re_ignorecase").is_truthy())
         .multi_line(rt.object_member(h, "__re_multiline").is_truthy())
-        .size_limit(2 * 1024 * 1024)
+        .delegate_size_limit(2 * 1024 * 1024)
+        .backtrack_limit(1_000_000)
         .build()
         .map_err(|e| error(&e.to_string()))?;
     if n == "test" {
-        return Ok(V::Integer(re.is_match(&text).into()));
+        return Ok(V::Integer(re.is_match(&text).map_err(|e| error(&e.to_string()))?.into()));
     }
     let global = rt.object_member(h, "__re_global").is_truthy();
     let mut out = vec![];
@@ -618,6 +657,7 @@ fn regexp(rt: &mut Rt, h: H, n: &str, set: bool, a: &[V]) -> Result<V> {
     let mut units = 0;
     let mut budget = 16 * 1024 * 1024usize;
     for (i, c) in re.captures_iter(&text).enumerate() {
+        let c = c.map_err(|e| error(&e.to_string()))?;
         let m = c.get(0).unwrap();
         if i >= 65536 || c.len() > 256 {
             return Err(error("regexp match limit"));

@@ -1038,6 +1038,13 @@ fn export_one(
         naga::valid::Capabilities::all(),
     )
     .validate(&module)?;
+    // The HLSL writer requires concrete pipeline constants. The native
+    // catalogue entry here represents the WGSL defaults after any explicit
+    // per-entry substitutions above, never arbitrary runtime overrides.
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        &module, &info, Some((ep.stage, &ep.name)), &Default::default()
+    ).with_context(|| format!("Vita pipeline constants for {module_name}/{native_entry}"))?;
+    let ep = &module.entry_points[0];
     let mut uniforms = Vec::new();
     for (_, g) in module.global_variables.iter().filter(|(_,g)| g.space == naga::AddressSpace::Uniform) {
         let mut fields = Vec::new();

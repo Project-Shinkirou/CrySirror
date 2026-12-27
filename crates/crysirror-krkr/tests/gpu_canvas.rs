@@ -10,6 +10,15 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn run(files: &[(&str, Vec<u8>)], gpu: bool, marker: &str) {
+    run_with_library(files, gpu, marker, None).unwrap();
+}
+
+fn run_with_library(
+    files: &[(&str, Vec<u8>)],
+    gpu: bool,
+    marker: &str,
+    template: Option<crysirror_shaders::glsl_program::Program>,
+) -> anyhow::Result<()> {
     let temp = tempfile::tempdir().unwrap();
     let assets = temp.path().join("game");
     for (name, bytes) in files {
@@ -23,19 +32,43 @@ fn run(files: &[(&str, Vec<u8>)], gpu: bool, marker: &str) {
     .unwrap();
     let mut registry = AdapterRegistry::default();
     crysirror_krkr::register(&mut registry).unwrap();
-    let mut rt = Runtime::with_asset_root(project, &assets, &temp.path().join("state"), registry).unwrap();
+    let mut rt =
+        Runtime::with_asset_root(project, &assets, &temp.path().join("state"), registry).unwrap();
     if gpu {
-        let gpu = pollster::block_on(crysirror_wgpu::Gpu::request(&wgpu::Instance::default(), None))
-            .expect("these Canvas tests need a GPU adapter");
+        let gpu = pollster::block_on(crysirror_wgpu::Gpu::request(
+            &wgpu::Instance::default(),
+            None,
+        ))
+        .expect("these Canvas tests need a GPU adapter");
         eprintln!("program device GPU: {:?}", gpu.adapter.get_info());
-        rt.host.program_device = Some(crysirror_wgpu::program_device::ProgramDevices::new(Arc::new(gpu)));
+        use crysirror_wgpu::program_device::ProgramDevices;
+        rt.host.program_device = Some(if let Some(template) = template {
+            let mut allowed = std::collections::HashSet::new();
+            for (_, vs, fs) in crysirror_shaders::kzgpu::PROGRAMS {
+                let p = crysirror_shaders::glsl_program::translate_console(vs, fs).unwrap();
+                allowed.insert((p.vertex_wgsl, p.fragment_wgsl));
+            }
+            allowed.insert((template.vertex_wgsl, template.fragment_wgsl));
+            ProgramDevices::precompiled(Arc::new(gpu), move |vs, fs| {
+                allowed
+                    .contains(&(vs.into(), fs.into()))
+                    .then_some(())
+                    .ok_or_else(|| "not cooked".into())
+            })
+            .unwrap()
+        } else {
+            ProgramDevices::new(Arc::new(gpu))
+        });
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        rt.tick(1, InputFrame::default()).unwrap();
+        rt.tick(1, InputFrame::default())?;
         let info = rt.inspect();
-        if info["sessions"][0]["native"]["log_tail"].to_string().contains(marker) {
-            return;
+        if info["sessions"][0]["native"]["log_tail"]
+            .to_string()
+            .contains(marker)
+        {
+            return Ok(());
         }
         assert!(std::time::Instant::now() < deadline, "{info}");
         std::thread::yield_now();
@@ -361,4 +394,49 @@ fn window_draw_device_defers_creation_until_attached_and_paints_in_frame_order()
         w.visible=true;
     "#;
     run(&[("startup.tjs", script.to_vec())], false, "device-draw-ok");
+}
+
+#[test]
+fn native_library_binds_script_literals_and_rejects_uncooked_shader_structure() {
+    let vs = "attribute vec2 a_pos; void main(){gl_Position=vec4(a_pos,0.0,1.0);}";
+    let fs = "precision mediump float; void main(){gl_FragColor=vec4(0.5,0.0,0.0,1.0);}";
+    let template = crysirror_shaders::glsl_program::translate_console_variant(vs, fs)
+        .unwrap()
+        .0;
+    let script = r#"
+        var vs = "VERTEX";
+        var w=new Window(), root=new Layer(w,null), dest=new Layer(w,root);
+        dest.setImageSize(4,4);
+        var pos=new VertexBuffer([-1,-1,1,-1,-1,1,1,1], VertexBuffer.dtFloat, VertexBuffer.utStatic);
+        var gc=new GLCompositor(w), c=gc.canvas;
+        var prog;
+        function paint(red) {
+            var fs="precision mediump float;void main(){gl_FragColor=vec4("+red+",0.0,0.0,1.0);}";
+            prog=new ShaderProgram(vs,fs,0,0);
+            prog.a_pos=new VertexBinder(pos,0,2,0,false);
+            gc.capture(dest,function(){ c.drawMesh(prog,4,VertexBuffer.ptTriangleStrip,0); },void,0);
+            return dest.getMainPixel(1,1)&0xffffff;
+        }
+        if(paint("1.0")!=0xff0000 || paint("0.0")!=0 || paint("0.25")!=0x400000)throw "literal binding";
+        Debug.message("template-ok");
+    "#.replace("VERTEX",vs);
+    run_with_library(
+        &[("startup.tjs", script.as_bytes().to_vec())],
+        true,
+        "template-ok",
+        Some(template.clone()),
+    )
+    .unwrap();
+
+    // Device work completes after the TJS call has returned. The error must
+    // reach the host on the completion tick, before the marker is delivered.
+    let missing = script.replace("paint(\"1.0\")", "paint(\"sin(0.2)\")");
+    let error = run_with_library(
+        &[("startup.tjs", missing.into_bytes())],
+        true,
+        "template-ok",
+        Some(template),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("not cooked"), "{error:#}");
 }

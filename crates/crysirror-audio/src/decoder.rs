@@ -18,7 +18,8 @@ use symphonia::core::{
     probe::Hint,
 };
 
-use crysirror_core::service::AssetReader;
+mod output;
+use crysirror_core::service::{AssetReader, AudioDecodePolicy};
 pub use symphonia::core::io::MediaSource;
 
 pub type StereoFrame = [f32; 2];
@@ -29,6 +30,7 @@ pub const MAX_CLIP_FRAMES: usize = 4_194_304;
 /// codec, not a container: Ogg may carry several different codecs.
 pub fn codec_supported(codec: &str) -> bool {
     let codec = match codec {
+        "adx" | "tcwf" => return true,
         "opus" => symphonia::core::codecs::CODEC_TYPE_OPUS,
         "vorbis" => symphonia::core::codecs::CODEC_TYPE_VORBIS,
         "ms-adpcm" => symphonia::core::codecs::CODEC_TYPE_ADPCM_MS,
@@ -70,6 +72,8 @@ pub struct SourceBufferStatus {
     pub error: Option<String>,
 }
 pub trait AudioSource: Send {
+    /// Applied at open, before decoding any frames or taking a channel projection.
+    fn configure_output(&mut self, _policy: AudioDecodePolicy) {}
     /// Whether source metadata requests ReplayGain adjustment. Decoders expose
     /// this fact without applying an implicit playback policy.
     fn has_replay_gain(&self) -> bool {
@@ -159,6 +163,12 @@ pub fn open_memory(bytes: Arc<[u8]>, extension: Option<&str>) -> Result<Box<dyn 
     if crate::wave_box::WaveBoxInfo::parse(&bytes).is_some() {
         return open_asset(Arc::new(crysirror_core::service::MemoryAssetReader(bytes)),extension);
     }
+    if crate::adx::is(&bytes) {
+        return crate::adx::open(Box::new(Cursor::new(bytes)));
+    }
+    if bytes.starts_with(b"TCWF") {
+        return crate::tcwf::open(Box::new(Cursor::new(bytes)));
+    }
     if bytes.starts_with(b"XVAG") {
         return crate::xvag::open(Box::new(Cursor::new(bytes)));
     }
@@ -202,6 +212,12 @@ pub fn open_reader(
             count += n;
         }
         reader.seek(SeekFrom::Start(start))?;
+        if crate::adx::is(&prefix[..count]) {
+            return crate::adx::open(reader);
+        }
+        if &prefix[..count] == b"TCWF" {
+            return crate::tcwf::open(reader);
+        }
         if &prefix[..count] == b"XVAG" {
             return crate::xvag::open(reader);
         }
@@ -362,6 +378,9 @@ pub struct Stream {
     startup_delay: u64,
     trim_start: u64,
     has_replay_gain: bool,
+    codec: symphonia::core::codecs::CodecType,
+    gains: output::Gains,
+    output: output::Output,
     /// Decoded channels feeding left/right (None: silence) instead of the
     /// mono/stereo projection; allows up to 32 channels.
     pick: Option<[Option<usize>; 2]>,
@@ -392,13 +411,17 @@ impl Stream {
                 &MetadataOptions::default(),
             )
             .context("probe audio stream")?;
+        let mut gains = output::Gains::default();
         let mut has_replay_gain = probed
             .metadata
             .get()
-            .and_then(|m| m.current().map(replay_gain_tags))
+            .and_then(|m| m.current().map(|v| { gains.read(v); replay_gain_tags(v) }))
             .unwrap_or(false);
         let mut format = probed.format;
-        has_replay_gain |= format.metadata().current().is_some_and(replay_gain_tags);
+        if let Some(v) = format.metadata().current() {
+            gains.read(v);
+            has_replay_gain |= replay_gain_tags(v);
+        }
         // Containers with video (MP4) may list the picture track first.
         let track = format
             .default_track()
@@ -434,6 +457,7 @@ impl Stream {
         let decoder = crate::opus::codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .context("audio codec")?;
+        let codec = track.codec_params.codec;
         let (id, frames) = (track.id, track.codec_params.n_frames);
         let startup_delay = if [
             symphonia::core::codecs::CODEC_TYPE_VORBIS,
@@ -459,6 +483,9 @@ impl Stream {
             startup_delay,
             trim_start: startup_delay,
             has_replay_gain,
+            codec,
+            gains,
+            output: gains.output(codec, AudioDecodePolicy::default()),
             pick,
         })
     }
@@ -556,7 +583,7 @@ impl Stream {
                     frame.iter().all(|x| x.is_finite() && x.abs() <= 16.),
                     "invalid decoded PCM"
                 );
-                self.packet.push(frame);
+                self.packet.push(frame.map(|v| self.output.convert(v)));
             }
             if !self.packet.is_empty() {
                 return Ok(true);
@@ -568,6 +595,9 @@ impl Stream {
     }
 }
 impl AudioSource for Stream {
+    fn configure_output(&mut self, policy: AudioDecodePolicy) {
+        self.output = self.gains.output(self.codec, policy);
+    }
     fn has_replay_gain(&self) -> bool {
         self.has_replay_gain
     }

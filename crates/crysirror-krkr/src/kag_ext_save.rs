@@ -422,6 +422,9 @@ pub(super) fn restore(
             .map_err(|e| host.wrap(e))?;
         extended::restore_saved_arguments(host.rt, host.owner, data, ordered_pairs, control.macro_base)
             .map_err(|e| host.wrap(e))?;
+        // The reload publishes staged state before invoking onScenarioLoaded.
+        // Import the restored Exb aliases first so that publication cannot erase them.
+        extended::read(host.rt, host.owner, &mut staged).map_err(|e| host.wrap(e))?;
         staged.reload_native_scenario_with(
             control.current.storage.clone(),
             args[..control.macro_base].last().cloned().unwrap_or_default(),

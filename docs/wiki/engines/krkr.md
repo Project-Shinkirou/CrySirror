@@ -10,15 +10,50 @@
 | [AMBITIOUS MISSION After Episode 1 Kaguya & Atena](https://vndb.org/v42712) | Story | The first story click rendered a scene on Windows with Vulkan. |
 | [AMBITIOUS MISSION After Episode 2 Yae & Nijimu & Charl](https://vndb.org/v46789) | Story | The second episode also passed the first story click on Windows. |
 
-The browser WebP encoder supports a subset of libwebp controls.
+[PSB and M2 Motion](../../KIRIKIRI.md) share the package reader and the
+portable puppet renderer. Motion feedback accumulates on the player's target.
+Outlines use translated silhouettes. Cross-model joins use compatible emitter
+slots for renamed children. Script snapshots retain optional physics fields.
+
+[Classic plug-ins and PocketUI](../../KIRIKIRI.md#plug-in-compatibility) use
+client storage, the retained layer renderer and isolated script contexts.
+PocketUI accepts ABI 12 source or QuickJS-NG 0.14.0 format 25 bytecode,
+including a declared worker with channel messaging. Other bytecode profiles
+require a source fallback. External worker drivers are unavailable.
+It accepts baked atlases or project font coverage. Irrlicht supports OBJ, MD2, MS3D, B3D, uncompressed DirectX .x, IrrMesh, procedural geometry,
+texture targets, custom camera projections, point lights, fog, billboards,
+clipped wire outlines, scene and subtree cloning, sky domes, box emitters and ellipsoid collisions.
+Terrain height maps use a fixed grid of up to 181 cells per axis. Particle
+timing uses the simulation clock and a per-node random sequence. Immediate mesh draws share target depth and stencil buffers. Bone controls
+use MS3D, B3D and DirectX .x rigs. The .x reader accepts text and binary 0302/0303 streams.
+B3D and .x imports retain rig, geometry and UV data without format-specific materials.
+Materials share one set of texture coordinates. The original TJS GUI wrapper exposes
+draw hooks without widget factories. Child windows support local input coordinates,
+mouse capture and transparent forwarding.
+
+Flash controls use a Ruffle worker. On Vita and Switch a software renderer handles 2D drawing. Stage3D, Pixel Bender and bitmap cache filters are unavailable there. AVM1 targeting requires an AVM1
+movie. Loading additional SWF levels, querying nested current labels and
+hosting ActiveX browser or profiling services are unsupported. Layer pixel
+tickets refer to client-owned Blob views and cannot serve as OS pointers.
+
+WIN32Dialog routes Help and F1 to the owner while keeping the modal call suspended. Lists expose visible
+rows, scrolling and fixed-height owner drawing. Extended selection toggles
+individual rows. Header, toolbar and link controls use child widgets and send commands or notifications.
+Tooltips, rebars and pagers operate within one dialog. Month calendars and date-picker popups support range-checked day selection, month navigation and change notifications.
+SysAnimate32 uses a small silent AVI preview. NativeFontCtl uses the project font. WindowEx placement, caption menus, icons and overlays use the game canvas.
+Two-layer solids, light maps and detail maps use the base mesh UVs. Scene XML preserves node hierarchy and geometry. The seven built-in animator types retain parameters and restart on load.
+Custom serializers, elapsed time and collision world references do not round-trip. Mesh exports flatten the current pose.
+Native GUI controls, additional mesh formats and independent UV sets remain unavailable. Magick++ drawing
+uses the shared canvas. Tray callbacks use the notification inside the
+game window. VBScript uses local dispatch and a bounded interpreter.
+The Rust Squirrel VM supports source, 2.2.4 and 3.2 closures, UTF-16 indexing and direct TJS class instances. SQLite-format images use the Rust Turso pager. GLSL translation
+uses Naga on all hosts. WebP uses Rust codecs with approximate preprocessing,
+image hints and rate control. Multi-track audio applies the filter chain
+independently to each stereo stem before gain changes.
 
 Known gaps include SWF playback on hosts without the Flash feature. The gameswf `drawSWF` scales the
 stage-sized frame instead of rendering vectors at the layer size; scroll, scanline and zoom-fade subtree
-transitions on console packages lacking the current composite shader. Motion outlines approximate silhouettes with translated meshes.
-Cross-model particle joins approximate renamed children by emitter slot and drop
-particles without a compatible destination. Parameter-driven events sample the endpoints of each progress call. Feedback
-reprojects only the preceding pose, so older trails and unrelated layers are absent. Script physics snapshots use optional
-CrySirror fields that the original DLL does not supply.
+transitions on console packages lacking the current composite shader.
 The layerExDraw EMF reader needs embedded pixels for source-dependent blits.
 External driver escapes and OpenGL commands cannot replay on the portable canvas.
 The host colour profile replaces device-specific ICM settings. Hatch patterns in
@@ -44,9 +79,9 @@ late publication of live DSP ramps, unsupported ICC colour spaces, approximate w
 presets and smart filters, unsupported Liquify grid formats, missing displacement maps,
 legacy Illustrator text and graphics state transforms,
 PDF fonts without embedded glyphs,
-Squirrel foreign bytecode loading, full XPath and XML edits that would merge adjacent text nodes, additional OLE classes,
+nested Squirrel host-object serialization, extensions outside the supported VM and delegate set, export of mutable captures to Squirrel 2.2.4, additional OLE classes,
 Steam and DMM online services, OS-level secondary windows, system menu handles,
-custom Win32 control classes and binary dialog resources. Modeless windows share the game canvas.
+private Win32 control procedures, native item image lists and direct device-context drawing. Named custom buttons and toggles share the host UI and support owner draw, focus, pointer and keyboard activation. Modeless dialogs and tab children share the game canvas. Owner drawing uses the retained bitmap sampler.
 The V8 debugger hooks return immediately under Boa. Gamepad vibration is available
 on the winit player where gilrs supports the device. macOS, Vita and Switch ignore it.
 List and combo controls cycle through choices. ResourceWriter silently discards the entire edit on close
@@ -57,14 +92,14 @@ GL blend, effect, mask and stencil passes on the CPU with the plug-in's shader
 arithmetic; it exposes no GL entry points (`GLGetProcAddress`), and a capture
 callback cannot read a Layer whose image is still being prepared. The Kirikiri Z
 GPU-mode `Canvas` classes draw on the host's GPU program device, script GLSL programs included.
-Vita and Switch require [offline compilation](../../CONSOLE_SHADERS.md#canvas-glsl-es) of script pairs.
+Vita and Switch require [offline compilation](../../CONSOLE_SHADERS.md#canvas-glsl-es) of script pairs or numeric templates. New shader structure needs a new native package.
 Incomplete native built-in packages retain CPU built-ins only. GPU uploads fit irregular mipmaps to the hardware halving chain.
 `VertexBuffer.lock` maps a scoped byte buffer. Native pointer dereferencing and device pointers are unavailable. The output window’s GPU draw-device texture uses the host layer snapshot. Persistent targets, active transitions and puppet layers require a presenter with isolated frame capture. Puppet secondary motion (Live2D, E-mote, LivLiv) runs on the shared
 [puppet physics crate](../../../crates/crysirror-puppet-physics/README.md). `krkrlive2d` lacks proprietary driver packages. `krkrlivliv` runs the full LivLiv character; its text watermark is drawn
 through `Window.mainWindow` and a Layer, so a game without a main window cannot load such a package. `krkreffekseer` lacks custom materials, distortion,
 lighting, scene depth sampling and sound. `krkrthreepp` has primitive meshes
 and direct lighting without VRM, skinning or environment maps.
-SQLite pages stream from storage where possible. Encoded wrappers and non-streaming providers
+Recursive CTEs are unavailable in the embedded SQL dialect. SQLite pages stream from storage where possible. Encoded wrappers and non-streaming providers
 can require a full read. Atomic saves require a contiguous image of at most 256 MiB.
 `krkr_richtext` draws no colour (bitmap/COLR) glyphs and has no locale-specific
 fallback or line breaking.

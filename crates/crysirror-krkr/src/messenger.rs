@@ -58,6 +58,10 @@ fn store(rt: &mut Rt, h: H, key: &str) -> Result<()> {
     crate::binary_stream::commit(rt, &path, data.as_bytes())
 }
 fn receive(rt: &mut Rt, h: H, key: &str, w: i64, l: i64) -> Result<()> {
+    if rt.object_valid(h) && let Some(msg)=key.strip_prefix("__msg_i_").and_then(|s|s.parse().ok()) {
+        crate::classic_plugins::trace(rt,h,msg,w,l);
+        if crate::classic_plugins::tray_message(rt,h,msg,l)? { return Ok(()) }
+    }
     if !rt.object_valid(h) || !enabled(rt, h) {
         return Ok(());
     }
@@ -125,6 +129,7 @@ fn send(rt: &mut Rt, h: H, name: &str, a: &[V]) -> Result<V> {
     } else {
         let (key, message) = (a[0].to_tjs_string()?, a[1].to_tjs_string()?);
         for t in targets {
+            if rt.object_valid(t) { crate::classic_plugins::trace(rt,t,0x4a,0,0); }
             if rt.object_valid(t) && enabled(rt, t) && has_member(rt, t, "onMessageReceived") {
                 rt.call_object_method(
                     t,

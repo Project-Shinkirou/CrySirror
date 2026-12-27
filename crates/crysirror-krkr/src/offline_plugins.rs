@@ -174,10 +174,11 @@ pub(crate) fn install_draw_device(rt: &mut Rt, class_name: &'static str) {
     if rt.global_member(class_name).object_handle().is_some() {
         return;
     }
-    let class = rt.alloc_native_constructor(move |rt: &mut Rt, this: Option<ObjectHandle>, _| {
+    let class = rt.alloc_native_constructor(move |rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>| {
         let h = bound_instance(rt, this, class_name);
         rt.set_object_member(h, "__crysirror_device", Variant::Integer(1));
         crate::natives::draw_device_members(rt, h);
+        if class_name == "DrawDeviceD3D" { crate::classic_device::d3d(rt, h, &args)?; }
         Ok(Variant::Object(h))
     });
     rt.add_object_class_info(class, class_name);
@@ -327,139 +328,5 @@ fn ole_members(rt: &mut Rt, h: ObjectHandle, activex: bool) {
     );
 }
 
-// krkrz/gamepad 567f7a3eccef00de1ad3bf5f22e7d7d528e5de42, Main.cpp
-// and GamePadXInputDevice.h. A port refresh replaces snapshots, but a held
-// controller object must still address the same device until disconnect.
-#[derive(Default)]
-pub(crate) struct Rumble {
-    serial: u64,
-    devices: std::collections::BTreeMap<(usize, u32), (u64, [u16; 2])>,
-}
-impl Rumble {
-    pub fn release(&mut self, port: ObjectHandle) {
-        if self
-            .devices
-            .range((port.0, 0)..=(port.0, u32::MAX))
-            .next()
-            .is_some()
-        {
-            self.devices.retain(|&(owner, _), _| owner != port.0);
-        }
-    }
-    fn bind(&mut self, key: (usize, u32)) -> u64 {
-        self.devices
-            .entry(key)
-            .or_insert_with(|| {
-                self.serial += 1;
-                (self.serial, [0; 2])
-            })
-            .0
-    }
-    pub fn snapshot(
-        &mut self,
-        pads: &[crysirror_core::service::ControllerInputSample],
-    ) -> Vec<(u32, [u16; 2])> {
-        let mut output = std::collections::BTreeMap::new();
-        self.devices.retain(|&(_, id), (_, levels)| {
-            if !pads.iter().take(4).any(|p| p.id == id) {
-                return false;
-            }
-            if *levels != [0, 0] {
-                let mixed = output.entry(id).or_insert([0u16; 2]);
-                for i in 0..2 {
-                    mixed[i] = mixed[i].max(levels[i]);
-                }
-            }
-            true
-        });
-        output.into_iter().collect()
-    }
-}
-
-/// GamepadPort samples host controllers and exposes write-only motor controls.
-pub(crate) fn install_gamepad(rt: &mut Rt) {
-    if rt.global_member("GamepadPort").object_handle().is_some() {
-        return;
-    }
-    fn refresh(rt: &mut Rt, port: ObjectHandle) {
-        let samples: Vec<_> = rt.host().controllers.iter().take(4).cloned().collect();
-        let mut devices = Vec::with_capacity(samples.len());
-        for sample in samples {
-            let pad = rt.alloc_ordinary_object();
-            rt.add_object_class_info(pad, "Gamepad");
-            let key = (port.0, sample.id);
-            let serial = rt.host_mut().rumble.bind(key);
-            for name in ["leftVibration", "rightVibration"] {
-                let motor = usize::from(name == "rightVibration");
-                rt.register_object_native_property_with_access(
-                    pad,
-                    name,
-                    crysirror_tjs2::runtime::NativePropertyAccess::WriteOnly,
-                    |_, _| Err(TjsError::access_denied()),
-                    move |rt, _, value| {
-                        let level = value.to_real()?.clamp(0.0, 1.0);
-                        if let Some((generation, levels)) =
-                            rt.host_mut().rumble.devices.get_mut(&key)
-                            && *generation == serial
-                        {
-                            levels[motor] = (level * f64::from(u16::MAX)) as u16;
-                        }
-                        Ok(())
-                    },
-                );
-            }
-            rt.set_object_member(pad, "id", Variant::Integer(i64::from(sample.id)));
-            for (key, values) in [
-                ("buttons", sample.buttons.as_slice()),
-                ("axes", sample.axes.as_slice()),
-            ] {
-                let data = rt.alloc_array_object(
-                    values
-                        .iter()
-                        .map(|v| Variant::Real(f64::from(*v)))
-                        .collect(),
-                );
-                rt.set_object_member(pad, key, Variant::Object(data));
-            }
-            devices.push(Variant::Object(pad));
-        }
-        let list = rt.alloc_array_object(devices);
-        rt.set_object_member(port, "__pads", Variant::Object(list));
-    }
-
-    fn devices(rt: &Rt, t: Option<ObjectHandle>) -> Result<&[Variant]> {
-        let port = crate::natives::this_of(rt, t, "GamepadPort")?;
-        Ok(rt.object_member(port, "__pads").object_handle()
-            .and_then(|list| rt.array_elements(list)).unwrap_or_default())
-    }
-    fn members(rt: &mut Rt, h: ObjectHandle) {
-        for name in ["initialize", "update", "finalize"] {
-            rt.register_object_native(h, name, move |rt: &mut Rt, t, _| {
-                let port = crate::natives::this_of(rt, t, "GamepadPort")?;
-                if name == "finalize" {
-                    rt.host_mut().rumble.release(port);
-                    rt.delete_object_member(port, "__pads");
-                } else {
-                    refresh(rt, port);
-                }
-                Ok(Variant::Void)
-            });
-        }
-        rt.register_object_native(h, "getController", |rt: &mut Rt, t, a: Vec<Variant>| {
-            let index = a.first().ok_or_else(TjsError::bad_param_count)?.to_integer()?;
-            Ok(usize::try_from(index).ok().and_then(|i| devices(rt,t).ok()?.get(i).cloned()).unwrap_or(Variant::Null))
-        });
-        rt.register_object_native_property(h, "count", |rt,t| {
-            Ok(Variant::Integer(devices(rt,t)?.len() as i64))
-        }, crate::natives::read_only);
-        refresh(rt,h);
-    }
-    let class = rt.alloc_native_constructor(|rt: &mut Rt, this: Option<ObjectHandle>, _| {
-        let instance = bound_instance(rt, this, "GamepadPort");
-        members(rt, instance);
-        Ok(Variant::Object(instance))
-    });
-    rt.add_object_class_info(class, "GamepadPort");
-    members(rt, class);
-    rt.set_global_member("GamepadPort", Variant::Object(class));
-}
+mod gamepad;
+pub(crate) use gamepad::{install_gamepad, Rumble};

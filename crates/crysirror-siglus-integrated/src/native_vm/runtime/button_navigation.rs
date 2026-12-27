@@ -112,14 +112,14 @@ impl CommandContext {
         let mut targets = Vec::new();
         let mut stages: Vec<_> = stage_form.object_lists.keys().copied().collect();
         stages.sort_unstable();
-        let read_skip = self.runtime_read_skip_is_enable();
+        let availability = self.syscom_availability();
         let mut collector = TargetCollector {
             images: &mut self.images,
             layers: &self.layers,
             gfx: &self.gfx,
             ids: &self.ids,
             syscom: &self.globals.syscom,
-            read_skip,
+            availability,
             screen: (self.screen_w, self.screen_h),
             form: form_id,
             targets: &mut targets,
@@ -183,7 +183,7 @@ struct TargetCollector<'a> {
     gfx: &'a graphics::GfxRuntime,
     ids: &'a constants::RuntimeConstants,
     syscom: &'a globals::SyscomRuntimeState,
-    read_skip: bool,
+    availability: super::SyscomAvailability,
     screen: (u32, u32),
     form: u32,
     targets: &'a mut Vec<Target>,
@@ -212,7 +212,7 @@ impl TargetCollector<'_> {
                 None => focused.is_none() && has_standalone_button_registration(object),
             };
         let button = if owns_button {
-            button_event_enabled(self.syscom, object, None, self.read_skip).then_some(StageButton {
+            button_event_enabled(self.syscom, object, None, self.availability).then_some(StageButton {
                 form: self.form,
                 stage,
                 group,
@@ -410,7 +410,7 @@ mod tests {
             gfx: &ctx.gfx,
             ids: &ctx.ids,
             syscom: &ctx.globals.syscom,
-            read_skip: false,
+            availability: Default::default(),
             screen: (ctx.screen_w, ctx.screen_h),
             form: 0,
             targets: &mut targets,
@@ -464,7 +464,7 @@ mod tests {
             gfx: &ctx.gfx,
             ids: &ctx.ids,
             syscom: &ctx.globals.syscom,
-            read_skip: false,
+            availability: Default::default(),
             screen: (ctx.screen_w, ctx.screen_h),
             form: 0,
             targets: &mut targets,

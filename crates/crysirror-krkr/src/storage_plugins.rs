@@ -90,6 +90,16 @@ pub fn install_fstat(rt: &mut Rt) {
     let Some(storages) = rt.global_member("Storages").object_handle() else {
         return;
     };
+    rt.register_object_native(storages, "isExistentStorageNoSearchNoNormalize", |rt: &mut Rt, _, args: Vec<Variant>| {
+        let name = string(&args, 0, "Storages.isExistentStorageNoSearchNoNormalize")?;
+        let found = if let Some(result) = crate::media::exists(rt, &name) {
+            result?
+        } else {
+            let storage = rt.host().storage()?;
+            storage.save_exists(&name) || storage.exists_exact(&name)
+        };
+        Ok(Variant::Integer(found.into()))
+    });
     rt.register_object_native(storages, "dirlist", |rt: &mut Rt, _, args: Vec<Variant>| {
         let name = string(&args, 0, "Storages.dirlist")?;
         if !name.ends_with('/') {

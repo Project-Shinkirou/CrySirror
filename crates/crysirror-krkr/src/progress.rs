@@ -199,3 +199,73 @@ pub(crate) fn install(rt: &mut Rt) -> Result<()> {
     });
     Ok(())
 }
+
+/// WIN32Dialog uses the same progress widget and cancellation channel as Window.
+pub(crate) fn install_dialog(rt: &mut Rt, handle: H) {
+    use crysirror_tjs2::runtime::NativeArgCount;
+    rt.register_object_native_with_arg_count(
+        handle,
+        "openProgress",
+        NativeArgCount::AtLeast(1),
+        |rt: &mut Rt, this, a: Vec<V>| {
+            let owner = this_of(rt, this, "openProgress")?;
+            let id = a[0].to_integer()?;
+            let target = rt
+                .object_member(owner, "__hasDialogTemplate")
+                .object_handle()
+                .and_then(|h| rt.array_elements(h))
+                .and_then(|parts| {
+                    parts
+                        .iter()
+                        .skip(1)
+                        .filter_map(V::object_handle)
+                        .find(|&p| rt.object_member(p, "id").to_integer().ok() == Some(id))
+                });
+            let Some(bar) = target else {
+                return Ok(V::Integer(0));
+            };
+            let cfg = rt.alloc_dictionary_object();
+            for (from, to) in [("cx", "progressBarWidth"), ("cy", "progressBarHeight")] {
+                let n = rt.object_member(bar, from).to_integer()?;
+                if n > 0 {
+                    rt.set_object_member(cfg, to, V::Integer(n.saturating_mul(2)))
+                }
+            }
+            start(rt, Some(owner), vec![V::Object(cfg)])?;
+            Ok(V::Integer(1))
+        },
+    );
+    rt.register_object_native(handle, "closeProgress", |rt: &mut Rt, this, _| {
+        let h = this_of(rt, this, "closeProgress")?;
+        remove(rt.host_mut(), h);
+        Ok(V::Void)
+    });
+    for name in ["progress", "progressValue", "progressCanceled"] {
+        rt.register_object_native_property(
+            handle,
+            name,
+            move |rt, t| {
+                let h = this_of(rt, t, name)?;
+                let d = rt.host().progress.displays.get(&h.0);
+                Ok(match name {
+                    "progressValue" => V::Real(d.map_or(0., |p| p.percent as f64)),
+                    "progressCanceled" => V::Integer(i64::from(d.is_some_and(|p| p.cancelled))),
+                    _ => V::Integer(i64::from(d.is_some())),
+                })
+            },
+            move |rt, t, v| {
+                let h = this_of(rt, t, name)?;
+                if let Some(d) = rt.host_mut().progress.displays.get_mut(&h.0) {
+                    if name == "progressValue" {
+                        if d.percent != v.to_integer()?.clamp(0, 100) {
+                            update(rt, Some(h), vec![v])?;
+                        }
+                    } else if name == "progressCanceled" {
+                        d.cancelled = v.is_truthy()
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+}

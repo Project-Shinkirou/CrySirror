@@ -72,18 +72,26 @@ fn load_file(rt: &mut Rt, name: &str) -> Result<([u32; 2], Arc<[u8]>)> {
         None => {
             let b = rt.construct(rt.global_member("Bitmap"), vec![])?;
             let h = b.object_handle().ok_or_else(|| err("Texture: Bitmap unavailable"))?;
-            rt.set_global_member("__gpu_texture_name", V::String(name.into()));
-            let r = rt.execute_anonymous_expression("Texture.load", "this.load(global.__gpu_texture_name);", Some(h));
-            rt.set_global_member("__gpu_texture_name", V::Void);
-            r?;
             rt.set_global_member(&key, V::Object(h));
             h
         }
     };
-    let px = bitmap_pixels(rt, bmp, "Texture")?;
+    // The detached bitmap starts as a blank 32x32 image. A nested script
+    // expression can suspend before load() replaces it. Propagate pending
+    // metadata to the constructor, then retry only the pending phase.
+    let pixels = (|| {
+        if !rt.object_member(bmp, "__textureLoaded").is_truthy() {
+            crate::natives::layer_load_images(rt, Some(bmp), vec![V::String(name.into())])?;
+            rt.set_object_member(bmp, "__textureLoaded", V::Integer(1));
+        }
+        bitmap_pixels(rt, bmp, "Texture")
+    })();
+    if pixels.as_ref().is_err_and(|e| e.kind == crysirror_tjs2::TjsErrorKind::ResourcePending) {
+        return pixels;
+    }
     rt.set_global_member(&key, V::Void);
     rt.execute_anonymous_expression("Texture.load", "invalidate this", Some(bmp)).ok();
-    Ok(px)
+    pixels
 }
 fn gray_of(px: &[u8]) -> u8 {
     // DoGrayScale coefficients (R*19 + G*183 + B*54) >> 8.

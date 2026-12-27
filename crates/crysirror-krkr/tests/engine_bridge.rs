@@ -336,10 +336,10 @@ fn tjs_layers_timers_and_clicks_drive_engine_owned_nodes() {
         SCENE,
         &[("system/lib.tjs", "function helper(x) { return x * 21; }")],
     );
-    wait_for_startup_log(&mut r, InputFrame::default(), "ready 42");
+    wait_for_startup_log(&mut r, InputFrame::default(), "ready, 42");
     let diag = r.inspect()["sessions"][0]["native"].clone();
     let log = diag["log_tail"].to_string();
-    assert!(log.contains("ready 42"), "{diag}");
+    assert!(log.contains("ready, 42"), "{diag}");
     assert_eq!(diag["layers"], 3);
 
     let client = ClientId(1);
@@ -376,7 +376,7 @@ fn tjs_layers_timers_and_clicks_drive_engine_owned_nodes() {
     r.tick(600, at(true)).unwrap();
     r.tick(616, at(false)).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("click 5 5 1"), "{log}");
+    assert!(log.contains("click, 5, 5, 1"), "{log}");
 
     // Engine-owned state is editable without the VM.
     let fill = r.host.engine.layers.frame([640, 480]).unwrap();
@@ -537,7 +537,7 @@ fn shift_jis_scripts_and_case_insensitive_storage() {
     .unwrap();
     r.tick(0, InputFrame::default()).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("吉里吉里 1"), "{log}");
+    assert!(log.contains("吉里吉里, 1"), "{log}");
 }
 
 #[test]
@@ -552,7 +552,7 @@ fn nominal_font_height_uses_absolute_height_and_rejects_unmapped_styles() {
     );
     r.tick(0, InputFrame::default()).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("heights 37 37"), "{log}");
+    assert!(log.contains("heights, 37, 37"), "{log}");
     let (_t, mut r) = fixture(
         r#"
         var w = new Window(); var l = new Layer(w, null);
@@ -588,7 +588,7 @@ fn font_width_and_canvas_text_share_engine_font_resources() {
         .round() as i64;
     r.tick(0, InputFrame::default()).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains(&format!("width {expected} 0")), "{log}");
+    assert!(log.contains(&format!("width, {expected}, 0")), "{log}");
     let surface = r.host.engine.canvases.surface(ClientId(1), 1).unwrap();
     let nodes = serde_json::to_string(&surface.nodes).unwrap();
     assert!(nodes.contains("AVATAR"));
@@ -632,10 +632,10 @@ fn menu_plugin_routes_native_objects_to_shared_ui_and_dispatches_clicks() {
     r.tick(48, click(20, 60)).unwrap();
     r.tick(64, InputFrame::default()).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("plugin engine_facade 1"), "{log}");
-    assert!(log.contains("children 2"), "{log}");
-    assert!(log.contains("native_menu_click Slow 1"), "{log}");
-    assert!(log.contains("unload 0"), "{log}");
+    assert!(log.contains("plugin, engine_facade, 1"), "{log}");
+    assert!(log.contains("children, 2"), "{log}");
+    assert!(log.contains("native_menu_click, Slow, 1"), "{log}");
+    assert!(log.contains("unload, 0"), "{log}");
     let spec = r.host.engine.ui.menus.get(1, 1).unwrap();
     assert!(!spec.items[0].children[0].checked);
     assert!(spec.items[0].children[1].checked);
@@ -663,10 +663,10 @@ fn configured_plugin_shell_only_registers_and_never_exports_a_fake_capability() 
     let mut r = Runtime::with_registry(p, &path, &t.path().join("state2"), registry).unwrap();
     r.tick(0, InputFrame::default()).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("available 1 0"), "{log}");
-    assert!(log.contains("shell registration_only"), "{log}");
-    assert!(log.contains("unlink 1 0"), "{log}");
-    assert!(log.contains("export undefined"), "{log}");
+    assert!(log.contains("available, 1, 0"), "{log}");
+    assert!(log.contains("shell, registration_only"), "{log}");
+    assert!(log.contains("unlink, 1, 0"), "{log}");
+    assert!(log.contains("export, undefined"), "{log}");
 }
 
 #[test]
@@ -744,8 +744,8 @@ fn async_trigger_uses_shared_turn_fences_cached_posts_cancel_and_zero_interval_t
     for n in 1..=3 {
         r.tick(0, InputFrame::default()).unwrap();
         let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-        assert!(log.contains(&format!("fire {n}")));
-        assert!(!log.contains(&format!("fire {}", n + 1)));
+        assert!(log.contains(&format!("fire, {n}")));
+        assert!(!log.contains(&format!("fire, {}", n + 1)));
     }
 }
 
@@ -915,7 +915,7 @@ fn native_sound_parks_the_original_caller_until_shared_resources_and_voice_are_r
     }
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert_eq!(log.matches("native-audio-ready").count(), 1);
-    assert_eq!(log.matches("status play").count(), 1);
+    assert_eq!(log.matches("status, play").count(), 1);
     assert!(r.host.audio_info(ClientId(1), 0).unwrap().unwrap().looping);
 }
 
@@ -1078,7 +1078,7 @@ fn native_hit_filter_uses_super_work_flag_and_disabled_hit_blocks_fallthrough() 
     };
     r.tick(1, click).unwrap();
     let log = || r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log().contains("background-press 1"));
+    assert!(log().contains("background-press, 1"));
     r.tick(
         1,
         InputFrame {
@@ -1091,7 +1091,7 @@ fn native_hit_filter_uses_super_work_flag_and_disabled_hit_blocks_fallthrough() 
     .unwrap();
     r.tick(1, click).unwrap();
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(!log.contains("background-press 2"));
+    assert!(!log.contains("background-press, 2"));
 }
 
 #[test]
@@ -1116,14 +1116,14 @@ fn transparent_assets_stay_lazy_in_hidden_layers_and_prepare_before_real_alpha_h
     let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
     loop{
         r.tick(1,InputFrame::default()).unwrap();
-        if r.inspect()["sessions"][0]["native"]["log_tail"].to_string().contains("masked-press 1"){break;}
+        if r.inspect()["sessions"][0]["native"]["log_tail"].to_string().contains("masked-press, 1"){break;}
         assert!(std::time::Instant::now()<deadline,"positive-alpha input receipt did not resume");
         std::thread::yield_now();
     }
     r.tick(1,InputFrame{pointer_x:1,pointer_y:0,buttons_pressed:buttons::MOUSE_LEFT,..Default::default()}).unwrap();
     let log=r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert_eq!(log.matches("masked-press 1").count(),1,"input receipt was delivered more than once");
-    assert!(!log.contains("masked-press 2"),"transparent pixel must fall through");
+    assert_eq!(log.matches("masked-press, 1").count(),1,"input receipt was delivered more than once");
+    assert!(!log.contains("masked-press, 2"),"transparent pixel must fall through");
 }
 
 #[test]
@@ -1846,7 +1846,7 @@ fn prerendered_font_binding_uses_async_engine_face_and_retained_text_nodes() {
         if r.inspect()["sessions"][0]["native"]["log_tail"].to_string().contains("precomputed done"){break;}
         assert!(std::time::Instant::now()<deadline,"font worker failed to resume");std::thread::yield_now();
     }
-    let native=r.inspect()["sessions"][0]["native"].clone();let log=native["log_tail"].to_string();assert!(log.contains("precomputed width 8"),"{log}");
+    let native=r.inspect()["sessions"][0]["native"].clone();let log=native["log_tail"].to_string();assert!(log.contains("precomputed width, 8"),"{log}");
     let canvas=r.host.engine.canvases.surface(ClientId(1),1).unwrap();let nodes=serde_json::to_string(&canvas.nodes).unwrap();assert!(nodes.contains("__font/1/"),"{nodes}");assert!(nodes.contains("AA"),"{nodes}");
     assert!(native["error"].is_null());
 }
@@ -1938,4 +1938,30 @@ fn window_ex_can_consume_a_key_and_change_hooks_during_delivery() {
     assert_eq!(log.matches("hook-called").count(), 1);
     assert_eq!(log.matches("normal-down").count(), 1);
     assert_eq!(log.matches("normal-up").count(), 2);
+}
+
+#[test]
+fn irrlicht_window_routes_capture_camera_focus_and_transparent_clicks() {
+    let (_dir, mut rt) = fixture(include_str!("fixtures/irrlicht_input.tjs"), &[]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "input-ready");
+    for (x, down) in [(45, buttons::MOUSE_LEFT), (160, 0), (160, buttons::SHIFT),
+                      (160, 0), (45, buttons::MOUSE_LEFT), (45, 0)] {
+        rt.tick(16, InputFrame {
+            pointer_x: x, pointer_y: 32, buttons_pressed: down, buttons_down: down, ..Default::default()
+        }).unwrap();
+    }
+    let log = rt.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    for marker in ["child=0:15:12", "child=3:130:12", "camera-press", "key=16:1", "key=16:0", "parent=45:32"] {
+        assert_eq!(log.matches(marker).count(), 1, "{marker} {log}");
+    }
+}
+
+#[test]
+fn scriptsex_native_flags_and_constant_only_storage() {
+    let (_dir, mut rt) = fixture(include_str!("fixtures/scriptsex_native.tjs"), &[
+        ("values.tjs", r#"(const)%["answer"=>42,"nested"=>(const)[-7,"text"]], 13"#),
+        ("invalid.tjs", "0], global.danger=1, (const)[0"),
+        ("call.tjs", "Scripts.eval('global.danger=2')"),
+    ]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "scriptsex-ok");
 }

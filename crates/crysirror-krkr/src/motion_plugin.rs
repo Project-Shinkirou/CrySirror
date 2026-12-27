@@ -13,13 +13,15 @@
 mod state;
 mod view;
 mod query;
+mod bindings;
+mod geometry;
 use crate::natives::{int, object_arg, read_only};
-use crate::natives::{methods, string, this_of, unsupported, Rt};
+use crate::natives::{methods, string, this_of, Rt};
 use crysirror_core::{service::HostServices, state::ClientId};
 use crysirror_puppet::PuppetFrame;
 use crysirror_puppet_eluna::motion::{
-    MotionClock, MotionColor, MotionControl, MotionEvent, MotionJob, MotionModel, MotionSample, MotionStep, MotionTiming,
-    MotionWorkers,
+    MotionClock, MotionColor, MotionControl, MotionEvent, MotionHistory, MotionJob, MotionModel,
+    MotionSample, MotionStep, MotionTiming, MotionWorkers,
 };
 use eluna::{EmotePlayerControl, EmoteStaticScene, TimelinePlayMode};
 use eluna::psb::PsbValue;
@@ -34,30 +36,46 @@ use std::{
 
 const CONSTANTS: &[(&str, i64)] = &[
     ("PlayFlagForce", 1),
-    ("PlayFlagJoin", 2),
-    ("PlayFlagChain", 4),
-    ("PlayFlagAsCan", 8),
+    ("PlayFlagJoin", 8),
+    ("PlayFlagChain", 2),
+    ("PlayFlagAsCan", 4),
     ("PlayFlagStealth", 16),
     ("MaskModeAlpha", 1),
-    ("MaskModeStencil", 2),
+    ("MaskModeStencil", 0),
     // The nod3d profile: the game rewrites this from its own useD3D probe.
     ("enableD3D", 0),
+    ("LayerTypeObj", 0),
+    ("LayerTypeShape", 1),
+    ("LayerTypeLayout", 2),
+    ("LayerTypeMotion", 3),
+    ("LayerTypeParticle", 4),
+    ("LayerTypeCamera", 5),
+    ("ShapeTypePoint", 0),
+    ("ShapeTypeCircle", 1),
+    ("ShapeTypeRect", 2),
+    ("ShapeTypeQuad", 3),
+    ("TransformOrderFlip", 0),
+    ("TransformOrderAngle", 1),
+    ("TransformOrderZoom", 2),
+    ("TransformOrderSlant", 3),
+    ("CoordinateRecutangularXY", 0),
+    ("CoordinateRecutangularXZ", 1),
 ];
 
 const PLAY_FORCE: i64 = 1;
-const PLAY_JOIN: i64 = 2;
-const PLAY_CHAIN: i64 = 4;
-const PLAY_AS_CAN: i64 = 8;
+const PLAY_JOIN: i64 = 8;
+const PLAY_CHAIN: i64 = 2;
+const PLAY_AS_CAN: i64 = 4;
 const PLAY_STEALTH: i64 = 16;
 const MASK_ALPHA: i64 = 1;
-const MASK_STENCIL: i64 = 2;
+const MASK_STENCIL: i64 = 0;
 
 /// Model and texture leases owned by a motion resource.
 struct Resource {
     model: Arc<MotionModel>,
     /// This model's share of the client texture budget, returned when the
     /// last manager entry, player or draw job drops it.
-    textures: TextureLease,
+    textures: std::sync::Mutex<TextureLease>,
 }
 /// Live motion texture bytes/count of one client.
 #[derive(Default)]
@@ -105,9 +123,11 @@ mod texture_lease_tests {
     }
 }
 struct Loaded {
+    result: ObjectHandle,
     refs: usize,
     resource: Arc<Resource>,
 }
+#[derive(Clone)]
 struct Player {
     manager: usize,
     object: String,
@@ -169,6 +189,12 @@ struct PendingLoad {
     result: ObjectHandle,
     job: MotionJob<Arc<MotionModel>>,
 }
+struct Capture {
+    sequence: std::sync::Weak<()>,
+    key: StepKey,
+    history: MotionHistory,
+    lease: TextureLease,
+}
 struct DrawJob {
     sequence: Arc<()>,
     target: ObjectHandle,
@@ -184,9 +210,13 @@ pub struct State {
     adaptors: BTreeMap<usize, usize>,
     workers: Option<MotionWorkers>,
     loading: Option<PendingLoad>,
+    unpublished: Vec<std::sync::Weak<Resource>>,
     /// Target layer → (target, player, resource, sample, playback identity).
     requested: BTreeMap<usize, (ObjectHandle, usize, Arc<Resource>, MotionSample, Arc<()>)>,
     drawing: BTreeMap<usize, DrawJob>,
+    captures: BTreeMap<usize, Capture>,
+    // Keep the sampled texture alive while the published frame uses it.
+    echoes: BTreeMap<usize, TextureLease>,
     published: std::collections::BTreeSet<usize>,
     clears: BTreeMap<usize, [f32; 2]>,
     next_texture: u32,
@@ -215,6 +245,8 @@ impl State {
         self.adaptors.remove(&id);
         self.drawing.remove(&id);
         self.published.remove(&id);
+        self.captures.remove(&id);
+        self.echoes.remove(&id);
         self.requested.remove(&id);
         self.clears.remove(&id);
         if self
@@ -268,7 +300,10 @@ fn class(
     rt: &mut Rt,
     motion: ObjectHandle,
     name: &'static str,
-    init: crate::natives::Native,
+    init: impl Fn(&mut Rt, Option<ObjectHandle>, Vec<Variant>) -> Result<Variant>
+    + Send
+    + Sync
+    + 'static,
 ) -> ObjectHandle {
     let c = rt.alloc_native_constructor(move |rt: &mut Rt, this: Option<ObjectHandle>, a| {
         let existing = this
@@ -345,19 +380,26 @@ pub fn install(rt: &mut Rt) {
         ],
     );
 
-    for name in ["Player", "EmotePlayer"] {
-        let init: crate::natives::Native=if name=="EmotePlayer"{
-            |rt,t,a|construct_player(rt,t,a,true)
-        }else{
-            |rt,t,a|construct_player(rt,t,a,false)
+    bindings::manager(rt, rm);
+    bindings::install(rt, motion);
+    geometry::install(rt, motion);
+    for name in ["Player", "EmotePlayer", "D3DEmotePlayer"] {
+        let init: crate::natives::Native = if name != "Player" {
+            |rt, t, a| construct_player(rt, t, a, true)
+        } else {
+            |rt, t, a| construct_player(rt, t, a, false)
         };
         let c=class(rt,motion,name,init);
         for (n, v) in [("TimelinePlayFlagParallel", 1), ("TimelinePlayFlagDifference", 2)] {
             rt.set_object_member(c, n, Variant::Integer(v));
         }
-        install_player(rt, c, name == "EmotePlayer");
+        install_player(rt, c, name != "Player");
+        bindings::player_members(rt, c);
+        if name != "EmotePlayer" {
+            rt.set_global_member(name, Variant::Object(c));
+        }
     }
-    for name in ["SeparateLayerAdaptor", "LayerAdaptor"] {
+    for name in ["SeparateLayerAdaptor", "LayerAdaptor", "D3DAdaptor"] {
         let c = class(rt, motion, name, |rt, t, a| {
             let h = this_of(rt, t, "Motion.LayerAdaptor")?;
             let owner = match a.first() {
@@ -366,6 +408,24 @@ pub fn install(rt: &mut Rt) {
                 _ => return Err(err("LayerAdaptor requires owner layer")),
             };
             let owner = rt.bound_this(owner).unwrap_or(owner);
+            if let Some(window) = rt.host().windows.get(&owner.0) {
+                if a.len() < 5 {
+                    return Err(TjsError::bad_param_count());
+                }
+                let parent = window.primary;
+                rt.host_mut().create_layer(h, owner.0, parent)?;
+                if let Some(class) = rt.global_member("Layer").object_handle() {
+                    rt.set_object_super_class(h, class);
+                }
+                rt.add_object_class_info(h, "Layer");
+                bindings::adaptor(rt, h, owner);
+                bindings::resize(rt, h, &a[3..])?;
+                let layer = rt.host_mut().layer_mut(h)?;
+                layer.left = int(&a, 1, 0)?;
+                layer.top = int(&a, 2, 0)?;
+                layer.visible = true;
+                return Ok(Variant::Void);
+            }
             let layer = rt.host().layer(owner)?.clone();
             rt.host_mut().create_layer(h, layer.window, Some(owner.0))?;
             if let Some(class) = rt.global_member("Layer").object_handle() {
@@ -375,6 +435,7 @@ pub fn install(rt: &mut Rt) {
             rt.host_mut().layer_mut(h)?.kind = 2;
             rt.host_mut().motion.adaptors.insert(h.0, owner.0);
             refit(rt, h)?;
+            bindings::adaptor(rt, h, owner);
             rt.register_object_native(h, "getSubImageLayers", |_: &mut Rt, _, _| Ok(Variant::Void));
             Ok(Variant::Void)
         });
@@ -407,6 +468,7 @@ fn resource_object(rt: &mut Rt, name: &str, resource: Option<&Resource>) -> Vari
     Variant::Object(r)
 }
 fn load(rt: &mut Rt, h: ObjectHandle, name: &str) -> Result<Variant> {
+    rt.set_object_member(h, "__motionLastPath", Variant::String(name.into()));
     let existing = rt
         .host_mut()
         .motion
@@ -416,21 +478,49 @@ fn load(rt: &mut Rt, h: ObjectHandle, name: &str) -> Result<Variant> {
         .get_mut(name)
         .map(|l| {
             l.refs += 1;
-            l.resource.clone()
+            l.result
         });
-    if let Some(resource) = existing {
-        return Ok(resource_object(rt, name, Some(&resource)));
+    if let Some(result) = existing {
+        return Ok(Variant::Object(result));
     }
-    if !rt.host().can_suspend {
-        return Err(unsupported(
-            "Motion.ResourceManager.load in callback",
-            "resumable loading boundary",
-        ));
-    }
-    if rt.host().motion.loading.is_some() {
+    if rt
+        .host()
+        .motion
+        .loading
+        .as_ref()
+        .is_some_and(|p| rt.host().can_suspend || (p.manager == h.0 && p.name == name))
+    {
         return Err(err("motion load already pending"));
     }
     let bytes = rt.read_storage_binary(name, "").map_err(err)?;
+    if !rt.host().can_suspend {
+        // A native callback needs its model and metadata before returning.
+        // Only the owner can publish textures, before it drains draw requests.
+        #[cfg(not(target_arch = "wasm32"))]
+        let model = rt
+            .host_mut()
+            .motion
+            .workers()?
+            .load(bytes)
+            .and_then(|job| job.wait())
+            .map_err(err)?;
+        #[cfg(target_arch = "wasm32")]
+        let model = Arc::new(MotionModel::from_vec(bytes).map_err(err)?);
+        let resource = admit(rt, model, name).map_err(err)?;
+        let result = resource_object(rt, name, Some(&resource));
+        let state = &mut rt.host_mut().motion;
+        state.unpublished.retain(|w| w.strong_count() > 0);
+        state.unpublished.push(Arc::downgrade(&resource));
+        state.managers.entry(h.0).or_default().insert(
+            name.into(),
+            Loaded {
+                result: result.object_handle().unwrap(),
+                refs: 1,
+                resource,
+            },
+        );
+        return Ok(result);
+    }
     let job = rt.host_mut().motion.workers()?.load(bytes).map_err(err)?;
     let result = resource_object(rt, name, None);
     rt.host_mut().motion.loading = Some(PendingLoad {
@@ -561,8 +651,130 @@ fn select_motion(rt: &mut Rt, h: ObjectHandle, animation: String) -> Result<()> 
     Ok(())
 }
 
+// The default lookup and play share the native selection/transition path.
+// A script override may populate the manager before the model is resolved.
+fn play(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
+    let h = this_of(rt, t, "play")?;
+    if rt
+        .object_member(h, "onFindMotion")
+        .object_handle()
+        .is_some()
+        && !rt.object_member(h, "__motionFinding").is_truthy()
+    {
+        let mut name = optional_label(&a)?;
+        if name.is_empty() {
+            name = player(rt, h)?.clip_label.clone();
+        }
+        let flags = int(&a, 1, PLAY_FORCE)?;
+        rt.set_object_member(h, "__motionFinding", Variant::Integer(1));
+        let response = rt.call_object_method(
+            h,
+            "onFindMotion",
+            vec![Variant::String(name), Variant::Integer(flags)],
+        );
+        if rt.object_valid(h) {
+            rt.delete_object_member(h, "__motionFinding");
+        }
+        response?;
+    }
+    find_and_play(rt, t, a)
+}
+
+fn find_and_play(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
+    let h = this_of(rt, t, "Motion.Player.play")?;
+    let animation = if player(rt, h)?.speed_ratio.is_some() {
+        let label = optional_label(&a)?;
+        if label.is_empty() {
+            player(rt, h)?.clip_label.clone()
+        } else {
+            label
+        }
+    } else {
+        string(&a, 0, "play")?
+    };
+    let flags = int(&a, 1, PLAY_FORCE)?;
+    if flags & !(PLAY_FORCE | PLAY_JOIN | PLAY_CHAIN | PLAY_AS_CAN | PLAY_STEALTH) != 0 {
+        return Err(err(format!("unknown play flags {flags:#x}")));
+    }
+    // A stealth request only records the motion (no load, no
+    // playback change).
+    if flags & PLAY_STEALTH != 0 {
+        player_mut(rt, h)?.stealth_motion = animation;
+        return Ok(Variant::Void);
+    }
+    let p = player(rt, h)?;
+    let manager = p.manager;
+    let object = p.object.clone();
+    let resource = resolve_motion(rt, manager, &object, &animation)?;
+    let object = if object.is_empty() {
+        resource.model.base_object().to_owned()
+    } else {
+        object
+    };
+    let timing = resource.model.timing(&object, &animation).map_err(err)?;
+    let p = player_mut(rt, h)?;
+    let same_model = p
+        .resource
+        .as_ref()
+        .is_some_and(|r| Arc::ptr_eq(&r.model, &resource.model));
+    // The requested motion already playing is kept unless the
+    // play forces a restart.
+    if same_model
+        && p.object == object
+        && p.animation == animation
+        && flags & (PLAY_FORCE | PLAY_AS_CAN) == 0
+    {
+        return Ok(Variant::Void);
+    }
+    // PlayerMotionLoad.cpp 7149e207: Join has no special
+    // reload path after the same-key fast path above.
+    if !same_model {
+        // A new model brings its own timelines, variables and
+        // controllers; script-written variables carry over.
+        let mut control = MotionControl::for_model(&resource.model);
+        for name in &p.written {
+            if let Some(v) = p.control.player().variable_value(name) {
+                control.player_mut().set_variable_timed(name, v, 0., 0.);
+            }
+        }
+        control
+            .player_mut()
+            .set_queuing(p.control.player().queuing());
+        p.control = control;
+        p.physics_rules = None;
+    }
+    let speed = p.clock.speed;
+    // A chained play continues from the current time.
+    let tick = (flags & PLAY_CHAIN != 0).then_some(p.clock.tick);
+    p.clock = MotionClock::new(timing);
+    p.clock.speed = speed;
+    if let Some(tick) = tick {
+        p.clock.tick = tick.min(p.clock.timing.duration);
+    }
+    p.resource = Some(resource);
+    if p.speed_ratio.is_some() {
+        p.clip_label = animation.clone();
+    }
+    p.animation = animation;
+    p.object = object;
+    p.event_variables = p.sample_variables();
+    p.edits.clear();
+    p.sequence = Arc::new(());
+    if flags & PLAY_JOIN != 0 {
+        if let (Some((key, scene)), Some(r)) = (&mut p.step, &p.resource) {
+            if !same_model {
+                *scene = Arc::new(scene.join_seed(r.model.psb()));
+            }
+            *key = step_key(&r.model, &p.object, &p.animation);
+        }
+    } else {
+        p.step = None;
+    }
+    Ok(Variant::Void)
+}
+
 fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
-    for key in ["chara", "motion"] {
+    for key in ["chara", "motion", "motionKey"] {
         rt.register_object_native_property(
             c,
             key,
@@ -580,7 +792,7 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
             move |rt: &mut Rt, t, v| {
                 let h = this_of(rt, t, key)?;
                 let s = v.to_tjs_string()?;
-                if key == "motion" {
+                if key != "chara" {
                     if emote {
                         player_mut(rt, h)?.clip_label = s;
                         return Ok(());
@@ -658,6 +870,13 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
                 }
                 let p = player_mut(rt, h)?;
                 match key {
+                    "lastTime" | "frameLastTime" if n >= 0. => {
+                        p.clock.timing.duration = if key == "lastTime" { n * 0.06 } else { n };
+                    }
+                    "loopTime" | "frameLoopTime" => {
+                        p.clock.timing.loop_start =
+                            (n >= 0.).then_some(if key == "loopTime" { n * 0.06 } else { n });
+                    }
                     "speed" if n >= 0. => p.clock.speed = n,
                     "tickCount" if n >= 0. => p.clock.tick = n * 0.06,
                     "frameTickCount" if n >= 0. => p.clock.tick = n,
@@ -665,14 +884,11 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
                     "visible" => p.visible = v.is_truthy(),
                     "completionType" if n == 0. || n == 1. || n == 2. => p.completion = n as i64,
                     "colorWeight" => p.color.set(n as i64 as u32, 0., 0.),
-                    "maskMode" if n == MASK_ALPHA as f64 || n == MASK_STENCIL as f64 => {
+                    "maskMode" if n == MASK_ALPHA as f64 || n == MASK_STENCIL as f64 || n == 2. => {
                         p.mask_mode = n as i64
                     }
                     _ => {
-                        return Err(unsupported(
-                            &format!("Motion.Player.{key}={n}"),
-                            "supported motion property profile",
-                        ))
+                        return Err(err(format!("invalid Motion.Player.{key} value {n}")))
                     }
                 }
                 Ok(())
@@ -686,7 +902,15 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
             let h = this_of(rt, t, "resourceManager")?;
             Ok(Variant::Object(ObjectHandle(player(rt, h)?.manager)))
         },
-        read_only,
+        |rt: &mut Rt, t, v: Variant| {
+            let h = this_of(rt, t, "resourceManager")?;
+            let manager = object_arg(&v).ok_or_else(TjsError::invalid_param)?;
+            if !rt.host().motion.managers.contains_key(&manager.0) {
+                return Err(TjsError::invalid_param());
+            }
+            player_mut(rt, h)?.manager = manager.0;
+            Ok(())
+        },
     );
     // Legacy Player exposes the historical `varibleKeys` spelling. Static
     // registration in the owner DLL binds it to a real own-variable array
@@ -726,88 +950,8 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
         rt,
         c,
         &[
-            ("play", |rt, t, a| {
-                let h = this_of(rt, t, "Motion.Player.play")?;
-                let animation = if player(rt, h)?.speed_ratio.is_some() {
-                    let label = optional_label(&a)?;
-                    if label.is_empty() { player(rt, h)?.clip_label.clone() } else { label }
-                } else {
-                    string(&a, 0, "play")?
-                };
-                let flags = int(&a, 1, PLAY_FORCE)?;
-                if flags & !(PLAY_FORCE | PLAY_JOIN | PLAY_CHAIN | PLAY_AS_CAN | PLAY_STEALTH) != 0 {
-                    return Err(err(format!("unknown play flags {flags:#x}")));
-                }
-                // A stealth request only records the motion (no load, no
-                // playback change).
-                if flags & PLAY_STEALTH != 0 {
-                    player_mut(rt, h)?.stealth_motion = animation;
-                    return Ok(Variant::Void);
-                }
-                let p = player(rt, h)?;
-                let manager = p.manager;
-                let object = p.object.clone();
-                let resource = resolve_motion(rt,manager,&object,&animation)?;
-                let object = if object.is_empty() {
-                    resource.model.base_object().to_owned()
-                } else {
-                    object
-                };
-                let timing = resource.model.timing(&object, &animation).map_err(err)?;
-                let p = player_mut(rt, h)?;
-                let same_model = p
-                    .resource
-                    .as_ref()
-                    .is_some_and(|r| Arc::ptr_eq(&r.model, &resource.model));
-                // The requested motion already playing is kept unless the
-                // play forces a restart.
-                if same_model
-                    && p.object == object
-                    && p.animation == animation
-                    && flags & (PLAY_FORCE | PLAY_AS_CAN) == 0
-                {
-                    return Ok(Variant::Void);
-                }
-                // PlayerMotionLoad.cpp 7149e207: Join has no special
-                // reload path after the same-key fast path above.
-                if !same_model {
-                    // A new model brings its own timelines, variables and
-                    // controllers; script-written variables carry over.
-                    let mut control = MotionControl::for_model(&resource.model);
-                    for name in &p.written {
-                        if let Some(v) = p.control.player().variable_value(name) {
-                            control.player_mut().set_variable_timed(name, v, 0., 0.);
-                        }
-                    }
-                    control.player_mut().set_queuing(p.control.player().queuing());
-                    p.control = control;
-                    p.physics_rules = None;
-                }
-                let speed = p.clock.speed;
-                // A chained play continues from the current time.
-                let tick = (flags & PLAY_CHAIN != 0).then_some(p.clock.tick);
-                p.clock = MotionClock::new(timing);
-                p.clock.speed = speed;
-                if let Some(tick) = tick {
-                    p.clock.tick = tick.min(p.clock.timing.duration);
-                }
-                p.resource = Some(resource);
-                if p.speed_ratio.is_some() {
-                    p.clip_label = animation.clone();
-                }
-                p.animation = animation;
-                p.object = object;
-                p.event_variables = p.sample_variables();
-                p.edits.clear();
-                p.sequence=Arc::new(());
-                if flags & PLAY_JOIN != 0 {
-                    if let (Some((key,scene)),Some(r))=(&mut p.step,&p.resource){
-                        if !same_model { *scene = Arc::new(scene.join_seed(r.model.psb())); }
-                        *key=step_key(&r.model,&p.object,&p.animation);
-                    }
-                } else {p.step=None;}
-                Ok(Variant::Void)
-            }),
+            ("play", play),
+            ("onFindMotion", find_and_play),
             ("stop", |rt, t, _| {
                 let h = this_of(rt, t, "stop")?;
                 player_mut(rt, h)?.clock.playing = false;
@@ -822,9 +966,13 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
                 let p = player_mut(rt, h)?;
                 if p.resource.is_none(){return Ok(Variant::Void)}
                 p.clock.tick = p.clock.timing.duration;
-                p.control.player_mut().seek_sync(p.clock.timing.duration as f32).map_err(err)?;
-                p.step=None;
-                p.sequence=Arc::new(());
+                p.control
+                    .player_mut()
+                    .seek_sync(p.clock.timing.duration as f32)
+                    .map_err(err)?;
+                p.event_variables = p.sample_variables();
+                p.step = None;
+                p.sequence = Arc::new(());
                 Ok(Variant::Void)
             }),
             ("getVariable", |rt, t, a| {
@@ -847,8 +995,13 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
                 Ok(Variant::Void)
             }),
             ("draw", draw),
-            ("clear", |rt, _, a| {
-                let argb = int(&a, 1, 0)?;
+            ("clear", |rt, t, a| {
+                let h = this_of(rt, t, "clear")?;
+                let argb = int(
+                    &a,
+                    1,
+                    rt.object_member(h, "__lp_neutralColor").to_integer()?,
+                )?;
                 let target = target_arg(rt, &a)?;
                 refit(rt, target)?;
                 let l = rt.host().layer(target)?;
@@ -878,8 +1031,18 @@ fn install_player(rt: &mut Rt, c: ObjectHandle, emote: bool) {
             }),
         ],
     );
-    for key in ["onSync", "onAction", "onFindMotion", "tags"] {
-        rt.set_object_member(c, key, Variant::Void);
+    rt.set_object_member(c, "tags", Variant::Void);
+    // PlayerLayerQuery.cpp: default event handlers only trace. Ground
+    // correction has no destination node on a direct call from a script.
+    for key in ["onSync", "onAction", "onGroundCorrection"] {
+        rt.register_object_native(c, key, move |rt: &mut Rt, t, a: Vec<Variant>| {
+            let h = this_of(rt, t, key)?;
+            player(rt, h)?;
+            if std::env::var_os("CRYSIRROR_KRKR_TRACE_MOTION").is_some() {
+                eprintln!("[motion] player={} event={key} argc={}", h.0, a.len());
+            }
+            Ok(Variant::Void)
+        });
     }
     install_control(rt, c, emote);
     // A layer adaptor can supply its own sub-image list. Single-image
@@ -912,23 +1075,51 @@ fn progress(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Var
     let (finished, mut events) = if let Some(resource) = &p.resource
         && resource.model.has_driven_events(&p.object, &p.animation)
     {
+        // Follow the control at authored 60 Hz boundaries, including turns
+        // and wraps hidden by identical values at the two ends of a long call.
         let mut control = p.control.clone();
-        control.progress(ticks).map_err(err)?;
-        let values = p.bound_variables(&control);
-        let result = resource
-            .model
-            .advance_sampled(
-                &p.object,
-                &p.animation,
-                &mut p.clock,
-                ms,
-                &p.event_variables,
-                &values,
-            )
-            .map_err(err)?;
+        let mut clock = p.clock.clone();
+        let mut values = p.event_variables.clone();
+        let mut events = Vec::new();
+        let mut finished = false;
+        let mut elapsed = 0.;
+        let mut elapsed_ms = 0.;
+        if ticks > 65536. {
+            return Err(err("motion event traversal limit"));
+        }
+        for index in 1..=(ticks.ceil() as usize).max(1) {
+            let end = ticks.min(index as f32);
+            let end_ms = if end == ticks {
+                ms
+            } else {
+                ms * f64::from(end) / f64::from(ticks)
+            };
+            control.progress(end - elapsed).map_err(err)?;
+            let next = p.bound_variables(&control);
+            let (done, batch) = resource
+                .model
+                .advance_sampled(
+                    &p.object,
+                    &p.animation,
+                    &mut clock,
+                    end_ms - elapsed_ms,
+                    &values,
+                    &next,
+                )
+                .map_err(err)?;
+            if events.len() + batch.len() > 4096 {
+                return Err(err("motion event delivery limit"));
+            }
+            finished |= done;
+            events.extend(batch);
+            values = next;
+            elapsed = end;
+            elapsed_ms = end_ms;
+        }
+        p.clock = clock;
         p.event_variables = values;
         p.control = control;
-        result
+        (finished, events)
     } else {
         let result = if let Some(resource) = &p.resource {
             resource
@@ -988,9 +1179,44 @@ fn draw(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant
     let h = this_of(rt, t, "Motion.Player.draw")?;
     draw_sample(rt,h,&a,None)
 }
-fn draw_sample(rt:&mut Rt,h:ObjectHandle,a:&[Variant],matrix:Option<[f32;6]>)->Result<Variant>{
+fn capture(rt: &mut Rt, h: ObjectHandle, a: &[Variant]) -> Result<()> {
     let target = target_arg(rt, a)?;
-    refit(rt, target)?;
+    let (mut sample, _) = make_sample(rt, h, target, None)?;
+    let p = player(rt, h)?;
+    let key = step_key(&sample.model, &sample.object, &sample.animation);
+    sample.previous = p
+        .step
+        .as_ref()
+        .filter(|(k, _)| *k == key)
+        .map(|(_, s)| s.clone());
+    let history = p
+        .view
+        .canvas
+        .and_then(|canvas| rt.host().motion.captures.get(&canvas.0))
+        .filter(|c| c.key == key && c.sequence.ptr_eq(&Arc::downgrade(&p.sequence)))
+        .map(|c| c.history.clone());
+    let result = rt
+        .host_mut()
+        .motion
+        .workers()?
+        .capture(sample, history)
+        .map_err(err)?;
+    crate::psbfile_plugin::defer_rgba(
+        rt,
+        target,
+        result.texture.size,
+        result.texture.rgba.to_vec(),
+    )?;
+    player_mut(rt, h)?.view.canvas = Some(target);
+    Ok(())
+}
+
+fn make_sample(
+    rt: &Rt,
+    h: ObjectHandle,
+    target: ObjectHandle,
+    matrix: Option<[f32; 6]>,
+) -> Result<(MotionSample, Arc<Resource>)> {
     let layer = rt.host().layer(target)?;
     let size = [
         layer.image_width.max(1) as f32,
@@ -1003,6 +1229,7 @@ fn draw_sample(rt:&mut Rt,h:ObjectHandle,a:&[Variant],matrix:Option<[f32;6]>)->R
         .ok_or_else(|| err("draw called before play"))?;
     let [alpha, r, g, b] = p.color.argb().to_be_bytes();
     let variables = p.sample_variables();
+    let (affine, opacity) = bindings::view_parameters(rt, h, p, matrix)?;
     let sample = MotionSample {
         edits: p.edits.clone(),
         outline: view::outline(&p.outline),
@@ -1012,13 +1239,30 @@ fn draw_sample(rt:&mut Rt,h:ObjectHandle,a:&[Variant],matrix:Option<[f32;6]>)->R
         tick: p.clock.tick,
         variables,
         rgb: [r, g, b],
-        affine: p.view.affine(matrix.unwrap_or(p.affine)),
+        affine,
         size,
-        opacity: if p.visible { p.opacity * f32::from(alpha) / 255. } else { 0. },
+        opacity: opacity * f32::from(alpha) / 255.,
         // Filled when the job launches, from the player's latest step.
         previous: None,
         coverage_masks: p.mask_mode == MASK_ALPHA,
     };
+    Ok((sample, resource))
+}
+fn draw_sample(
+    rt: &mut Rt,
+    h: ObjectHandle,
+    a: &[Variant],
+    matrix: Option<[f32; 6]>,
+) -> Result<Variant> {
+    let target = target_arg(rt, a)?;
+    let target = rt
+        .object_member(target, "__motionTarget")
+        .object_handle()
+        .filter(|t| rt.host().layers.contains_key(&t.0))
+        .unwrap_or(target);
+    refit(rt, target)?;
+    let (sample, resource) = make_sample(rt, h, target, matrix)?;
+    let p = player(rt, h)?;
     if std::env::var_os("CRYSIRROR_KRKR_TRACE_MOTION").is_some() {
         eprintln!(
             "[motion] sample layer={} {}/{} tick={:.1} dur={:.1} loop={:?} playing={} opacity={} vars={:?} affine={:?} size={:?}",
@@ -1040,12 +1284,123 @@ fn draw_sample(rt:&mut Rt,h:ObjectHandle,a:&[Variant],matrix:Option<[f32;6]>)->R
     l.dirty = true;
     Ok(Variant::Void)
 }
+fn reserve(rt: &Rt, bytes: u64, count: u64) -> anyhow::Result<TextureLease> {
+    let ledger = rt.host().motion.textures.clone();
+    {
+        use std::sync::atomic::Ordering::Acquire;
+        anyhow::ensure!(
+            ledger.bytes.load(Acquire) + bytes <= 512 * 1024 * 1024,
+            "motion client texture budget exceeded"
+        );
+        anyhow::ensure!(
+            ledger.count.load(Acquire) + count <= 4096,
+            "motion client texture count exceeded"
+        );
+    }
+    ledger
+        .bytes
+        .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+    ledger
+        .count
+        .fetch_add(count, std::sync::atomic::Ordering::AcqRel);
+    Ok(TextureLease {
+        ledger,
+        bytes,
+        count,
+        paths: Vec::new(),
+    })
+}
+
+fn admit(rt: &Rt, model: Arc<MotionModel>, name: &str) -> anyhow::Result<Arc<Resource>> {
+    let bytes = model
+        .textures()
+        .iter()
+        .map(|t| t.rgba.len() as u64)
+        .sum::<u64>();
+    let textures = reserve(rt, bytes, model.textures().len() as u64)?;
+    if let Some(dir) = std::env::var_os("CRYSIRROR_KRKR_DUMP_MOTION") {
+        fn json(v: &PsbValue) -> serde_json::Value {
+            match v {
+                PsbValue::Object(o) => o
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json(v)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into(),
+                PsbValue::List(l) => l.iter().map(json).collect::<Vec<_>>().into(),
+                PsbValue::Int(i) => (*i).into(),
+                PsbValue::Float(f) => (*f).into(),
+                PsbValue::Double(f) => (*f).into(),
+                PsbValue::Bool(b) => (*b).into(),
+                PsbValue::String(s) => s.clone().into(),
+                other => format!("{other:?}")
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+                    .into(),
+            }
+        }
+        let name = name.replace(['/', '>'], "_");
+        let path = std::path::Path::new(&dir).join(format!("model-{name}.json"));
+        let _ = std::fs::write(path, serde_json::to_vec(&json(&model.psb().root))?);
+    }
+    Ok(Arc::new(Resource {
+        model,
+        textures: std::sync::Mutex::new(textures),
+    }))
+}
+
+fn publish_pixels(
+    rt: &mut Rt,
+    host: &mut dyn HostServices,
+    client: ClientId,
+    size: [u32; 2],
+    rgba: Arc<[u8]>,
+) -> anyhow::Result<String> {
+    let counter = rt.host().motion.next_texture;
+    let slot = 0x5000_0000u32
+        .checked_add(counter)
+        .ok_or_else(|| anyhow::anyhow!("motion resource slots exhausted"))?;
+    rt.host_mut().motion.next_texture = counter
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("motion texture counter overflow"))?;
+    let image = crysirror_core::image_processing::RgbaImage::new(client, size, rgba)?;
+    Ok(host
+        .publish_image_resource(client, slot, Arc::new(image))?
+        .path
+        .relative()
+        .to_owned())
+}
+
+fn publish(
+    rt: &mut Rt,
+    host: &mut dyn HostServices,
+    client: ClientId,
+    resource: &Resource,
+) -> anyhow::Result<()> {
+    let mut textures = resource.textures.lock().unwrap_or_else(|e| e.into_inner());
+    for texture in resource.model.textures().iter().skip(textures.paths.len()) {
+        textures.paths.push(publish_pixels(
+            rt,
+            host,
+            client,
+            [texture.width, texture.height],
+            texture.rgba.clone(),
+        )?);
+    }
+    Ok(())
+}
+
 /// Owner completion boundary. CPU workers never mutate a VM or engine layers.
 pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyhow::Result<bool> {
     anyhow::ensure!(
         !rt.host().motion.cancelled_load,
         "motion load owner invalidated before publication"
     );
+    for weak in std::mem::take(&mut rt.host_mut().motion.unpublished) {
+        if let Some(resource) = weak.upgrade() {
+            publish(rt, host, client, &resource)?;
+        }
+    }
     let mut loading = false;
     if let Some(mut pending) = rt.host_mut().motion.loading.take() {
         match pending.job.try_take()? {
@@ -1058,67 +1413,10 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
                     rt.host().motion.managers.contains_key(&pending.manager),
                     "motion manager invalidated during load"
                 );
-                let bytes = model
-                    .textures()
-                    .iter()
-                    .map(|t| t.rgba.len() as u64)
-                    .sum::<u64>();
-                let ledger = rt.host().motion.textures.clone();
-                let count = model.textures().len() as u64;
-                {
-                    use std::sync::atomic::Ordering::Acquire;
-                    anyhow::ensure!(
-                        ledger.bytes.load(Acquire) + bytes <= 512 * 1024 * 1024,
-                        "motion client texture budget exceeded"
-                    );
-                    anyhow::ensure!(
-                        ledger.count.load(Acquire) + count <= 4096,
-                        "motion client texture count exceeded"
-                    );
-                }
-                ledger.bytes.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
-                ledger.count.fetch_add(count, std::sync::atomic::Ordering::AcqRel);
-                let mut textures = TextureLease { ledger, bytes, count, paths: Vec::new() };
-                for texture in model.textures() {
-                    let counter = rt.host().motion.next_texture;
-                    let slot = 0x5000_0000u32
-                        .checked_add(counter)
-                        .ok_or_else(|| anyhow::anyhow!("motion resource slots exhausted"))?;
-                    rt.host_mut().motion.next_texture = counter
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow::anyhow!("motion texture counter overflow"))?;
-                    // Publish the model's own pixels: no copy and no PNG
-                    // encoding (the motion texture budget above covers them).
-                    let image = crysirror_core::image_processing::RgbaImage::new(
-                        client,
-                        [texture.width, texture.height],
-                        texture.rgba.clone(),
-                    )?;
-                    textures.paths.push(
-                        host.publish_image_resource(client, slot, Arc::new(image))?
-                            .path
-                            .relative()
-                            .to_owned(),
-                    );
-                }
-                if let Some(dir) = std::env::var_os("CRYSIRROR_KRKR_DUMP_MOTION") {
-                    fn json(v: &PsbValue) -> serde_json::Value {
-                        match v {
-                            PsbValue::Object(o) => o.iter().map(|(k, v)| (k.clone(), json(v))).collect::<serde_json::Map<_, _>>().into(),
-                            PsbValue::List(l) => l.iter().map(json).collect::<Vec<_>>().into(),
-                            PsbValue::Int(i) => (*i).into(),
-                            PsbValue::Float(f) => (*f).into(),
-                            PsbValue::Double(f) => (*f).into(),
-                            PsbValue::Bool(b) => (*b).into(),
-                            PsbValue::String(s) => s.clone().into(),
-                            other => format!("{other:?}").chars().take(64).collect::<String>().into(),
-                        }
-                    }
-                    let name = pending.name.replace(['/', '>'], "_");
-                    let path = std::path::Path::new(&dir).join(format!("model-{name}.json"));
-                    let _ = std::fs::write(path, serde_json::to_vec(&json(&model.psb().root))?);
-                }
-                let metadata = model
+                let resource = admit(rt, model, &pending.name)?;
+                publish(rt, host, client, &resource)?;
+                let metadata = resource
+                    .model
                     .psb()
                     .root
                     .field("metadata")
@@ -1133,8 +1431,9 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
                     .insert(
                         pending.name,
                         Loaded {
+                            result: pending.result,
                             refs: 1,
-                            resource: Arc::new(Resource { model, textures }),
+                            resource,
                         },
                     );
             }
@@ -1143,6 +1442,8 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
     let clears = std::mem::take(&mut rt.host_mut().motion.clears);
     for (target, size) in clears {
         rt.host_mut().motion.drawing.remove(&target);
+        rt.host_mut().motion.captures.remove(&target);
+        rt.host_mut().motion.echoes.remove(&target);
         rt.host_mut().motion.requested.remove(&target);
         if let Ok(layer) = rt.host().layer(ObjectHandle(target)) {
             host.present_puppet_frame(
@@ -1171,7 +1472,37 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
                 }
             }
             let mut frame = step.frame;
-            frame.bind_layers(&job.resource.textures.paths, frame.coverage_masks);
+            let mut paths = job
+                .resource
+                .textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .paths
+                .clone();
+            let prior = rt.host_mut().motion.captures.remove(&target);
+            let mut echo = None;
+            if frame.textures.len() > paths.len() {
+                let mut prior =
+                    prior.ok_or_else(|| anyhow::anyhow!("motion capture lost during draw"))?;
+                let texture = prior.history.texture;
+                let path = publish_pixels(rt, host, client, texture.size, texture.rgba)?;
+                paths.push(path.clone());
+                prior.lease.paths.push(path);
+                echo = Some(prior.lease);
+            }
+            if let Some(history) = step.history {
+                let lease = reserve(rt, history.texture.rgba.len() as u64, 1)?;
+                rt.host_mut().motion.captures.insert(
+                    target,
+                    Capture {
+                        sequence: Arc::downgrade(&job.sequence),
+                        key: job.key,
+                        history,
+                        lease,
+                    },
+                );
+            }
+            frame.bind_layers(&paths, frame.coverage_masks);
             frame.validate()?;
             let layer = rt
                 .host()
@@ -1197,7 +1528,12 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
                     layer.presentation(),
                     &serde_json::to_vec(&frame)?,
                 )?;
-                rt.host_mut().motion.published.insert(target);
+                let state = &mut rt.host_mut().motion;
+                state.published.insert(target);
+                state.echoes.remove(&target);
+                if let Some(lease) = echo {
+                    state.echoes.insert(target, lease);
+                }
             }
         } else {
             rt.host_mut().motion.drawing.insert(target, job);
@@ -1220,12 +1556,19 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
             .and_then(|p| p.step.as_ref())
             .filter(|(k, _)| *k == key)
             .map(|(_, scene)| scene.clone());
+        let history = rt
+            .host()
+            .motion
+            .captures
+            .get(&target)
+            .filter(|c| c.key == key && c.sequence.ptr_eq(&Arc::downgrade(&sequence)))
+            .map(|c| c.history.clone());
         let job = rt
             .host_mut()
             .motion
             .workers()
             .map_err(|e| anyhow::anyhow!("{e}"))?
-            .sample(sample)?;
+            .sample_with_history(sample, history)?;
         rt.host_mut().motion.drawing.insert(
             target,
             DrawJob {
@@ -1244,6 +1587,11 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
 impl State {
     /// Managers, players, adaptors and in-flight loads/draws.
     pub(crate) fn gc_roots(&self, out: &mut Vec<ObjectHandle>) {
+        out.extend(
+            self.managers
+                .values()
+                .flat_map(|m| m.values().map(|l| l.result)),
+        );
         out.extend(self.managers.keys().map(|k| ObjectHandle(*k)));
         out.extend(self.players.iter().flat_map(|(k, p)| [ObjectHandle(*k), ObjectHandle(p.manager)]));
         out.extend(self.adaptors.iter().flat_map(|(k, v)| [ObjectHandle(*k), ObjectHandle(*v)]));
@@ -1591,7 +1939,11 @@ fn install_control(rt: &mut Rt, c: ObjectHandle, emote: bool) {
                 Ok(Variant::Void)
             }),
             ("pass", |rt, t, _| {
-                control_mut(rt, t, "pass")?.pass();
+                let h = this_of(rt, t, "pass")?;
+                let p = player_mut(rt, h)?;
+                p.control.player_mut().pass();
+                p.sync_active = false;
+                p.sync_waiting = false;
                 Ok(Variant::Void)
             }),
         ],

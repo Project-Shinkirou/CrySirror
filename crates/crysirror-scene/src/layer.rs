@@ -2,11 +2,15 @@
 //! Retained layers, parent transforms, clips and painter ordering. Derived from
 //! siglus_rs layer.rs storage/ordering and render_math.rs projection semantics.
 mod checkpoint;
+mod colored_text;
+mod glyph_fade;
+pub use glyph_fade::GlyphFade;
 mod crossfade;
 mod depth_order;
 use depth_order::DepthOrders;
 pub use depth_order::{DepthOrderKey, DepthOrderStep, compare_primitives};
 pub mod crop;
+pub mod filters;
 pub mod render_target;
 mod crossfade_effect;
 mod external_motion;

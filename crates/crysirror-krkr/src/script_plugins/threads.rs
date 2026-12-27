@@ -163,7 +163,7 @@ fn wait_args(rt: &Rt, a: &[V]) -> Result<(Vec<Value>, Vec<i64>)> {
     }
     Ok((args, deps))
 }
-fn fork(rt: &mut Rt, source: &str, a: &[V]) -> Result<V> {
+fn fork(rt: &mut Rt, source: Callable<'_>, a: &[V]) -> Result<V> {
     let (values, dependencies) = bindings::arguments(rt, a, true)?;
     let state = &mut rt.host_mut().scripts;
     let ticket = state
@@ -175,7 +175,7 @@ fn fork(rt: &mut Rt, source: &str, a: &[V]) -> Result<V> {
         .sq
         .as_mut()
         .unwrap()
-        .fork_bound(source, &values)
+        .fork_callable(source, &values)
         .map_err(err)?;
     let h = rt.alloc_ordinary_object();
     rt.add_object_class_info(h, "Thread");
@@ -356,8 +356,8 @@ pub(super) fn install(rt: &mut Rt, scripts: H) -> Result<()> {
     );
     for name in ["forkSQ", "forkStorageSQ"] {
         rt.register_object_native(scripts, name, move |rt: &mut Rt, _, a: Vec<V>| {
-            let src = input(rt, &a, name == "forkStorageSQ")?;
-            fork(rt, &src, &a[1..])
+            let src = Chunk::read(rt, &a, name == "forkStorageSQ")?;
+            fork(rt, src.target(), &a[1..])
         });
     }
     rt.register_object_native(scripts, "getThreadCountSQ", |rt: &mut Rt, _, _| {

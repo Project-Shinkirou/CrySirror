@@ -6,7 +6,7 @@ mod adjust;
 mod write;
 use crate::{ImageSurface, rgba_len};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, MAIN_DB, OptionalExtension, limits::Limit};
+use crysirror_sqlite_vfs::{self as sqlite,Connection,OptionalExtension};
 use std::{collections::BTreeMap, io::Read, ops::Range, sync::Arc};
 pub use write::{Change, Pixels};
 
@@ -127,13 +127,9 @@ fn database(b: &[u8], readonly: bool) -> Result<Connection> {
         b.len() <= 64 << 20 && b.starts_with(b"SQLite format 3\0"),
         "invalid CLIP database"
     );
-    let mut c = Connection::open_in_memory()?;
-    c.deserialize_read_exact(MAIN_DB, b, b.len(), readonly)?;
-    c.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
-    c.set_limit(Limit::SQLITE_LIMIT_LENGTH, 32 << 20)?;
-    c.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA recursive_triggers=OFF;",
-    )?;
+    let mut c = Connection::image(b, readonly, 64 << 20)?;
+    c.limit_values(32 << 20);
+    c.limit_pages(16384)?;
     let mut budget = 50000;
     c.progress_handler(
         1000,
@@ -619,7 +615,6 @@ impl Document {
             )? == 0,
             "unsupported active CLIP schema"
         );
-        c.execute_batch("PRAGMA max_page_count=16384;")?;
         Ok(c)
     }
     /// Edit an isolated copy of the metadata database and retain pixel chunks.
@@ -640,18 +635,18 @@ impl Document {
                 _ => bail!("unknown layer attribute"),
             };
             let value = if k == "name" {
-                rusqlite::types::Value::Text(v.clone())
+                sqlite::Value::Text(v.clone())
             } else {
                 let n = v.parse::<i64>()?;
                 if n < 0 {
                     continue;
                 }
-                rusqlite::types::Value::Integer(n)
+                sqlite::Value::Integer(n)
             };
             ensure!(
                 c.execute(
                     &format!("UPDATE Layer SET {col}=?1 WHERE MainId=?2"),
-                    rusqlite::params![value, id]
+                    sqlite::params![value, id]
                 )? == 1,
                 "CLIP layer id"
             );
@@ -659,13 +654,13 @@ impl Document {
         if let Some((png, w, h)) = preview {
             if c.execute(
                 "UPDATE CanvasPreview SET ImageType=1,ImageWidth=?1,ImageHeight=?2,ImageData=?3",
-                rusqlite::params![w, h, png],
+                sqlite::params![w, h, png],
             )? == 0
             {
-                ensure!(c.execute("INSERT INTO CanvasPreview(MainId,CanvasId,ImageType,ImageWidth,ImageHeight,ImageData) SELECT 1,MainId,1,?1,?2,?3 FROM Canvas",rusqlite::params![w,h,png])?==1,"missing canvas preview");
+                ensure!(c.execute("INSERT INTO CanvasPreview(MainId,CanvasId,ImageType,ImageWidth,ImageHeight,ImageData) SELECT 1,MainId,1,?1,?2,?3 FROM Canvas",sqlite::params![w,h,png])?==1,"missing canvas preview");
             }
         }
-        let db = c.serialize(MAIN_DB)?;
+        let db = c.snapshot()?;
         let mut bytes = self.source[..self.db.start].to_vec();
         let at = bytes.len() - 8;
         bytes[at..].copy_from_slice(&(db.len() as u64).to_be_bytes());
@@ -682,7 +677,7 @@ mod tests {
     use super::*;
 
     fn document(next: i64) -> Result<Arc<[u8]>> {
-        let mut c = Connection::open_in_memory()?;
+        let c = Connection::open_in_memory()?;
         c.execute_batch(
             "CREATE TABLE Canvas(CanvasWidth, CanvasHeight, CanvasRootFolder, CanvasResolution);
              INSERT INTO Canvas VALUES(4, 3, 1, 300);
@@ -698,7 +693,7 @@ mod tests {
              INSERT INTO Layer VALUES(3,'ink',1,0,1,256,0,0,0,0,0,0);",
         )?;
         c.execute("UPDATE Layer SET LayerNextIndex=?1 WHERE MainId=3", [next])?;
-        let db = c.serialize(MAIN_DB)?;
+        let db = c.snapshot()?;
         let mut out = b"CSFCHUNK".to_vec();
         out.extend_from_slice(&(db.len() as u64 + 56).to_be_bytes());
         out.extend_from_slice(&24u64.to_be_bytes());

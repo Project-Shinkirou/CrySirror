@@ -15,6 +15,8 @@ use serde_json::json;
 pub type Rt = Runtime<KrkrHost>;
 #[path = "font_class.rs"]
 mod font_class;
+#[path = "core_native.rs"]
+mod core_native;
 #[path = "native_extra.rs"]
 pub(crate) mod native_extra;
 
@@ -410,7 +412,7 @@ fn script_storage_context(args:&[Variant])->Result<(String,Option<ObjectHandle>)
 }
 fn exec_storage_with_context(rt:&mut Rt,name:&str,mode:&str,context:Option<ObjectHandle>,eval_result:Option<bool>)->Result<Variant> {
     if let Some(value)=storage_non_text(rt,name,mode,context)? {return Ok(value);}
-    let source=rt.read_storage_text(name,mode)?;
+    let source=core_native::source(rt,name,mode)?;
     if let Some(need_result) = eval_result {
         if source.trim().is_empty() { return Ok(Variant::Void); }
         return run_source(rt,name,&eval_source(&source,need_result),context);
@@ -422,6 +424,7 @@ fn exec_storage_with_context(rt:&mut Rt,name:&str,mode:&str,context:Option<Objec
 
 fn install_system(rt: &mut Rt) {
     let h = static_object(rt, "System");
+    core_native::system(rt,h);
     // SystemIntf.cpp's native defaults are NULL, not no-op functions.
     for member in ["onActivate","onDeactivate","exceptionHandler"] {
         rt.set_object_member(h,member,Variant::Null);
@@ -491,7 +494,6 @@ fn install_system(rt: &mut Rt) {
                 Ok(Variant::Void)
             }),
             // Cache and compaction requests are hints with no observable result.
-            ("touchImages", |_, _, _| Ok(Variant::Void)),
             ("doCompact", |_, _, _| Ok(Variant::Void)),
             ("toActualColor", |_, _, a| {
                 Ok(Variant::Integer(int(&a, 0, 0)?))
@@ -723,25 +725,7 @@ pub(crate) fn compact_continuous_handlers(rt: &mut Rt) {
 
 fn install_debug(rt: &mut Rt) {
     let h = static_object(rt, "Debug");
-    let message: Native = |rt, _, a| {
-        let parts = a
-            .iter()
-            .map(Variant::to_tjs_string)
-            .collect::<Result<Vec<_>>>()?;
-        rt.host_mut().push_log(parts.join(" "));
-        Ok(Variant::Void)
-    };
-    methods(
-        rt,
-        h,
-        &[
-            ("message", message),
-            ("notice", message),
-            ("logAsError", |_, _, _| Ok(Variant::Void)),
-        ],
-    );
-    // Log-to-file is a developer diagnostic; the engine log already records messages.
-    methods(rt, h, &[("startLogToFile", |_, _, _| Ok(Variant::Void))]);
+    core_native::debug(rt,h);
     let console = rt.alloc_ordinary_object();
     rt.set_object_member(console, "visible", Variant::Integer(0));
     rt.set_object_member(h, "console", Variant::Object(console));
@@ -881,6 +865,7 @@ fn install_storages(rt: &mut Rt) {
 
 fn install_scripts(rt: &mut Rt) {
     let h = static_object(rt, "Scripts");
+    core_native::scripts(rt,h);
     methods(
         rt,
         h,
@@ -905,10 +890,8 @@ fn install_scripts(rt: &mut Rt) {
                     .collect();
                 Ok(Variant::Object(rt.alloc_array_object(names)))
             }),
-            // Diagnostic text only: the vendored VM exposes no script call
-            // stack to natives, so the trace is empty (documented divergence).
-            ("getTraceString", |_, _, _| {
-                Ok(Variant::String(String::new()))
+            ("getTraceString", |rt, _, args| {
+                Ok(Variant::String(rt.script_trace(int(&args,0,0)?.max(0) as usize)))
             }),
             // Binary data packs (`.pbd`): KBAD100 / TJS ns0 structs.
             ("loadDataPack", |rt, _, a| {
@@ -1147,15 +1130,13 @@ pub(crate) fn draw_device_members(rt: &mut Rt, h: ObjectHandle) {
     rt.register_object_native_property(
         h,
         "interface",
-        |_, _| {
-            Err(unsupported(
-                "BasicDrawDevice.interface",
-                "native draw-device pointers (never exposed)",
-            ))
-        },
+        |rt, t| Ok(Variant::Object(this_of(rt, t, "DrawDevice.interface")?)),
         read_only,
     );
-    methods(rt, h, &[("recreate", |_, _, _| Ok(Variant::Void))]);
+    methods(rt, h, &[("recreate", |rt, t, _| {
+        crate::classic_device::repaint(rt, this_of(rt, t, "DrawDevice.recreate")?);
+        Ok(Variant::Void)
+    })]);
 }
 
 fn install_window(rt: &mut Rt) {
@@ -1174,10 +1155,12 @@ fn install_window(rt: &mut Rt) {
             h.0,
             WindowState {
                 output,
-                origin:[0,0],decorated:false,resizable:false,close_pending:false,caption:String::new(),chrome:None,
+                origin:[0,0],decorated:false,resizable:false,close_pending:false,caption:String::new(),chrome:None,overlay:None,
+                placement:crate::window_stack::Placement{maximize_box:true,minimize_box:true,..Default::default()},
                 primary: None,
                 views: Vec::new(),
                 device_zoom: None,
+                viewport: None,
                 inner: [w as i64, height as i64],
                 layer_pos:[0,0],
                 visible: false,
@@ -1201,8 +1184,13 @@ fn install_window(rt: &mut Rt) {
         }
         Ok(Variant::Void)
     });
+    properties(rt,class,&[("layerTreeOwnerInterface",|rt,t|{
+        let h=this_of(rt,t,"Window.layerTreeOwnerInterface")?;
+        window_of(rt,Some(h))?;
+        Ok(Variant::Integer(h.0 as i64 + 1))
+    },read_only)]);
     // Window.BasicDrawDevice: the engine presentation device. It has no
-    // native `interface` pointer; that member fails visibly.
+    // native pointer. The device object is the client-local interface.
     let device = rt.alloc_native_constructor(|rt: &mut Rt, this: Option<ObjectHandle>, _| {
         let h = this
             .map(|h| rt.bound_this(h).unwrap_or(h))
@@ -1251,8 +1239,19 @@ fn install_window(rt: &mut Rt) {
                     "an engine-provided draw device",
                 ));
             }
+            let d = object_arg(&v).ok_or_else(TjsError::invalid_param)?;
+            if object_arg(&rt.object_member(h, "__drawDevice")) == Some(d) { return Ok(()); }
+            let viewport = crate::classic_device::validate(rt, h, d)?;
             crate::gpu_canvas::window::change(rt,h,&v)?;
+            crate::classic_device::bind(rt, h, d, viewport)?;
+            if let Some(old)=object_arg(&rt.object_member(h,"__drawDevice"))
+                && rt.host().irr_devices.contains(&old.0){
+                crate::irrlicht::events::detach(rt,old)?;
+            }
             rt.set_object_member(h, "__drawDevice", v);
+            if rt.host().irr_devices.contains(&d.0){
+                crate::irrlicht::events::attach(rt,d)?;
+            }
             Ok(())
         },
     );
@@ -1595,7 +1594,7 @@ fn install_window(rt: &mut Rt) {
                 if !rt.is_suspended() && rt.host().modal_windows.is_empty() {
                     rt.host_mut().program_close_pending = false;
                     if rt.host().close_decision {
-                        rt.host_mut().exit_requested = true;
+                        finish_output_close(rt,h)?;
                     }
                 }
                 Ok(Variant::Void)
@@ -1615,7 +1614,7 @@ fn install_window(rt: &mut Rt) {
                 if host.closing_by_user {
                     host.closing_by_user = false;
                     if allow {
-                        host.exit_requested = true;
+                        finish_output_close(rt,h)?;
                     }
                 } else {
                     host.close_decision = allow;
@@ -1695,6 +1694,15 @@ fn install_window(rt: &mut Rt) {
             ),
         ],
     );
+}
+
+pub(crate) fn finish_output_close(rt:&mut Rt,h:ObjectHandle)->Result<()> {
+    if rt.host().exit_on_close {
+        rt.host_mut().exit_requested=true;
+    } else {
+        set_window_visible(rt,h,false)?;
+    }
+    Ok(())
 }
 
 fn is_output_window(rt:&Rt,h:ObjectHandle)->bool {
@@ -1943,7 +1951,7 @@ fn install_layer(rt: &mut Rt) {
             }
         };
         let additional = parent.is_none() && rt.host().windows[&window.0].primary.is_some();
-        if additional && !crate::d2d_view::supported(rt, window) {
+        if additional && rt.host().windows[&window.0].viewport.is_none() && !crate::d2d_view::supported(rt, window) {
             return Err(TjsError::runtime("Window already has a primary layer"));
         }
         if rt.host().layers.contains_key(&h.0) {
@@ -1953,7 +1961,9 @@ fn install_layer(rt: &mut Rt) {
             layer_instance_defaults(rt,h,window)?;
         }
         if parent.is_none() {
-            let [w,height]=rt.host().windows[&window.0].inner;
+            crate::classic_device::attach(rt, window, h);
+            let wstate = &rt.host().windows[&window.0];
+            let [w,height]=wstate.viewport.as_ref().map_or(wstate.inner, |v| v.size);
             if additional {
                 crate::d2d_view::attach(rt, window, h);
             } else {
@@ -1969,6 +1979,7 @@ fn install_layer(rt: &mut Rt) {
         }
         Ok(Variant::Void)
     });
+    crate::edit_dialog::blob::layer_buffers(rt,class);
     // krkrz LayerIntf.cpp: the base accessor returns this layer's Font
     // instance. A script can replace its own member using &layer.font; the
     // native bitmap and a base-qualified read still use the owned instance.
@@ -2987,7 +2998,7 @@ fn check_face(rt: &Rt, h: ObjectHandle, member: &str) -> Result<()> {
     Ok(())
 }
 
-fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
+pub(crate) fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
     rt.host_mut().before_image_work()?;
     let h = this_of(rt, t, "Layer.loadImages")?;
     let name = string(&a, 0, "Layer.loadImages")?;
@@ -3087,6 +3098,7 @@ fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> R
                     .map_err(|e| TjsError::runtime(e.to_string()))?,
             ),
         });
+    images.trim_image_cache(rt.host().graphic_cache_limit);
     // Retain the immutable Asset description. Shared effects decode on demand;
     // prepare_hit_image resolves the current positive-alpha hit candidate before
     // consuming their input receipt. Hidden native caches need no second RGBA

@@ -180,6 +180,54 @@ impl TextSystem {
             )
             .collect())
     }
+    fn wrapped_placements(
+        &self,
+        font: &str,
+        size: u16,
+        text: &str,
+        [width, height]: [u32; 2],
+    ) -> Result<Vec<crysirror_core::service::SimpleTextPlacement>> {
+        use crysirror_core::{
+            service::SimpleTextPlacement,
+            state::{Color, Rect},
+        };
+        Self::validate_surface(size, [width, height])?;
+        ensure!(text.len() <= 1024 * 1024, "text exceeds 1 MiB");
+        let text = strip_non_layout_controls(text);
+        let characters = text.chars().filter(|c| !c.is_control());
+        if let Some(face) = self.precomputed_face(font)? {
+            let glyphs = face.layout(&TextRun {
+                font: font.into(),
+                size_px: size,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                text: text.to_string(),
+                color: Color([255; 4]),
+                layout_profile: SIMPLE_TEXT_LAYOUT.into(),
+            })?;
+            return Ok(characters
+                .zip(glyphs)
+                .map(|(character, g)| SimpleTextPlacement {
+                    character,
+                    baseline: [g.x_26_6 as f32 / 64., g.y_26_6 as f32 / 64.],
+                })
+                .collect());
+        }
+        // Keep the same fractional kerning and baselines as the simple
+        // rasterizer. Rounding to 26.6 here would change glyph cache phases.
+        let glyphs = self.position_glyphs(font, size, &text, true, [width, height])?;
+        Ok(characters
+            .zip(glyphs)
+            .map(|(character, g)| SimpleTextPlacement {
+                character,
+                baseline: [g.position.x, g.position.y],
+            })
+            .collect())
+    }
     /// Metrics from the same engine font resource used by retained glyph runs.
     pub fn metrics(
         &self,
@@ -397,6 +445,10 @@ impl TextSystem {
             size.is_finite() && (0.5..=2048.).contains(&size),
             "glyph size"
         );
+        if let Some(face) = self.precomputed_face(alias)? {
+            face.check_size(size)?;
+            return Ok(face.glyph(id)?.advance.map(f32::from));
+        }
         let (bytes, index) = self.font_source(alias)?;
         let face = Face::parse(&bytes, index).context("glyph metrics face")?;
         let glyph = GlyphId(u16::try_from(id)?);
@@ -775,6 +827,16 @@ impl TextSystem {
 
 }
 impl crysirror_core::service::TextMeasurement for TextSystem {
+    fn position_wrapped(
+        &self,
+        font: &str,
+        size: u16,
+        text: &str,
+        bounds: [u32; 2],
+    ) -> crysirror_core::Result<Vec<crysirror_core::service::SimpleTextPlacement>> {
+        self.wrapped_placements(font, size, text, bounds)
+            .map_err(|e| crysirror_core::Error::Io(e.to_string()))
+    }
     fn ink_bounds_simple(&self,font:&str,size:f32,text:&str,bold:bool,underline:bool,strikeout:bool)->crysirror_core::Result<[i32;4]>{
         TextSystem::ink_bounds_simple(self,font,size,text,bold,underline,strikeout).map_err(|e|crysirror_core::Error::Io(e.to_string()))
     }
@@ -1040,3 +1102,4 @@ pub mod byte_groups;
 
 pub mod bitmap_raster;
 pub mod line_viewport;
+pub mod page_history;

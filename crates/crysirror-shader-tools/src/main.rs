@@ -11,6 +11,7 @@ mod cook_vita;
 mod psv;
 
 fn main()->Result<()> {
+ if std::env::args().nth(1).as_deref()==Some("psv-canvas") {return canvas::vita_catalog(std::env::args().skip(2).collect());}
  if std::env::args().nth(1).as_deref()==Some("canvas-glsl") {return canvas::capture(std::env::args().skip(2).collect());}
  if std::env::args().nth(1).as_deref()==Some("cook-switch") {return cook::run(std::env::args().skip(2).collect());}
  if std::env::args().nth(1).as_deref()==Some("cook-vita") {return cook_vita::run(std::env::args().skip(2).collect());}
@@ -61,8 +62,7 @@ fn main()->Result<()> {
  let manifest=json!({"target":target,"source_files":crysirror_shaders::wgsl::FILES.iter().map(|(n,s)|json!({"name":n,"blake3":blake3::hash(s.as_bytes()).to_hex().to_string()})).collect::<Vec<_>>(),"entries":entries,"errors":errors,"native_compiled":false,"device_execution":false});
  std::fs::write(out.join("manifest.json"),serde_json::to_vec_pretty(&manifest)?)?;
  if target=="psv" {
-  let programs=manifest["entries"].as_array().unwrap().iter().filter_map(|e|e["file"].as_str()).filter(|f|f.ends_with(".cg")).collect::<Vec<_>>().join("\n");
-  std::fs::write(out.join("programs.txt"),format!("{programs}\n"))?;
+  canvas::write_programs(&out, &manifest)?;
  }
  println!("{} entries, {} failures",manifest["entries"].as_array().unwrap().len(),manifest["errors"].as_array().unwrap().len());
  for error in manifest["errors"].as_array().unwrap() {eprintln!("{}",error.as_str().unwrap());}

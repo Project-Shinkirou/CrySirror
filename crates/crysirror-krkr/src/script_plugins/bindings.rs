@@ -12,6 +12,13 @@ pub(super) fn dispatch(ticket: u32, args_in: Vec<Value>) -> anyhow::Result<Argum
     OWNER.with(|rt| {
         let old = std::mem::replace(&mut rt.host_mut().can_suspend, false);
         let result = (|| -> Result<Argument<'static>> {
+            if ticket == 0
+                || ticket & sq_classes::CONSTRUCTOR != 0
+                || rt.host().scripts.sq_classes.contains_key(&ticket)
+                || !rt.host().scripts.sq_exports.contains_key(&ticket)
+            {
+                return sq_classes::dispatch(rt, ticket, args_in);
+            }
             let f = rt
                 .host()
                 .scripts
@@ -44,6 +51,9 @@ pub(super) fn enter<T>(
     let result = OWNER.set(rt, || f(&mut vm));
     let state = &mut rt.host_mut().scripts;
     state.sq_busy = false;
+    for ticket in state.released_receivers.drain(..) {
+        vm.release_receiver(ticket);
+    }
     for id in state.retired.drain(..) {
         let _ = vm.cancel(id);
     }
@@ -51,7 +61,12 @@ pub(super) fn enter<T>(
     result
 }
 
-fn argument(rt: &mut Rt, v: &V, depth: u32, left: &mut usize) -> Result<Argument<'static>> {
+pub(super) fn argument(
+    rt: &mut Rt,
+    v: &V,
+    depth: u32,
+    left: &mut usize,
+) -> Result<Argument<'static>> {
     if depth >= 16 || *left == 0 {
         return Err(err("Squirrel argument size or nesting limit"));
     }
@@ -61,6 +76,9 @@ fn argument(rt: &mut Rt, v: &V, depth: u32, left: &mut usize) -> Result<Argument
             args(rt, std::slice::from_ref(v))?.remove(0),
         ));
     };
+    if let Some(&ticket) = rt.host().scripts.sq_receivers.get(&h.0) {
+        return Ok(Argument::Receiver(ticket));
+    }
     if rt.object_is_callable(h) {
         let state = &mut rt.host_mut().scripts;
         let slot = if let Some(id) = state.sq_functions.get(&h.0) {
@@ -163,21 +181,9 @@ pub(super) fn install(rt: &mut Rt, scripts: H) {
                 .sq
                 .as_mut()
                 .ok_or_else(|| err("recursive compileSQ"))?
-                .bytecode(&src, big_endian)
+                .bytecode_224(&src, big_endian)
                 .map_err(err)?;
-            let cache = &rt.host().scripts.compiled;
-            let used: usize = cache
-                .iter()
-                .filter(|(key, _)| **key != dest)
-                .map(|(key, (code, source))| key.len() + code.len() + source.len())
-                .sum();
-            if (!cache.contains_key(&dest) && cache.len() >= 1024)
-                || used + dest.len() + src.len() + bytes.len() > 16 * 1024 * 1024
-            {
-                return Err(err("Squirrel compiled storage budget"));
-            }
             crate::binary_stream::commit(rt, &dest, &bytes)?;
-            rt.host_mut().scripts.compiled.insert(dest, (bytes, src));
             Ok(V::Void)
         });
     }

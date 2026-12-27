@@ -16,6 +16,8 @@ use std::{
 };
 
 mod events;
+mod geometry;
+pub use geometry::{measure_pose, point_bounds, point_in_quad};
 mod outline;
 pub use events::MotionEvent;
 
@@ -61,7 +63,40 @@ impl MotionModel {
         ensure!(plain.len() <= MAX_BYTES, "normalized motion exceeds limit");
         let mut budget = 2_000_000usize;
         check_tree(&psb.root, 0, &mut budget)?;
-        let events=Arc::new(events::Events::index(&psb.root)?);
+        // Motion texture and mesh references share a flat index space.
+        // Rebase v4 extra references before indexing or compacting either pool.
+        fn rebase(v: &mut PsbValue, base: u32, count: usize) -> Result<()> {
+            match v {
+                PsbValue::ExtraResource(n) => {
+                    ensure!((*n as usize) < count, "invalid motion extra resource");
+                    *v = PsbValue::Resource(
+                        base.checked_add(*n).context("motion resource overflow")?,
+                    );
+                }
+                PsbValue::Resource(n) => ensure!(*n < base, "invalid motion resource"),
+                PsbValue::List(items) => {
+                    for child in items {
+                        rebase(child, base, count)?;
+                    }
+                }
+                PsbValue::Object(items) => {
+                    for (_, child) in items {
+                        rebase(child, base, count)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        if psb.version >= 4 {
+            rebase(
+                &mut psb.root,
+                psb.resources.len().try_into()?,
+                psb.extra_resources.len(),
+            )?;
+            psb.resources.append(&mut psb.extra_resources);
+        }
+        let events = Arc::new(events::Events::index(&psb.root)?);
         let (textures, consumed) = texture_resources(&psb, &plain)?;
         let plain = retain_resources(&mut psb, plain, &consumed)?;
         normalize(&mut psb.root)?;
@@ -160,7 +195,19 @@ impl MotionModel {
         opacity: f32,
         previous: Option<&EmoteStaticScene>,
     ) -> Result<(PuppetFrame, EmoteStaticScene)> {
-        self.step_colored(object, animation, tick, variables, affine, size, opacity, previous, [128; 3], &BTreeMap::new())
+        self.step_colored(
+            object,
+            animation,
+            tick,
+            variables,
+            affine,
+            size,
+            opacity,
+            previous,
+            [128; 3],
+            &BTreeMap::new(),
+            None,
+        )
     }
     /// Resolve a read-only layer query before the first published step.
     /// Does not build a puppet frame or advance any live controller.
@@ -193,6 +240,7 @@ impl MotionModel {
         previous: Option<&EmoteStaticScene>,
         rgb: [u8; 3],
         edits: &BTreeMap<String, eluna::emote::EmoteLayerEdit>,
+        history: Option<&MotionHistory>,
     ) -> Result<(PuppetFrame, EmoteStaticScene)> {
         self.timing(object, animation)?;
         ensure!(
@@ -220,6 +268,7 @@ impl MotionModel {
             .map(|s| (s.draw_frame_info.native_draw_key.as_slice(), &s.draw_frame_info))
             .collect();
         let mut parts = Vec::new();
+        let mut uses_history = false;
         let mut vertices_left = MAX_VERTICES;
         let mut masks = Vec::new();
         let mut keys = HashMap::new();
@@ -233,9 +282,8 @@ impl MotionModel {
             }
         }
         for sprite in scene.sprites.iter().filter(|s| s.visible && s.opacity > 0.) {
-            if sprite.feedback_history {
-                // Reproject one previously published model pose. A feedback
-                // pass never recursively samples its own historical geometry.
+            if sprite.feedback_history && history.is_none() {
+                // Stateless callers that supply only a pose can still seed a trail.
                 let Some(old) = previous.filter(|old| old.base_object == scene.base_object) else {
                     continue;
                 };
@@ -273,10 +321,11 @@ impl MotionModel {
                         );
                     }
                     let mut part = super::sprite_part(prior, slot)?;
-                    part.visible = !matches!(
-                        prior.draw_frame_info.pass,
-                        EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
-                    );
+                    part.visible = prior.blend_mode & 15 != 6
+                        && !matches!(
+                            prior.draw_frame_info.pass,
+                            EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
+                        );
                     part.id = format!("feedback/{prefix}/{}", part.id);
                     if let Some(clip) = prior.draw_frame_info.clip_rect {
                         crysirror_puppet::clip_part_rect(&mut part, clip)?;
@@ -327,17 +376,14 @@ impl MotionModel {
                 }
                 continue;
             }
-            ensure!(
-                matches!(
-                    sprite.blend_mode & 0xFF0F,
-                    0..=5 | 0x102 | 0x103 | 0x105 | 0x108 | 0x10c
-                ),
-                "unsupported motion blend {}",
-                sprite.blend_mode
-            );
-            let slot = *slots
-                .get(&sprite.texture_resource_index)
-                .context("motion texture missing")?;
+            let slot = if sprite.feedback_history {
+                uses_history = true;
+                self.textures.len() as u32
+            } else {
+                *slots
+                    .get(&sprite.texture_resource_index)
+                    .context("motion texture missing")?
+            };
             if let Some(mesh) = sprite.mesh {
                 ensure!(
                     (u64::from(mesh.division_x) + 1) * (u64::from(mesh.division_y) + 1)
@@ -349,13 +395,19 @@ impl MotionModel {
             masks.push((groups,empty_inside));
             keys.insert(sprite.draw_frame_info.native_draw_key.clone(), parts.len());
             let mut part = super::sprite_part(sprite, slot)?;
+            if sprite.feedback_history {
+                history
+                    .context("missing motion history")?
+                    .project(sprite, &mut part)?;
+            }
             if let Some(rect) = sprite.draw_frame_info.clip_rect {
                 crysirror_puppet::clip_part_rect(&mut part, rect)?;
             }
-            part.visible = !matches!(
-                sprite.draw_frame_info.pass,
-                EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
-            );
+            part.visible = sprite.blend_mode & 15 != 6
+                && !matches!(
+                    sprite.draw_frame_info.pass,
+                    EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
+                );
             if std::env::var_os("CRYSIRROR_MOTION_TRACE_PARTS").is_some() {
                 let xs = part.positions.iter().map(|p| p[0]);
                 let ys = part.positions.iter().map(|p| p[1]);
@@ -409,6 +461,7 @@ impl MotionModel {
                 .textures
                 .iter()
                 .map(|t| format!("motion-texture-{}", t.resource))
+                .chain(uses_history.then(|| "motion-feedback".to_owned()))
                 .collect(),
         };
         Ok((frame.into_canvas(size, affine)?.with_mask_stacks(stacks)?, scene))
@@ -782,7 +835,8 @@ pub fn decode_pixels_into(
     } else {
         out
     };
-    match compression {
+    match compression.filter(|v| !v.eq_ignore_ascii_case("raw") && !v.eq_ignore_ascii_case("none"))
+    {
         Some(codec) if encoded_texture(Some(codec)) => {
             ensure!(
                 palette.is_none()
@@ -842,8 +896,9 @@ pub fn decode_pixels_into(
     }
     if let Some(palette) = palette {
         ensure!(
-            palette.len() >= 1024,
-            "motion palette is shorter than 256 ARGB entries"
+            palette.len().is_multiple_of(4)
+                && indices.iter().all(|n| usize::from(*n) < palette.len() / 4),
+            "motion pixel references an absent palette entry"
         );
         for (index, rgba) in indices.iter().zip(out.chunks_exact_mut(4)) {
             let p = &palette[*index as usize * 4..*index as usize * 4 + 4];
@@ -960,10 +1015,45 @@ pub struct MotionSample {
     /// coverage. The stencil mode cuts coverage at 0.5.
     pub coverage_masks: bool,
 }
+/// One target's completed colour buffer, shared without retaining ancestors.
+#[derive(Clone)]
+pub struct MotionHistory {
+    pub texture: crysirror_puppet::cpu_snapshot::SnapshotTexture,
+    affine: [f32; 6],
+}
+impl MotionHistory {
+    fn project(
+        &self,
+        sprite: &eluna::EmoteStaticSprite,
+        part: &mut crysirror_puppet::FramePart,
+    ) -> Result<()> {
+        // Clip in the old canvas. Carry the destination vertices as temporary
+        // interpolants, so rotation, reflection and partial bounds work without
+        // an inverse matrix (the previous pose may even have zero scale).
+        let [a, b, c, d, x, y] = self.affine;
+        let [w, h] = self.texture.size.map(|n| n as f32);
+        for (point, uv) in part.positions.iter_mut().zip(&mut part.uvs) {
+            let u = sprite.left() + uv[0] * sprite.width;
+            let v = sprite.top() + uv[1] * sprite.height;
+            *uv = *point;
+            *point = [a * u + c * v + x, b * u + d * v + y];
+        }
+        crysirror_puppet::clip_part_rect(part, [0., 0., w, h])?;
+        for (point, uv) in part.positions.iter_mut().zip(&mut part.uvs) {
+            std::mem::swap(point, uv);
+            uv[0] /= w;
+            uv[1] /= h;
+        }
+        part.id.insert_str(0, "feedback/");
+        Ok(())
+    }
+}
+
 /// A sampled frame and the step state that continues it.
 pub struct MotionStep {
     pub frame: PuppetFrame,
     pub scene: Arc<EmoteStaticScene>,
+    pub history: Option<MotionHistory>,
 }
 impl MotionWorkers {
     pub fn new() -> Result<Self> {
@@ -978,29 +1068,96 @@ impl MotionWorkers {
         })
     }
     pub fn sample(&self, sample: MotionSample) -> Result<MotionJob<MotionStep>> {
-        self.0.spawn(move |cancel| {
-            cancel.check()?;
-            let (frame, scene) = sample.model.step_colored(
-                &sample.object,
-                &sample.animation,
-                sample.tick,
-                &sample.variables,
-                sample.affine,
-                sample.size,
-                sample.opacity,
-                sample.previous.as_deref(),
-                sample.rgb,
-                &sample.edits,
-            )?;
-            let mut frame = frame;
-            if frame.layers.is_empty(){frame.coverage_masks=sample.coverage_masks;}
-            else{let textures=frame.textures.clone();frame.bind_layers(&textures,sample.coverage_masks);}
-            frame.validate()?;
-            if let Some((radius, rgb)) = sample.outline {
-                outline::apply(&mut frame, radius, rgb)?;
+        self.sample_with_history(sample, None)
+    }
+    /// Use the last completed capture for this playback and target only.
+    pub fn sample_with_history(
+        &self,
+        sample: MotionSample,
+        history: Option<MotionHistory>,
+    ) -> Result<MotionJob<MotionStep>> {
+        self.0
+            .spawn(move |cancel| Self::evaluate(sample, history, false, &|| cancel.check()))
+    }
+    /// Produce a CPU-readable canvas for a synchronous script capture. No
+    /// renderer resources or window handles cross the worker boundary.
+    pub fn capture(
+        &self,
+        sample: MotionSample,
+        history: Option<MotionHistory>,
+    ) -> Result<MotionHistory> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let step = self
+            .0
+            .spawn(move |cancel| Self::evaluate(sample, history, true, &|| cancel.check()))?
+            .wait()?;
+        #[cfg(target_arch = "wasm32")]
+        let step = Self::evaluate(sample, history, true, &|| Ok(()))?;
+        step.history.context("missing motion canvas")
+    }
+    fn evaluate(
+        sample: MotionSample,
+        history: Option<MotionHistory>,
+        capture: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<MotionStep> {
+        check()?;
+        let (frame, scene) = sample.model.step_colored(
+            &sample.object,
+            &sample.animation,
+            sample.tick,
+            &sample.variables,
+            sample.affine,
+            sample.size,
+            sample.opacity,
+            sample.previous.as_deref(),
+            sample.rgb,
+            &sample.edits,
+            history.as_ref(),
+        )?;
+        let mut frame = frame;
+        if frame.layers.is_empty() {
+            frame.coverage_masks = sample.coverage_masks;
+        } else {
+            let textures = frame.textures.clone();
+            frame.bind_layers(&textures, sample.coverage_masks);
+        }
+        frame.validate()?;
+        if let Some((radius, rgb)) = sample.outline {
+            outline::apply(&mut frame, radius, rgb)?;
+        }
+        check()?;
+        let history = if capture || scene.sprites.iter().any(|s| s.feedback_history) {
+            use crysirror_puppet::cpu_snapshot::{MeshSnapshot, SnapshotTexture};
+            let mut textures: Vec<_> = sample
+                .model
+                .textures()
+                .iter()
+                .map(|t| SnapshotTexture {
+                    size: [t.width, t.height],
+                    rgba: t.rgba.clone(),
+                })
+                .collect();
+            if frame.textures.len() > textures.len() {
+                textures.push(history.context("missing previous motion capture")?.texture);
             }
-            cancel.check()?;
-            Ok(MotionStep { frame, scene: Arc::new(scene) })
+            let size = sample.size.map(|v| v.ceil() as u32);
+            let image = MeshSnapshot::new(frame.clone(), textures)?.render(size, check)?;
+            Some(MotionHistory {
+                texture: SnapshotTexture {
+                    size,
+                    rgba: image.rgba.into(),
+                },
+                affine: sample.affine,
+            })
+        } else {
+            None
+        };
+        check()?;
+        Ok(MotionStep {
+            frame,
+            scene: Arc::new(scene),
+            history,
         })
     }
 }

@@ -273,6 +273,16 @@ Use a private copy of the renderer capture. Run
 built-ins, the composite transition module and any script pairs. Each directory
 contains matching `NAME.vert` and `NAME.frag` files (optional `.glsl` suffix).
 Use the actual strings passed to ShaderProgram after script substitutions.
+For generated numeric variants, name the pair `NAME.dynamic.vert` and
+`NAME.dynamic.frag`. This cooks a template with up to 64 floating-point
+literals in function bodies packed into private vec4 uniforms, in vertex
+then fragment order. For example, `vec4(0.25,0.0,0.0,1.0)` can change to
+`vec4(1.0,0.0,0.0,1.0)` at runtime. Signs are unary operators. Integer
+literals, directives, global constants and shader structure stay fixed.
+The translated template must still be valid GLSL after substitution.
+Reserve the prefix `crs_canvas_literal_` for generated bindings. The host
+tries the exact pair first and then a matching template. To include both,
+also provide a regular pair under a different name.
 The tool lowers the pair together, with Canvas top-left coordinates and the
 target Naga frontend. The host looks up each resulting WGSL module by its exact
 bytes. Keep script-derived captures, compiler input and outputs private.
@@ -281,7 +291,11 @@ bytes. Keep script-derived captures, compiler input and outputs private.
   The Switch Makefile includes built-ins automatically. Pass an absolute
   `SWITCH_CANVAS_DIR` for local pairs. This uses a separate capture, RomFS
   and NRO, with the same CI exclusion as `SWITCH_PROGRAM_DIR`.
-* Vita uses `psv OUT --canvas [GLSL_DIR ...]` with the same inputs. Compile the
+* For a local Vita build use `psv-canvas OUT [GLSL_DIR ...]` with a fresh
+  output directory. This verifies the Cg inputs of the embedded Vita catalog
+  against its manifest and replaces the Canvas set. It retains the pinned
+  non-Canvas routes. Use `psv OUT --canvas [GLSL_DIR ...]` when regenerating
+  the entire renderer catalog from current WGSL. Compile the
   exported Cg through the existing GXP workflow, import with `import-psv`,
   rebuild the tools with that local catalog and run `cook-vita` on the
   augmented capture. The player embeds the resulting GXP catalog and index.

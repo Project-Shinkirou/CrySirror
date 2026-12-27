@@ -250,6 +250,13 @@ impl Session {
             _ => false,
         }
     }
+    /// Physical Vita controls in shared button order and raw LX, LY, RX, RY order.
+    #[cfg(target_os = "vita")]
+    pub fn vita_input(&mut self, input: Option<(u64, [u8; 4])>) {
+        if let Self::Adopted(player, _) = self {
+            player.vita_input(input);
+        }
+    }
     pub fn touch(&mut self, phase: i32, x: f64, y: f64) {
         match self {
             Self::Launcher(l) => l.adopted.touch(phase, x, y),

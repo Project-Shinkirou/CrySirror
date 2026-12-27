@@ -36,6 +36,30 @@ Invalid changes roll back; save/restore preserves logical data. Python/MCP
 validation and declared asset inventory include material textures. Actual
 compilation, CPU/GPU results and remaining limits: [ADR 0015](adr/0015-engine-materials-transparency.md).
 
+## Colored text spans
+
+Rust adapters can pass a client-scoped text measurement snapshot to
+`Paint::wrapped_spans`. It calls `TextMeasurement::position_wrapped` once
+for the combined string. The CPU layout uses the same simple horizontal
+wrapping, tabs, kerning and line breaks as ordinary text with the same
+face and pixel bounds. The result is a clipped `GlyphRun` with per-glyph
+RGBA colors. The snapshot can run on a worker without a renderer. The
+owner retains the font through presentation and submits the layer.
+
+`Paint::wrapped_spans_with_pitch` accepts a positive baseline pitch in
+pixels for a face with uniform rows. It keeps the measured ascent,
+horizontal positions, wrapping and blank rows, and rejects nonuniform
+baselines or a row starting outside the supplied height. The result
+uses the existing clipped glyph run on every host.
+
+`GlyphFade` samples a static, plain-color positioned run at an integer
+time supplied by the caller. It preserves the visible prefix, skips
+caller-selected zero-duration scalars and rounds each baseline's
+duration to a whole number of caller-defined time quanta. A sample
+returns the visible glyphs with the leading cell's alpha scaled by
+its progress. On completion the owner presents the full paint. This
+Rust helper has no independent timer or serialized layer state.
+
 ## Data and execution
 
 A Rust host holding a rooted managed delegate can invoke it synchronously
@@ -48,6 +72,18 @@ Native adapters can set live channel gains and retained media gains together
 through `HostServices::set_playback_gains`. The runtime validates each
 client-owned media slot and all gains before applying the mixer update. Missing
 audio channels stay empty, and transport fades and media clocks keep running.
+For a single playback clock with different levels per segment, the Rust
+playlist program accepts `AudioPlaylistNode::ClipWithGain { index, gain }`.
+The linear factor ranges from zero to one. It multiplies decode gain
+without changing duration, seek offsets or repeat boundaries. An ordinary
+`Clip(index)` retains unity gain. For example, LUCA history can combine
+several speakers on one page and apply the live dialogue bus only once.
+
+This workspace Rust enum extension requires exhaustive matches to handle
+the new leaf like `Clip` for indexing, reachability and remapping, including
+System-NNN MML. It uses the existing PlayPlaylist service and worker on
+all hosts. No JS, project, save or native ABI version changes are needed.
+
 Native adapters can also prepare a detached batch of playable audio sources
 and commit it with `HostServices::replace_audio_channels`. The runtime checks
 that each recipe fits the requested client channel set, settles the selected
@@ -61,6 +97,14 @@ duration. A meter measures available source PCM, so pauses and starvation
 hold its window. Reads use the oldest slot in the fixed history, with zeroes
 before that slot fills. Meter history belongs to the live voice and publishes
 with the completed mixer frame.
+
+`HostServices::audio_fade_in_frames` observes the remaining initial or
+resume fade in output frames. LUCA fade waits and System 3.5 music status
+need the actual envelope because starvation can advance transport without
+advancing the fade. The optional Rust method returns `None` for an absent
+voice or a host without this observation. The runtime publishes it with
+the same mixer snapshot as `audio_info`. Existing playback records,
+gain and stop counters, JS commands and save formats are unchanged.
 
 The opt-in PCM16 fader quantizes own gain and transport attenuation before
 applying a wrapping secondary gain and independent stereo coefficients.

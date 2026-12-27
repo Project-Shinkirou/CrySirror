@@ -203,7 +203,9 @@ fn get(rt: &mut Rt, t: Option<ObjectHandle>, field: &str) -> Result<Variant> {
         "macros" => Variant::Object(macro_table(rt, h)?),
         "macroParams" | "mp" => {
             if p.is_ext_kag() {
-                if !p.macro_arguments_active() {
+                // Caller reload clears the token buffer before onScenarioLoaded.
+                // Suspended callers still own their live argument dictionaries.
+                if !p.macro_arguments_active() && p.macro_argument_depth() == 0 {
                     if p.is_ex() {
                         return Ok(Variant::Null);
                     }

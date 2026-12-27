@@ -300,7 +300,13 @@ impl KrkrVm {
             match action.clone() {
                 Action::Hook { msg, w, l, count } => {
                     let rt = self.rt.as_mut().unwrap();
-                    if crate::plugin_ports::window_ex::dispatch_message(rt, delivery.window, msg, w, l)? {
+                    if let Some((event,button)) = crate::classic_plugins::tray_pointer(rt, delivery.window, msg, x, y) {
+                        delivery.actions.drain(..count);
+                        let shift = delivery.flags & 5 | (i64::from(delivery.frame.buttons_down & buttons::ALT != 0) << 1);
+                        delivery.call(delivery.window, event, [x,y,button,shift].map(Variant::Integer).to_vec());
+                    } else if crate::irrlicht::events::route(rt, delivery.window, msg, w, [x, y], delivery.flags)?
+                        || crate::plugin_ports::window_ex::dispatch_message(rt, delivery.window, msg, w, l)?
+                    {
                         delivery.actions.drain(..count);
                         if matches!(msg, 0x202 | 0x205)
                             && delivery.frame.buttons_down & (buttons::MOUSE_LEFT | buttons::MOUSE_RIGHT) == 0
@@ -559,7 +565,9 @@ impl KrkrVm {
         });
         while let Some(&(id, lx, ly)) = candidates.front() {
             let rt = self.rt.as_mut().unwrap();
-            if !rt.object_valid(ObjectHandle(id)) {
+            if !rt.object_valid(ObjectHandle(id))
+                || rt.object_member(ObjectHandle(id), "__irrOutputLayer").is_truthy()
+            {
                 candidates.pop_front();
                 continue;
             }

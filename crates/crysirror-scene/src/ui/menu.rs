@@ -31,6 +31,32 @@ pub enum MenuBitmap {
     Pixels(Vec<[u8; 4]>),
 }
 impl MenuBitmap {
+    pub(super) fn draw(&self, out: &mut Vec<Primitive>, owner:u32, id:u32,
+        rect:[f32;4], clip:[f32;4], order:[i32;2]) {
+        match self {
+            MenuBitmap::Asset(asset)=>out.push(rectangle(owner,id,199,rect,
+                Paint::Image{asset:asset.clone(),tint:[255;4]},Some(clip),order)),
+            MenuBitmap::Pixels(data)=>{
+                let dx=rect[2]/MenuBitmap::SIDE as f32;
+                let dy=rect[3]/MenuBitmap::SIDE as f32;
+                for (y,row) in data.chunks_exact(MenuBitmap::SIDE).enumerate(){
+                    let mut x=0;
+                    while x<row.len(){
+                        let color=row[x];
+                        let n=row[x..].iter().take_while(|&&c|c==color).count();
+                        if color[3]!=0 {
+                            let sub=(y*MenuBitmap::SIDE+x) as u8;
+                            out.push(rectangle(owner,id,sub,
+                                [rect[0]+x as f32*dx,rect[1]+y as f32*dy,n as f32*dx,dy],
+                                Paint::Solid{color},Some(clip),order));
+                        }
+                        x+=n;
+                    }
+                }
+            }
+        }
+    }
+
     pub const SIDE: usize = 14;
     pub fn sample(
         size: [u32; 2],
@@ -421,10 +447,13 @@ impl MenuSystem {
         }
         Ok(())
     }
-    pub fn reset_input(&mut self) {
+    pub(super) fn cancel_press(&mut self) {
         self.pressed = None;
-        self.focus = None;
         self.down = false;
+    }
+    pub fn reset_input(&mut self) {
+        self.cancel_press();
+        self.focus = None;
         for bars in self.clients.values_mut() {
             for menu in bars.values_mut() {
                 menu.open.clear();
@@ -780,27 +809,7 @@ impl MenuSystem {
             let bitmap=MenuItemSpec::find(&spec.items,c.item).and_then(|i|i.bitmap.as_ref());
             if let Some(icon)=bitmap {
                 let side=rect[3].min(rect[2]);
-                match icon {
-                    MenuBitmap::Asset(asset)=>out.push(rectangle(c.owner,id,199,[rect[0],rect[1],side,side],
-                        Paint::Image{asset:asset.clone(),tint:[255;4]},Some(c.rect),order)),
-                    MenuBitmap::Pixels(data)=>{
-                        let unit=side/MenuBitmap::SIDE as f32;
-                        for (y,row) in data.chunks_exact(MenuBitmap::SIDE).enumerate(){
-                            let mut x=0;
-                            while x<row.len(){
-                                let color=row[x];
-                                let n=row[x..].iter().take_while(|&&c|c==color).count();
-                                if color[3]!=0 {
-                                    let sub=(y*MenuBitmap::SIDE+x) as u8;
-                                    out.push(rectangle(c.owner,id,sub,
-                                        [rect[0]+x as f32*unit,rect[1]+y as f32*unit,n as f32*unit,unit],
-                                        Paint::Solid{color},Some(c.rect),order));
-                                }
-                                x+=n;
-                            }
-                        }
-                    }
-                }
+                icon.draw(&mut out,c.owner,id,[rect[0],rect[1],side,side],c.rect,order);
                 rect[0]+=side+4.;
                 rect[2]=(rect[2]-side-4.).max(1.);
             }

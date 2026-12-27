@@ -10,6 +10,7 @@ use crate::vm::{JumpTable, SuspendedCallStack, Vm};
 
 pub(crate) mod builtins;
 mod date_api;
+mod native_dispatch;
 mod gc;
 pub mod object;
 pub(crate) mod symbol_table;
@@ -353,6 +354,8 @@ pub struct Runtime<H: TjsHost = NoHost> {
     /// it as objthis to static native members such as scriptsEx functions).
     pub(crate) native_caller_this: Option<ObjectHandle>,
     pub(crate) native_real_outputs: Option<(usize, Vec<f64>)>,
+    pub(crate) trace_sites: Vec<(usize, ObjectHandle, usize)>,
+    messages: BTreeMap<String,String>,
     native_result_needed: bool,
     pub(crate) suspended_call: Option<SuspendedCallStack>,
     pub(crate) parked_calls: Vec<SuspendedCallStack>,
@@ -425,6 +428,8 @@ impl<H: TjsHost + 'static> Runtime<H> {
             suspend_requested: false,
             native_caller_this: None,
             native_real_outputs: None,
+            trace_sites: Vec::new(),
+            messages: BTreeMap::new(),
             native_result_needed: true,
             suspended_call: None,
             parked_calls: Vec::new(),
@@ -1086,6 +1091,86 @@ impl<H: TjsHost + 'static> Runtime<H> {
         let file_id = self.call_context_file_id();
         let mut vm = Vm::new(file_id, self)?;
         vm.get_object_member_probe(object, name)
+    }
+
+    /// Report live script callers, innermost first, including nested execStorage.
+    /// Source lines are resolved only on request (tjsDebug.cpp GetTraceString).
+    pub fn script_trace(&self, limit: usize) -> String {
+        use crate::bytecode::BytecodeContextType::*;
+        let count = if limit == 0 { usize::MAX } else { limit };
+        self.trace_sites.iter().rev().take(count).filter_map(|&(file_id,handle,offset)| {
+            let script = self.script_files.get(file_id)?;
+            let index = script.code_handles.iter().position(|h| *h == handle)?;
+            let file = &script.file;
+            let object = file.objects.get(index)?;
+            let source = file.debug_info.sources.first();
+            let storage = source.map_or("anonymous", |s| s.name.as_str());
+            let pos = object.source_positions.iter().rev().find(|p| p.code_pos as usize <= offset);
+            let line = pos.zip(source.and_then(|s| s.text.as_deref())).map_or(1, |(p,text)|
+                crate::vm::line_column_for_utf16_offset(text,p.source_pos as usize).0);
+            let kind = match object.context_type {
+                TopLevel => "top level script",
+                Function => "function",
+                ExprFunction => "function expression",
+                Property => "property",
+                PropertySetter => "property setter",
+                PropertyGetter => "property getter",
+                Class => "class",
+                SuperClassGetter => "super class getter proxy",
+            };
+            let owner = if matches!(object.context_type,PropertySetter|PropertyGetter) {
+                object.parent.and_then(|i| file.objects.get(i)).unwrap_or(object)
+            } else { object };
+            let name = owner.name(file).unwrap_or_default();
+            Some(format!("{storage}({line})[({kind}){name}]"))
+        }).collect::<Vec<_>>().join(" <-- ")
+    }
+
+    /// Replace a diagnostic template in this script engine only (tjsErrorInc.h).
+    pub fn assign_message(&mut self, id: &str, message: String) -> bool {
+        if !matches!(id, "TJSMemberNotFound" | "TJSMemberNotFoundNoNameGiven" |
+            "TJSNotImplemented" | "TJSInvalidParam" | "TJSBadParamCount" | "TJSInvalidType" |
+            "TJSInvalidObject" | "TJSAccessDenyed" | "TJSNativeClassCrash" |
+            "TJSRangeError" | "TJSNullAccess") {
+            return false;
+        }
+        self.messages.insert(id.to_owned(), message);
+        true
+    }
+
+    pub(crate) fn localize_error(&self, error: &mut TjsError) {
+        use crate::error::TjsErrorKind::*;
+        if self.messages.is_empty() || error.exception_object.is_some() {
+            return;
+        }
+        let mut arg = None;
+        let id = match error.kind {
+            MemberNotFound if error.message == "Member does not exist" => "TJSMemberNotFoundNoNameGiven",
+            MemberNotFound => {
+                arg = error.message.strip_prefix("Member \"").and_then(|s| s.strip_suffix("\" does not exist"));
+                if arg.is_none() { return; }
+                "TJSMemberNotFound"
+            }
+            NotImpl => "TJSNotImplemented",
+            InvalidParam => "TJSInvalidParam",
+            BadParamCount => "TJSBadParamCount",
+            InvalidType => "TJSInvalidType",
+            InvalidObject => "TJSInvalidObject",
+            AccessDenied => "TJSAccessDenyed",
+            NativeClassCrash => "TJSNativeClassCrash",
+            Runtime if error.message == "The value is out of the range" => "TJSRangeError",
+            Runtime if error.message == "Accessing to null object" => "TJSNullAccess",
+            _ => return,
+        };
+        if let Some(template) = self.messages.get(id) {
+            error.message = arg.map_or_else(|| template.clone(), |v| template.replace("%1", v));
+        }
+    }
+
+    /// String count and UTF-8 payload bytes retained by loaded script pools.
+    pub fn script_string_stats(&self) -> (usize, usize) {
+        self.script_files.iter().flat_map(|s| &s.file.data.strings)
+            .fold((0,0), |(count,bytes),s| (count+1,bytes+s.len()))
     }
 
     /// Diagnostic: object count by kind/first class name (top entries).

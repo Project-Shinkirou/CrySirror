@@ -117,20 +117,31 @@ JBP1 pictures in raster MCU order. CMV9 retains an immutable
 static base while dynamic blocks are decoded per picture. The runtime
 passes the indexed Ogg subrange to its existing Vorbis decoder.
 
-## WebM / VP8
+## WebM, VP8 and VP9
 
 `webm` demuxes WebM (Matroska `DocType` `webm`/`matroska`) over a seekable
 reader: EBML header, `Info` (timecode scale, duration), the first video
 `TrackEntry`, and `SimpleBlock`/`BlockGroup` packets in sized or unknown-size
-`Cluster`s. Laced video blocks, non-VP8 video and WebM audio decoding fail
-explicitly; alpha `BlockAdditions` are not decoded (pictures are opaque).
+`Cluster`s. VP8 accepts alpha `BlockAdditions`. VP9 accepts profile 0 with
+a fixed frame size. Laced video blocks and VP9 `BlockAdditions` fail explicitly.
+The runtime handles audio on a separate worker.
 Element headers are read through a 256 KiB buffer with a locally tracked
 position, so archive-backed readers are not hit per byte. Header elements are
 bounded to 1 MiB and blocks to 32 MiB.
 
 VP8 decoding uses the crates.io `vp8-decoder` =0.1.2 (RFC 6386 reference port,
 MIT OR Apache-2.0 with the RFC's BSD-3-Clause tables; notice in NOTICE.md).
-Output I420 is converted to RGBA8 with BT.601 studio-range integer arithmetic.
+VP9 uses `rusty_vp9` 0.2.1. Each coded picture in a packet is checked
+against the track dimensions before decoding, including hidden references.
+The decoder consumes all superframe components and emits the last displayable
+picture. Standalone I420 uses BT.601 studio-range integer conversion to RGBA8.
+
+The shared WebM path also accepts the single-stream, video-only LUCA MVT
+wrapper. `Demuxer::mvt` exposes the visible and destination sizes separately.
+The decoder applies the wrapper's studio-range BT.709 conversion and optional
+left-hand alpha plane. Decoded metadata and frames use the visible dimensions.
+The layer owner applies scaling and looping. Both streaming and in-memory
+readers share these rules.
 
 Validation (2026-11-18, Apple M5, release): `tests/webm.rs` decodes a
 self-generated 64x48 libvpx clip (10 frames, small clusters) against an FFmpeg

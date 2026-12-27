@@ -184,7 +184,7 @@ fn label(caption: &str) -> String {
     out
 }
 
-pub(crate) fn set_bitmap(rt: &mut Rt, h: ObjectHandle, name: &str, value: &Variant) -> Result<()> {
+pub(crate) fn control_bitmap(rt:&mut Rt,value:&Variant)->Result<Option<MenuBitmap>>{
     use crysirror_core::image_processing::ImageInput;
     let image = if let Some(layer) = value.object_handle() {
         let input = crate::image_api::input(rt, layer)?;
@@ -204,6 +204,11 @@ pub(crate) fn set_bitmap(rt: &mut Rt, h: ObjectHandle, name: &str, value: &Varia
     } else {
         None
     };
+    Ok(image)
+}
+
+pub(crate) fn set_bitmap(rt: &mut Rt, h: ObjectHandle, name: &str, value: &Variant) -> Result<()> {
+    let image=control_bitmap(rt,value)?;
     if rt.host().menus.contains_key(&h.0) {
         let slot = match name {
             "bmpChecked" => 1,
@@ -254,7 +259,7 @@ fn spec(host: &KrkrHost, root: usize, context: bool) -> Result<MenuSpec> {
         cell_width: 100.,
         popup_width: 260.,
         row_height: 24.,
-        visible: m.visible && host.windows.get(&m.window).is_some_and(|w| w.visible),
+        visible: m.visible && host.windows.get(&m.window).is_some_and(|w| w.presented()),
         context,
         items: m
             .children
@@ -267,8 +272,8 @@ pub fn sync(host: &mut KrkrHost) -> Result<()> {
     let windows: Vec<(usize, bool)> = host
         .windows
         .iter()
-        .filter(|(_, w)| w.menu.is_some() && (w.output || w.visible))
-        .map(|(id, w)| (*id, w.visible))
+        .filter(|(_, w)| w.menu.is_some() && (w.output || w.presented()))
+        .map(|(id, w)| (*id, w.presented()))
         .collect();
     let key = (host.menus_revision, windows, host.canvas);
     if host.menus_synced.as_ref() == Some(&key) {
@@ -280,7 +285,7 @@ pub fn sync(host: &mut KrkrHost) -> Result<()> {
         .values()
         // Invisible Window-derived controller objects retain native menu data
         // but do not allocate menu bars on the single presenting host.
-        .filter(|w| w.output || w.visible && w.menu.and_then(|h|host.menus.get(&h)).is_some_and(|m|!m.children.is_empty()))
+        .filter(|w| w.output || w.presented() && w.menu.and_then(|h|host.menus.get(&h)).is_some_and(|m|!m.children.is_empty()))
         .filter_map(|w| w.menu)
         .map(|root| spec(host, root, false))
         .collect::<Result<Vec<_>>>();
@@ -573,11 +578,17 @@ pub fn install(rt: &mut Rt) {
 
 /// Modal state owns script roots until the engine closes the scoped context tree.
 pub(crate) struct Popup {
+    system:Option<ObjectHandle>,
     pub(crate) roots: Vec<usize>,
     id: u32,
     flags: u32,
     extended: bool,
-    choices: std::collections::BTreeMap<u32, usize>,
+    choices: std::collections::BTreeMap<u32, Variant>,
+}
+
+fn bound_item(id:usize)->Variant {
+    let h=ObjectHandle(id);
+    Variant::Closure(crysirror_tjs2::runtime::Closure::new(h,Some(h)))
 }
 
 fn from_list(
@@ -603,7 +614,13 @@ fn from_list(
         }
         let id = 0x4000 + popup.roots.len() as u32;
         popup.roots.push(h.0);
-        popup.choices.insert(id, h.0);
+        // TJS strict equality includes a closure's receiver. Preserve the
+        // caller's variant, including an explicit or self-bound receiver.
+        if let Variant::Closure(c)=value && let Some(t)=c.this_obj && t!=h{
+            popup.roots.push(t.0)
+        }
+        if let Some(o)=value.object_handle().filter(|&o|o!=h){popup.roots.push(o.0)}
+        popup.choices.insert(id,value.clone());
         if rt.host().menus.contains_key(&h.0) {
             let mut spec = item(rt.host(), h.0, depth)?;
             fn retain(host: &KrkrHost, popup: &mut Popup, tree: &mut MenuItemSpec) -> Result<()> {
@@ -618,7 +635,7 @@ fn from_list(
                 }
                 tree.id = 0x4000 + popup.roots.len() as u32;
                 popup.roots.push(handle);
-                popup.choices.insert(tree.id, handle);
+                popup.choices.insert(tree.id, bound_item(handle));
                 for child in &mut tree.children {
                     retain(host, popup, child)?;
                 }
@@ -662,6 +679,95 @@ fn from_list(
     Ok(items)
 }
 
+// WindowEx::modifySystemMenu (main.cpp:1471) rebuilds the array on
+// every WM_INITMENUPOPUP. Keep TJS choices rooted until host dismissal.
+// A caption click starts a host event with no suspended TJS return slot.
+pub(crate) fn system_menu(
+    rt: &mut Rt,
+    window: ObjectHandle,
+    list: Option<ObjectHandle>,
+    point: [i64; 2],
+) -> anyhow::Result<()> {
+    if rt.host().popup.is_some() {
+        return Ok(());
+    }
+    let Some(w) = rt.host().windows.get(&window.0) else {
+        return Ok(());
+    };
+    let Some(root) = w.menu else { return Ok(()) };
+    let mut menu = spec(rt.host(), root, true)?;
+    let mut popup = Popup {
+        system: Some(window),
+        roots: vec![window.0],
+        id: menu.id,
+        flags: 0,
+        extended: true,
+        choices: Default::default(),
+    };
+    menu.items = Vec::new();
+    for (id, text, enabled) in [
+        (0xf120, "Restore", w.placement.mode != 0),
+        (
+            0xf020,
+            "Minimize",
+            w.placement.mode != 1 && w.placement.minimize_box,
+        ),
+        (
+            0xf030,
+            "Maximize",
+            w.placement.mode != 2 && w.placement.maximize_box,
+        ),
+        (0xf060, "Close", true),
+    ] {
+        menu.items.push(MenuItemSpec {
+            id,
+            label: text.into(),
+            bitmap: None,
+            enabled,
+            visible: true,
+            checked: false,
+            radio: false,
+            group: 0,
+            separator: false,
+            shortcut: String::new(),
+            children: vec![],
+        });
+    }
+    if let Some(h) = list.filter(|h| rt.array_elements(*h).is_some()) {
+        menu.items.extend(from_list(rt, h, &mut popup, 0)?);
+    }
+    menu.visible = true;
+    menu.validate()?;
+    let canvas = rt.host().canvas;
+    let pos = [
+        (point[0] as f32).clamp(0., (canvas[0] as f32 - menu.popup_width).max(0.)),
+        (point[1] as f32).clamp(
+            0.,
+            (canvas[1] as f32 - menu.row_height * menu.items.len() as f32).max(0.),
+        ),
+    ];
+    if crate::plugin_ports::window_ex::dispatch_message(rt, window, 0x211, 1, 0)? {
+        return Ok(());
+    }
+    rt.host_mut().ui_op(json!({"op":"set_menu","menu":menu}));
+    rt.host_mut()
+        .ui_op(json!({"op":"open_menu","id":popup.id,"position":pos}));
+    rt.host_mut().popup = Some(popup);
+    Ok(())
+}
+pub(crate) fn reset_system_menu(rt: &mut Rt, h: ObjectHandle) {
+    if rt
+        .host()
+        .popup
+        .as_ref()
+        .is_some_and(|p| p.system == Some(h))
+    {
+        let popup = rt.host_mut().popup.take().unwrap();
+        rt.host_mut()
+            .ui_op(json!({"op":"remove_menu","id":popup.id}));
+    }
+}
+
 pub(crate) fn popup(
     rt: &mut Rt,
     t: Option<ObjectHandle>,
@@ -686,6 +792,7 @@ pub(crate) fn popup(
     let mut menu = spec(rt.host(), root.0, true)?;
     let flags = crate::natives::int(&a, 0, 0)? as u32;
     let mut popup = Popup {
+        system:None,
         roots: vec![root.0],
         flags,
         extended,
@@ -787,6 +894,49 @@ pub(crate) fn poll(
         serde_json::from_slice(&host.query_engine(client, EngineQuery::MenuEvents)?)?;
     let popup = rt.host_mut().popup.take().unwrap();
     rt.host_mut().ui_op(json!({"op":"remove_menu","id":id}));
+    if let Some(window) = popup.system {
+        use crate::plugin_ports::window_ex::dispatch_message;
+        let mut picked = None;
+        for e in events {
+            if e.menu_bar == Some(id) && e.widget.owner == client.0 {
+                picked = Some(e.widget.id)
+            } else {
+                rt.host_mut().pending_menu_events.push_back(e)
+            }
+        }
+        dispatch_message(rt, window, 0x212, 1, 0)?;
+        if let Some(item) = picked
+            && rt.object_valid(window)
+        {
+            if let Some(value) = popup.choices.get(&item) {
+                // MenuItemEx assigns custom commands downwards from 0xefff.
+                let command = 0xefff - i64::from(item - 0x4001);
+                if !dispatch_message(rt, window, 0x112, command, 0)?
+                    && crate::plugin_ports::window_ex::member_in_class_chain(
+                        rt,
+                        window,
+                        "onExSystemMenuSelected",
+                    )
+                    && value.object_handle().is_some_and(|h|rt.object_valid(h))
+                {
+                    rt.call_object_method_during_suspend(
+                        window,
+                        "onExSystemMenuSelected",
+                        vec![value.clone()],
+                    )?;
+                }
+            } else if item == 0xf060 {
+                if !dispatch_message(rt, window, 0x112, 0xf060, 0)?
+                    && !dispatch_message(rt, window, 0x10, 0, 0)?
+                {
+                    rt.call_object_method_during_suspend(window, "close", vec![])?;
+                }
+            } else {
+                crate::window_stack::system_command(rt, window, item.into(), 0)?
+            }
+        }
+        return Ok(true);
+    }
     let mut result = if popup.extended {
         Variant::Void
     } else {
@@ -799,15 +949,15 @@ pub(crate) fn poll(
         }
         let item = event.widget.id;
         if popup.extended {
-            let handle = popup.choices.get(&item).copied().or_else(|| {
+            let choice = popup.choices.get(&item).cloned().or_else(|| {
                 rt.host()
                     .menus
                     .iter()
                     .find(|(_, m)| m.id == item)
-                    .map(|(h, _)| *h)
+                    .map(|(h, _)| bound_item(*h))
             });
-            if let Some(handle) = handle {
-                result = Variant::Object(ObjectHandle(handle));
+            if let Some(value) = choice {
+                result = value;
             }
         } else if popup.flags & 0x100 != 0 {
             result = Variant::Integer(i64::from(item));

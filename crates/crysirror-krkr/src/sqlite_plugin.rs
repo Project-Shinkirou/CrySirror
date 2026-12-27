@@ -8,7 +8,7 @@ use crysirror_tjs2::{
     Result, TjsError,
     runtime::{ObjectHandle as H, Variant as V},
 };
-use rusqlite::{Connection, MAIN_DB, types::Value};
+use crysirror_sqlite_vfs::{self as sqlite,Connection,Value};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -61,10 +61,7 @@ struct Statement {
 fn err(e: impl std::fmt::Display) -> TjsError {
     TjsError::runtime(e.to_string())
 }
-fn code(e: &rusqlite::Error) -> i64 {
-    e.sqlite_error()
-        .map_or(1, |e| i64::from(e.extended_code & 255))
-}
+fn code(e: &sqlite::Error) -> i64 { e.code() }
 fn connection(rt: &mut Rt, name: &str, ro: bool) -> Result<Connection> {
     let reader = if crate::media::exists(rt, name).is_some() {
         None
@@ -106,7 +103,7 @@ fn native(v: Value) -> V {
     }
 }
 impl Statement {
-    fn prepare(c: &Connection, sql: String) -> rusqlite::Result<Self> {
+    fn prepare(c: &Connection, sql: String) -> sqlite::Result<Self> {
         let stmt = c.prepare(&sql)?;
         let columns = stmt.column_names().map(str::to_owned).collect();
         let n = stmt.parameter_count();
@@ -177,7 +174,7 @@ fn query(
     s: &Statement,
     cap: usize,
     can_write: bool,
-) -> rusqlite::Result<VecDeque<Vec<V>>> {
+) -> sqlite::Result<VecDeque<Vec<V>>> {
     let mut ticks = 0;
     db.conn.progress_handler(
         1000,
@@ -189,7 +186,7 @@ fn query(
     let mut stmt = db.conn.prepare(&s.sql)?;
     let write = !stmt.readonly();
     if db.path.is_some() && !can_write && (write || db.dirty) {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(sqlite::Error::InvalidQuery);
     }
     for (i, v) in s.values.iter().enumerate() {
         stmt.raw_bind_parameter(i + 1, v)?;
@@ -212,7 +209,7 @@ fn query(
                     _ => 0,
                 };
             if cost > LIMIT {
-                return Err(rusqlite::Error::InvalidQuery);
+                return Err(sqlite::Error::InvalidQuery);
             }
             values.push(native(v));
         }
@@ -253,7 +250,7 @@ fn run(
     d.code = 0;
     d.message = "not an error".into();
     if let Some(path) = d.path.clone().filter(|_| d.dirty && d.conn.is_autocommit()) {
-        let bytes: Arc<[u8]> = Arc::from(&*d.conn.serialize(MAIN_DB).map_err(err)?);
+        let bytes: Arc<[u8]> = Arc::from(&*d.conn.snapshot().map_err(err)?);
         if bytes.len() > SAVE_LIMIT {
             return Err(err("Sqlite database size limit"));
         }

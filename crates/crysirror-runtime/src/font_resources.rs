@@ -170,6 +170,17 @@ impl FontResources {
             text: text.for_client(owner),
         })
     }
+    // Hold the publication lock from active-handle validation through
+    // acquiring an immutable rendering lease. A retired render alias alone
+    // never authorizes a new scene to capture that face.
+    pub(crate) fn pin_for_restore(&self, client: ClientId, alias: &str) -> Result<TextSystem> {
+        let state = self.0.state.lock().map_err(|_| anyhow::anyhow!("font queue poisoned"))?;
+        ensure!(
+            state.fonts.values().any(|face| face.handle.owner == client && face.alias == alias),
+            "native restore needs an installed static font or an active client font"
+        );
+        self.0.text.for_client(client).frozen_font(alias)
+    }
     /// Whether a snapshot would need explicit dynamic-font reconstruction.
     pub fn has_resources(&self) -> bool {
         self.0

@@ -10,6 +10,7 @@ impl Tree {
             source: String::new(),
             fragment: false,
             nodes: vec![Node {
+                namespace: None,
                 name: "#document".into(),
                 ty: 9,
                 value: String::new(),
@@ -20,6 +21,30 @@ impl Tree {
                 end: 1,
             }],
         }
+    }
+    // Carry inherited XML namespace declarations on the invisible parent.
+    // Keeping the original subtree bytes preserves offsets for alias remaps.
+    fn branch(&self,id:usize,xml:&str)->Result<Self>{
+        let n=&self.nodes[id];
+        if n.ty!=1 {return Self::detached(xml)}
+        let doc=roxmltree::Document::parse(&self.source).map_err(|e|error(&e.to_string()))?;
+        let elt=doc.descendants().find(|v|v.is_element()&&v.range().start==n.span.start).ok_or_else(||error("missing element"))?;
+        let mut wrapper=String::from("<f");
+        for ns in elt.namespaces(){
+            wrapper.push_str(" xmlns");
+            if let Some(prefix)=ns.name(){wrapper.push(':');wrapper.push_str(prefix);}
+            wrapper.push_str("=\"");
+            wrapper.push_str(&edit::escaped(ns.uri(),true)?);
+            wrapper.push('"');
+        }
+        wrapper.push('>');
+        let start=wrapper.len();
+        let edges=self.nodes[id+1..n.end].iter().filter(|v|matches!(v.ty,3|4)&&v.span.end-n.span.start<=xml.len()).map(|v|start+(v.span.start-n.span.start)).collect();
+        wrapper.push_str(xml);
+        wrapper.push_str("</f>");
+        let mut result=Self::empty(true);
+        result.fragment=true;
+        result.reparse(wrapper,edges)
     }
     fn detached(xml: &str) -> Result<Self> {
         if xml.len() > MAX_SOURCE - 7 {
@@ -33,19 +58,37 @@ impl Tree {
         tree.nodes[2].parent = None;
         Ok(tree)
     }
-    pub(super) fn reparse(&self, source: String) -> Result<Self> {
-        if source.trim().is_empty() {
-            return Ok(Self::empty(self.preserve));
+    // XML readers coalesce neighboring character data. Separate the live
+    // DOM nodes while parsing, then map their spans back to the original
+    // source. Markers are identified by offset, never by user-visible text.
+    pub(super) fn reparse(&self, source:String, mut edges:Vec<usize>)->Result<Self>{
+        if source.len()>MAX_SOURCE{return Err(error("XML input too large"))}
+        if source.trim().is_empty(){return Ok(Self::empty(self.preserve))}
+        edges.sort_unstable();
+        edges.dedup();
+        let mut input=String::with_capacity(source.len());
+        let mut markers=Vec::new();
+        let mut last=0;
+        for pos in edges{
+            if !source.is_char_boundary(pos){return Err(error("invalid XML text position"))}
+            input.push_str(&source[last..pos]);
+            markers.push(input.len());
+            input.push_str("<!---->");
+            last=pos;
         }
-        if self.fragment {
-            let xml = source
-                .strip_prefix("<f>")
-                .and_then(|s| s.strip_suffix("</f>"))
-                .ok_or_else(|| error("invalid fragment"))?;
-            Self::detached(xml)
-        } else {
-            Tree::parse(source, self.preserve).map_err(|e| error(&e.reason))
+        input.push_str(&source[last..]);
+        let mut tree=Self::parse_parts(input,self.preserve,&markers).map_err(|e|error(&e.reason))?;
+        let offset=|p:usize|p-markers.partition_point(|&m|m<p)*7;
+        for n in &mut tree.nodes{
+            n.span=offset(n.span.start)..offset(n.span.end);
         }
+        tree.source=source;
+        if self.fragment{
+            if tree.nodes.get(1).is_none_or(|n|n.name!="f"||n.children.len()!=1){return Err(error("invalid XML fragment"))}
+            tree.fragment=true;
+            tree.nodes[2].parent=None;
+        }
+        Ok(tree)
     }
     fn positions(&self) -> BTreeMap<(usize, i64), usize> {
         self.nodes
@@ -85,8 +128,12 @@ pub(super) fn create(rt: &mut Rt, op: &str, text: &str) -> Result<V> {
 pub(super) fn copy(rt: &mut Rt, t: &Tree, id: usize, deep: bool) -> Result<V> {
     let n = &t.nodes[id];
     let xml = &t.source[n.span.clone()];
+    let clone=|rt:&mut Rt,xml:&str| {
+        let branch=rt.host_mut().ole_dom.retain(t.branch(id,xml)?)?;
+        node(rt,branch,Some(2))
+    };
     if deep || n.ty != 1 || xml.ends_with("/>") {
-        return allocate(rt, xml);
+        return clone(rt, xml);
     }
     let mut quote = None;
     for (i, ch) in xml.char_indices() {
@@ -95,7 +142,7 @@ pub(super) fn copy(rt: &mut Rt, t: &Tree, id: usize, deep: bool) -> Result<V> {
         } else if quote.is_none() {
             match ch {
                 '"' | '\'' => quote = Some(ch),
-                '>' => return allocate(rt, &format!("{}/>", &xml[..i])),
+                '>' => return clone(rt, &format!("{}/>", &xml[..i])),
                 _ => (),
             }
         }
@@ -207,7 +254,19 @@ pub(super) fn modify(rt: &mut Rt, old: &Arc<Tree>, parent: usize, op: &str, a: &
         xml.replace_range(r.clone(), "")
     }
     xml.replace_range(start..shift(range.end), &placed);
-    let next = old.reparse(xml)?;
+    let mut edges=Vec::new();
+    for n in old.nodes.iter().filter(|n|matches!(n.ty,3|4)){
+        if range.contains(&n.span.start)||cut.as_ref().is_some_and(|r|r.contains(&n.span.start)){continue}
+        let at=shift(n.span.start);
+        edges.push(if at>=shift(range.end){at-range.len()+placed.len()}else{at});
+    }
+    if let Some((tree,id))=&moving{
+        let base=tree.nodes[*id].span.start;
+        for n in &tree.nodes[*id..tree.nodes[*id].end]{
+            if matches!(n.ty,3|4){edges.push(start+prefix+n.span.start-base);}
+        }
+    }
+    let next = old.reparse(xml,edges)?;
     let by_position = next.positions();
     let mut map = vec![None; old.nodes.len()];
     map[0] = Some(0);
@@ -239,7 +298,7 @@ pub(super) fn modify(rt: &mut Rt, old: &Arc<Tree>, parent: usize, op: &str, a: &
     };
     let state = &mut rt.host_mut().ole_dom;
     let detached = if let Some(i) = removed {
-        let branch = state.retain(Tree::detached(&old.source[old.nodes[i].span.clone()])?)?;
+        let branch = state.retain(old.branch(i,&old.source[old.nodes[i].span.clone()])?)?;
         let aliases = subtree_map(old, i, &branch, branch.nodes[2].span.start)?;
         Some((branch, aliases))
     } else {

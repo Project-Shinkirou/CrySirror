@@ -23,7 +23,7 @@
 mod sqlite_plugin;
 mod script_plugins;
 mod clipboard;
-#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[cfg(all(feature="flash",not(target_arch="wasm32")))]
 mod flash_player;
 mod province;
 mod native_pad;
@@ -85,6 +85,13 @@ mod layer_ex;
 mod province_ex;
 mod system_ex;
 mod binary_stream;
+mod classic_device;
+mod pocket;
+mod magick;
+mod plugin_images;
+mod irrlicht;
+mod classic_plugins;
+mod regex_plugin;
 mod memfile_plugin;
 mod media;
 mod minizip_plugin;

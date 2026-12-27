@@ -777,6 +777,71 @@
       "sha256": "52c58ee041b3c8bfda01ab0fcd7a5626bb07e7ffd30bc8e9a4201271c52e5923"
     }
   ],
+  "selected_imports": [
+    {
+      "revision": "f512952259d05547746f0de00da5ae073cb94b7d",
+      "license": "MPL-2.0",
+      "scope": "Selected collection dispatch, counter ownership, world and screen events, native save layouts and regression tests",
+      "files": [
+        {
+          "source": "crates/siglus_scene_vm/src/original_save.rs",
+          "sha256": "b628630f0a4b5834cfdc5a89012e2e548ac0ab8a0e1b67a05f4ea95ee49e1449"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/forms/counter.rs",
+          "sha256": "cb1310390dea39acfd1b2be75ece26276298847d0a2650de8667281a14a8273a"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/forms/excall.rs",
+          "sha256": "2fc4a977e31b4df080587b91fae9d5312858bd8c272604ec487034163bf21d8c"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/forms/frame_action.rs",
+          "sha256": "c47cc272eba42937c22288db783611031f6a487592ad5da01add0bc696d0e63c"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/forms/frame_action_ch.rs",
+          "sha256": "1173e7fe8e72953a7dd7bac1918878cd499aa4603cd347b88625c76c5b2ff98e"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/forms/screen.rs",
+          "sha256": "7dd470ccd036c9d0336dc92e2574aa242b5bbe446844b4ef47c0449e5d89645f"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/forms/stage.rs",
+          "sha256": "fde1191a4ec4a6b5981a5ba63f09ed6d1ffe2504b1000ea377df5a89f1fb437c"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/globals.rs",
+          "sha256": "9f8c0c93375589e50c84ed9df98971e039e8b32d53b4c2019eb0a8b62e26638c"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/mod.rs",
+          "sha256": "dd7142bfbce81d4fe99c145b68dec4b7168e75a907756e37d8acc5dbdca68651"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/runtime/wait.rs",
+          "sha256": "c00a6427f3f4f70ee81ac5f125081a3de47e1783017326f3dadbd7908d3463a6"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/vm/collection_tests.rs",
+          "sha256": "0df26c70d7e1fd09a11e3c7247e94df52366f1d2ff691d0ce83867eccc0ec34d"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/vm/early_save.rs",
+          "sha256": "282b3822cf6d756f554659d4b620b7030201525d8a9a0437bcd194b44d6a721f"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/vm/short_save.rs",
+          "sha256": "53deb6da61b3d6706d3463a0f18bc6799c57a97b026dd12ef92b6d83d997664f"
+        },
+        {
+          "source": "crates/siglus_scene_vm/src/vm.rs",
+          "sha256": "a0587bb9ef03e32779ba803df7ae779aebf0fc25c007bfab50b7662acfa3d7f4"
+        }
+      ]
+    }
+  ],
   "local_changes": [
     "Maintain complete VM/assets/archive source as internal workspace modules; rewrite crate paths without an engine Git dependency.",
     "Create and own each complete runtime on a bounded session worker; register the integrated factory in the default native player.",

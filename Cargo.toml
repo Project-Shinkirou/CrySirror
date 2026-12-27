@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/crysirror-pocket",
     "crates/crysirror-codec-omv",
     "crates/crysirror-codec-amv",
     "crates/crysirror-codec-theora",
@@ -39,6 +40,7 @@ members = [
     "crates/crysirror-web",
     "crates/crysirror-author",
     "crates/crysirror-image",
+    "crates/crysirror-indexed",
     "crates/crysirror-resource",
     "crates/crysirror-network",
     "crates/crysirror-formats-arc",
@@ -105,6 +107,8 @@ members = [
     "crates/crysirror-cmvs-native",
     "crates/crysirror-cmvs-integrated",
     "crates/crysirror-system4",
+    "crates/crysirror-system3",
+    "crates/crysirror-system35",
     "crates/crysirror-system-nnn",
     "crates/crysirror-majiro",
     "crates/crysirror-silky",
@@ -114,7 +118,10 @@ members = [
     "crates/crysirror-nsystem",
     "crates/crysirror-n2system",
     "crates/crysirror-malie",
+    "crates/crysirror-luca",
+    "crates/crysirror-mages",
     "crates/crysirror-kid",
+    "crates/crysirror-leaf",
     "crates/crysirror-squirrel",
     "crates/crysirror-rscript",
     "crates/crysirror-willplus",
@@ -134,6 +141,7 @@ members = [
 ]
 exclude = [
     "vendor/sofar",
+    "vendor/webp-lossy",
     "vendor/cranelift-jit",
     "vendor/icicle-jit",
 ]
@@ -165,7 +173,10 @@ crysirror-nsystem = { path = "crates/crysirror-nsystem" }
 crysirror-n2system = { path = "crates/crysirror-n2system" }
 crysirror-squirrel = { path = "crates/crysirror-squirrel" }
 crysirror-malie = { path = "crates/crysirror-malie" }
+crysirror-luca = { path = "crates/crysirror-luca" }
+crysirror-mages = { path = "crates/crysirror-mages" }
 crysirror-kid = { path = "crates/crysirror-kid" }
+crysirror-leaf = { path = "crates/crysirror-leaf" }
 crysirror-rscript = { path = "crates/crysirror-rscript" }
 crysirror-qlie = { path = "crates/crysirror-qlie" }
 crysirror-network = { path = "crates/crysirror-network", default-features = false }
@@ -180,7 +191,9 @@ crysirror-compat = { path = "crates/crysirror-compat" }
 crysirror-host = { path = "crates/crysirror-host" }
 crysirror-runtime = { path = "crates/crysirror-runtime" }
 crysirror-wgpu = { path = "crates/crysirror-wgpu" }
+crysirror-pocket = { path = "crates/crysirror-pocket" }
 crysirror-image = { path = "crates/crysirror-image" }
+crysirror-indexed = { path = "crates/crysirror-indexed" }
 crysirror-resource = { path = "crates/crysirror-resource" }
 crysirror-formats-arc = { path = "crates/crysirror-formats-arc" }
 crysirror-formats-blackcyc = { path = "crates/crysirror-formats-blackcyc" }

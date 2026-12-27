@@ -72,6 +72,7 @@ struct Surf {
 struct Compiled {
     id: u64,
     info: glsl_program::Program,
+    literals: glsl_program::ConsoleLiterals,
     vertex: wgpu::ShaderModule,
     fragment: wgpu::ShaderModule,
     textures: wgpu::BindGroupLayout,
@@ -449,10 +450,20 @@ impl Run<'_> {
         compiled.map_err(|e| anyhow::anyhow!("{e}"))
     }
     fn compile(&mut self, source: &ProgramSource) -> Result<Arc<Compiled>> {
+        let mut literals = glsl_program::ConsoleLiterals::default();
         let info = if let Some(prepare) = self.prepare {
             let p = glsl_program::translate_console(&source.vertex, &source.fragment)?;
-            prepare(&p.vertex_wgsl, &p.fragment_wgsl).map_err(anyhow::Error::msg)?;
-            p
+            match prepare(&p.vertex_wgsl, &p.fragment_wgsl) {
+                Ok(()) => p,
+                Err(exact) => {
+                    let (variant, values) = glsl_program::translate_console_variant(&source.vertex, &source.fragment)
+                        .with_context(|| format!("Canvas exact pair: {exact}; no dynamic variant"))?;
+                    prepare(&variant.vertex_wgsl, &variant.fragment_wgsl)
+                        .map_err(|e| anyhow::anyhow!("Canvas exact pair: {exact}; dynamic variant: {e}"))?;
+                    literals = values;
+                    variant
+                }
+            }
         } else {
             glsl_program::translate_top_left(&source.vertex, &source.fragment)?
         };
@@ -495,7 +506,7 @@ impl Run<'_> {
             immediate_size: 0,
         });
         self.st.next_program += 1;
-        Ok(Arc::new(Compiled { id: self.st.next_program, info, vertex, fragment, textures, layout }))
+        Ok(Arc::new(Compiled { id: self.st.next_program, info, literals, vertex, fragment, textures, layout }))
     }
     fn uniform_layout(&mut self) -> &wgpu::BindGroupLayout {
         let device = &self.gpu.device;
@@ -690,7 +701,7 @@ impl Run<'_> {
         // Uniform block (std140 placement of the translation).
         let mut block = vec![0u8; p.info.block_size as usize];
         for u in &p.info.uniforms {
-            let words = d.uniform(&u.name);
+            let words = p.literals.words(&u.name).unwrap_or_else(|| d.uniform(&u.name));
             let mut put = |off: usize, w: u32| {
                 if off + 4 <= block.len() {
                     block[off..off + 4].copy_from_slice(&w.to_le_bytes());

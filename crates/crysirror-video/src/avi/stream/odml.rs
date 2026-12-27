@@ -31,7 +31,7 @@ impl<R: Read + Seek> Movie<R> {
         let mut frames = 0u64;
         let mut budget = 64u64 << 20;
         let target = u64::from(target);
-        if matches!(h[..4], [4, 0 | 1, 0, 0]) {
+        if matches!(h[..4], [4, 0, 0 | 1, 0]) {
             let count = u64::from(u32_at(&h, 4));
             ensure!(
                 count <= 4096 && count * 16 <= size - 24,

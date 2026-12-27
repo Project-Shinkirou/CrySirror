@@ -561,6 +561,23 @@ pub(crate) struct ImagePreparation {
     profiler: crysirror_tasks::profile::Profiler,
 }
 impl ImagePreparation {
+    pub(crate) fn trim_images(&self, client: ClientId, limit: usize) {
+        let Some(cache) = self.cache.upgrade() else { return };
+        let Ok(mut cache) = cache.lock() else { return };
+        let mut candidates: Vec<_> = cache.eviction_candidates()
+            .filter(|(_, e)| e.status.ticket.client == client.0 && e.status.kind == AssetKind::Image)
+            .map(|(&id, e)| (e.touched, id, e.status.bytes))
+            .collect();
+        let mut bytes = candidates.iter().map(|v| v.2).sum::<usize>();
+        if bytes <= limit { return; }
+        candidates.sort_unstable();
+        for (_, id, n) in candidates {
+            cache.remove_entry(id);
+            bytes -= n;
+            if bytes <= limit { break; }
+        }
+    }
+
     /// Borrow only a completed image from this client's current asset scope.
     /// A worker may run while the owner is waiting on the cache's task pool.
     pub(crate) fn verified_image(

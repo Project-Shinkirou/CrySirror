@@ -126,6 +126,15 @@ enum Command {
     /// Detect the engine of an installed game and run it in place: the
     /// game folder (or a file inside it, such as its executable).
     Play(PlayOptions),
+    /// Validate a local Siglus save folder and copy it to a fresh player data directory.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    ImportSiglusSaves {
+        /// Native save folder, for example savedata_zh.
+        source: PathBuf,
+        /// New directory to use with play --data-dir. Its parent must exist.
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
     /// Show the game library launcher for the game folders under ROOT, then
     /// play the chosen game; the launcher returns when the game exits.
     Library {
@@ -479,10 +488,43 @@ fn installed_game_font(project: &Project) -> Option<PathBuf> {
     if project.fonts.contains_key("default") {
         return None;
     }
-    let locale = project.clients.iter().find(|client| client.adapter == "krkr")
-        .and_then(|client| client.config.get("locale"))
-        .and_then(serde_json::Value::as_str);
+    // System 4's native DrawGraph needs a regular face for its portable
+    // synthetic bold profile. Hiragino W3 has OS/2 weight 300, W4 has 400.
+    #[cfg(target_os = "macos")]
+    if project.clients.iter().any(|client| client.adapter == "system4") {
+        let regular = PathBuf::from("/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc");
+        if regular.is_file() {
+            return Some(regular);
+        }
+    }
+    let locale = project.clients.iter().find_map(|client| match client.adapter.as_str() {
+        "luca" => client.config.get("language")?.as_str(),
+        "krkr" => client.config.get("locale")?.as_str(),
+        "siglus" if client.config.get("scene")?.as_str()?.eq_ignore_ascii_case("SceneZH.pck") => {
+            Some("zh-CN")
+        }
+        _ => None,
+    });
     detect::system_font_for_locale(locale)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn installed_font_follows_the_game_then_its_native_text_profile() -> Result<()> {
+    let mut project: Project = serde_json::from_value(serde_json::json!({
+        "schema":2, "name":"fixture", "content_revision":"1", "assets":"game", "canvas":[800,600],
+        "clients":[{"name":"fixture", "adapter":"system4", "game":"fixture", "config":{}}]
+    }))?;
+    let regular = PathBuf::from("/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc");
+    if regular.is_file() {
+        assert_eq!(installed_game_font(&project), Some(regular));
+    }
+    project.clients[0].adapter = "siglus".into();
+    project.clients[0].config = serde_json::json!({"scene":"sceneZH.pck"});
+    assert_eq!(installed_game_font(&project), detect::system_font_for_locale(Some("zh-CN")));
+    project.fonts.insert("default".into(), "game.ttf".into());
+    assert_eq!(installed_game_font(&project), None);
+    Ok(())
 }
 
 /// `crysirror play`: engine detection, then the ordinary scripted host with
@@ -688,8 +730,10 @@ fn library(
 ) -> Result<()> {
     use crysirror_library::library;
     let base = data_dir.unwrap_or_else(|| state_dir_base().join("CrySirror"));
-    let font = font.or_else(crysirror_launch::detect::system_font);
-    let font_bytes = font.as_deref().map(std::fs::read).transpose()?;
+    // The library's UI fallback is local to the launcher. Only a user
+    // override should take precedence over the selected game's own fonts.
+    let launcher_font = font.clone().or_else(crysirror_launch::detect::system_font);
+    let font_bytes = launcher_font.as_deref().map(std::fs::read).transpose()?;
     let exe = std::env::current_exe()?;
     let project_dir = base.join("launcher");
     let state = base.join("launcher-state");
@@ -738,7 +782,7 @@ fn library(
         let mut launcher = std::process::Command::new(&exe);
         launcher.arg("run").arg(project_dir.join("project.json")).arg("--script").arg(project_dir.join("launcher.js"));
         launcher.args(["--script-client", library::CLIENT]).arg("--data-dir").arg(&state).arg("--no-audio");
-        if let Some(font) = &font {
+        if let Some(font) = &launcher_font {
             launcher.arg("--font").arg(font);
         }
         let status = launcher.status().context("start the launcher")?;
@@ -772,6 +816,12 @@ fn run() -> Result<()> {
         #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
         Command::Settings => crysirror_input_settings::native::run(),
         Command::Play(options) => play(options),
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        Command::ImportSiglusSaves { source, data_dir } => {
+            let count = crysirror_launch::siglus_saves::import(&source, &data_dir)?;
+            println!("Imported {count} Siglus files into {}", data_dir.display());
+            Ok(())
+        }
         Command::Library { root, entries, data_dir, font, no_audio } => library(&root, entries, data_dir, font, no_audio),
         Command::Run {
             project,

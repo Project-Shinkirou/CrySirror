@@ -41,7 +41,13 @@ fn replace(
     source.push_str(&old.source[..range.start]);
     source.push_str(replacement);
     source.push_str(&old.source[range.end..]);
-    let next = old.reparse(source)?;
+    let edges=old.nodes.iter().enumerate().filter(|(_,n)|matches!(n.ty,3|4)).filter_map(|(id,n)|{
+        let start=n.span.start;
+        if start<range.start || keep==Some(id){Some(start)}
+        else if start>=range.end{Some(start-range.len()+replacement.len())}
+        else{None}
+    }).collect();
+    let next = old.reparse(source,edges)?;
     let by_position: BTreeMap<_, _> = next
         .nodes
         .iter()

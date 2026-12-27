@@ -10,14 +10,44 @@ use crate::{
 use crysirror_core::service::{InputFrame, buttons};
 use crysirror_tjs2::runtime::ObjectHandle as H;
 
+// The native placement belongs to the window, independent of TJS visibility.
+// Keep the normal bounds through maximize -> minimize -> restore.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Placement {
+    pub mode: i64,
+    pub icon: Option<String>,
+    pub normal: Option<([i64; 2], [i64; 2])>,
+    pub maximize_box: bool,
+    pub minimize_box: bool,
+    pub bar: [i64; 2],
+}
 impl WindowState {
+    pub(crate) fn presented(&self) -> bool {
+        self.visible && self.placement.mode != 1
+    }
+    pub(crate) fn title_bounds(&self) -> ([i64; 2], i64) {
+        if self.placement.mode == 1 {
+            (self.placement.bar, 160)
+        } else {
+            (self.origin, self.inner[0])
+        }
+    }
+
     pub(crate) fn hit_code(&self, x: i64, y: i64) -> i64 {
         if !self.visible {
             return 0;
         }
-        let [w, h] = self.inner;
-        let x = x.saturating_sub(self.origin[0]);
-        let y = y.saturating_sub(self.origin[1]);
+        let ([ox, oy], w) = self.title_bounds();
+        let h = self.inner[1];
+        let x = x.saturating_sub(ox);
+        let y = y.saturating_sub(oy);
+        if self.placement.mode == 1 {
+            return if (-24..0).contains(&y) && (0..w).contains(&x) {
+                if x >= w - 22 { 20 } else { 9 }
+            } else {
+                0
+            };
+        }
         if (0..w).contains(&x) && (0..h).contains(&y) {
             return 1;
         }
@@ -26,9 +56,24 @@ impl WindowState {
             return 0;
         }
         if (-24..0).contains(&y) && (0..w).contains(&x) {
-            return if x >= w - 22 { 20 } else { 2 };
+            if x >= w - 22 {
+                return 20;
+            }
+            let mut edge = w - 22;
+            for (enabled, code) in [
+                (self.placement.maximize_box, 9),
+                (self.placement.minimize_box, 8),
+            ] {
+                if enabled && edge >= 22 {
+                    edge -= 22;
+                    if x >= edge {
+                        return code;
+                    }
+                }
+            }
+            return 2;
         }
-        if !self.resizable {
+        if !self.resizable || self.placement.mode == 2 {
             return 18;
         }
         match (x < 0, x >= w, y < 0, y >= h) {
@@ -46,6 +91,7 @@ impl WindowState {
 
 #[derive(Default)]
 pub(crate) struct Stack {
+    pub application_icon: Option<String>,
     pub order: Vec<usize>,
     pub drag: Option<(usize, i64, [i64; 2], [i64; 2], [i64; 2])>,
     pub nc_hover: Option<usize>,
@@ -73,7 +119,12 @@ impl KrkrHost {
             w.origin = origin.map(|v| v.clamp(-65535, 65535));
         }
         w.inner = size;
-        for root in w.primary.into_iter().chain(w.views.iter().map(|v| v.layer)) {
+        for root in w
+            .primary
+            .into_iter()
+            .chain(w.views.iter().map(|v| v.layer))
+            .chain(w.overlay.map(|o| o.0))
+        {
             if let Some(layer) = self.layers.get_mut(&root) {
                 layer.dirty = true;
             }
@@ -113,6 +164,71 @@ impl KrkrHost {
         self.place(id, pos, size);
     }
 }
+/// Send the same WM_SYSCOMMAND / WM_SIZE sequence to hooks and
+/// extended events, without transferring ownership of the host OS window.
+pub(crate) fn system_command(rt: &mut Rt, h: H, command: i64, key: i64) -> anyhow::Result<()> {
+    if dispatch_message(rt, h, 0x112, command, key)? {
+        return Ok(());
+    }
+    let mode = match command {
+        0xf020 => 1,
+        0xf030 => 2,
+        0xf120 => 0,
+        _ => return Ok(()),
+    };
+    let Some(w) = rt.host().windows.get(&h.0) else {
+        return Ok(());
+    };
+    if mode == w.placement.mode {
+        return Ok(());
+    }
+    if w.placement.mode == 1 && dispatch_message(rt, h, 0x13, 0, 0)? {
+        return Ok(());
+    }
+    let host = rt.host_mut();
+    let [width, height] = host.canvas.map(i64::from);
+    let mut slot = 0i64;
+    while host
+        .windows
+        .values()
+        .any(|w| w.placement.mode == 1 && w.placement.bar == bar(slot, width, height))
+    {
+        slot += 1
+    }
+    let Some(w) = host.windows.get_mut(&h.0) else {
+        return Ok(());
+    };
+    let (origin, size) = *w.placement.normal.get_or_insert((w.origin, w.inner));
+    w.placement.mode = mode;
+    let (origin, size) = match mode {
+        1 => {
+            w.placement.bar = bar(slot, width, height);
+            (origin, size)
+        }
+        2 => {
+            let title = if w.decorated && !w.output { 24 } else { 0 };
+            ([0, title], [width, (height - title).max(1)])
+        }
+        _ => {
+            w.placement.normal = None;
+            (origin, size)
+        }
+    };
+    host.place(h.0, origin, size);
+    host.arrange(h.0, true);
+    let param = if mode == 1 {
+        0
+    } else {
+        size[0] | (size[1] << 16)
+    };
+    dispatch_message(rt, h, 5, mode, param)?;
+    Ok(())
+}
+fn bar(slot: i64, width: i64, height: i64) -> [i64; 2] {
+    let columns = (width / 160).max(1);
+    [160 * (slot % columns), height - 24 * (slot / columns)]
+}
+
 pub(crate) fn route(
     rt: &mut Rt,
     frame: &mut InputFrame,
@@ -136,7 +252,7 @@ pub(crate) fn route(
         .iter()
         .rev()
         .copied()
-        .find(|id| host.windows.get(id).is_some_and(|w| w.visible));
+        .find(|id| host.windows.get(id).is_some_and(|w| w.presented()));
     let target = host
         .mouse
         .capture
@@ -175,8 +291,10 @@ pub(crate) fn route(
         host.arrange(id, true);
         if let Some(prev) = old {
             dispatch_message(rt, H(prev), 0x86, 0, 0)?;
+            dispatch_message(rt, H(prev), 6, 0, 0)?;
         }
         dispatch_message(rt, H(id), 0x86, 1, 0)?;
+        dispatch_message(rt, H(id), 6, 2, 0)?;
     }
     if !rt.object_valid(H(id)) {
         return Ok(None);
@@ -207,7 +325,10 @@ pub(crate) fn route(
     }
     if nc {
         rt.host_mut().stack.nc_hover = Some(id);
-        if moved && !dispatch_message(rt, H(id), 0xa0, hit, screen)? && drag.is_some() && hit != 20
+        if moved
+            && !dispatch_message(rt, H(id), 0xa0, hit, screen)?
+            && drag.is_some()
+            && matches!(hit, 2 | 10..=17)
         {
             rt.host_mut().drag_to(x, y);
             crate::plugin_ports::window_ex::adjust_rect(rt, H(id), hit)?;
@@ -226,21 +347,38 @@ pub(crate) fn route(
             if pressed & bit != 0
                 && !dispatch_message(rt, H(id), msg, hit, screen)?
                 && bit == left
-                && matches!(hit, 2 | 10..=17 | 20)
+                && matches!(hit, 2 | 8 | 9 | 10..=17 | 20)
                 && (hit != 2
                     || !crate::plugin_ports::window_ex::state_flag(rt, Some(H(id)), "disableMove"))
             {
-                if hit != 20 {
+                if matches!(hit, 2 | 10..=17) {
                     dispatch_message(rt, H(id), 0x231, 0, 0)?;
                 }
                 rt.host_mut().begin_drag(id, hit);
             }
             if released & bit != 0 {
                 let handled = dispatch_message(rt, H(id), msg + 1, hit, screen)?;
+                if !handled && bit == buttons::MOUSE_RIGHT && hit == 2 {
+                    crate::plugin_ports::window_ex::caption_menu(rt, H(id), x, y)?;
+                }
                 if bit == left {
                     let ended = rt.host_mut().stack.drag.take();
-                    if ended.is_some_and(|d| d.1 != 20) {
+                    if ended.is_some_and(|d| matches!(d.1, 2 | 10..=17)) {
                         dispatch_message(rt, H(id), 0x232, 0, 0)?;
+                    }
+                    if !handled
+                        && matches!(code, 8 | 9)
+                        && ended.is_some_and(|d| d.1 == code)
+                        && let Some(w) = rt.host().windows.get(&id)
+                    {
+                        let command = if code == 8 {
+                            0xf020
+                        } else if w.placement.mode == 0 {
+                            0xf030
+                        } else {
+                            0xf120
+                        };
+                        system_command(rt, H(id), command, 0)?;
                     }
                     let clicked = ended.is_some_and(|d| d.1 == 20);
                     if clicked

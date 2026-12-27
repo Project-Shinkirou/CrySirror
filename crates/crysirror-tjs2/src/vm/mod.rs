@@ -294,6 +294,10 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             self.runtime.call_depth = base_depth;
             return Err(missing_frame());
         };
+        let trace_base = self.runtime.trace_sites.len();
+        let site = |f: &CallFrame| (f.file_id, f.object_handle,
+            f.instructions.get(f.pc).map_or(0, |i| i.offset));
+        self.runtime.trace_sites.extend(stack.iter().map(site));
         // Keep the active frame in place across sequential instructions.
         // Only calls, returns, suspension or exception unwinding need the
         // caller stack; moving the full frame per opcode penalizes callbacks.
@@ -339,6 +343,15 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 break Err(error);
             }
 
+            if matches!(inst_opcode, 99..=102) {
+                let sites = &mut self.runtime.trace_sites;
+                sites.truncate(trace_base + stack.len());
+                // Also account for getters or operators that created script frames.
+                if sites.len() < trace_base + stack.len() {
+                    sites.extend(stack[sites.len()-trace_base..].iter().map(site));
+                }
+                sites.push((call_frame.file_id,call_frame.object_handle,inst_offset));
+            }
             match self.execute_instruction(InstructionContext {
                 object: &call_frame.object,
                 object_handle: call_frame.object_handle,
@@ -495,6 +508,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             let Some(parent) = stack.pop() else { break Err(missing_frame()) };
             call_frame = parent;
         };
+        self.runtime.trace_sites.truncate(trace_base);
         if result.is_err() {
             self.runtime.call_depth = base_depth;
         }
@@ -507,6 +521,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
         mut call_frame: CallFrame,
         stack: &mut Vec<CallFrame>,
     ) -> Result<()> {
+        self.runtime.localize_error(&mut error);
         // krkrz executes try-blocks so that runtime errors raised inside
         // them (including errors from nested calls) are converted into
         // exception objects and execution resumes at the catch address.
@@ -1493,7 +1508,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     }
 }
 
-fn line_column_for_utf16_offset(text: &str, utf16_offset: usize) -> (usize, usize) {
+pub(crate) fn line_column_for_utf16_offset(text: &str, utf16_offset: usize) -> (usize, usize) {
     let mut line = 1;
     let mut column = 1;
     let mut offset = 0;
@@ -1513,6 +1528,16 @@ fn line_column_for_utf16_offset(text: &str, utf16_offset: usize) -> (usize, usiz
 }
 
 impl DispatchFlags {
+    pub(crate) fn native(flags: u32) -> Self {
+        Self {
+            ensure: flags & 0x200 != 0,
+            must_exist: flags & 0x400 != 0,
+            ignore_prop: flags & 0x800 != 0,
+            hidden: flags & 0x1000 != 0,
+            ..Self::default()
+        }
+    }
+
     fn ensure() -> Self {
         Self {
             ensure: true,

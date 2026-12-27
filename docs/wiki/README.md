@@ -55,7 +55,10 @@ adapter, not that every release, feature or platform has been tested.
 | [ExHibit](engines/exhibit.md) | `exhibit` |
 | [KID](engines/kid.md) | `kid` |
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
+| [Leaf](engines/leaf.md) | `leaf` |
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
+| [LUCA System](engines/luca.md) | Harmonia Full HD Edition, title menu, story and epilogue |
+| [MAGES.](engines/mages.md) | `mages` |
 | [Majiro](engines/majiro.md) | `majiro` |
 | [Malie](engines/malie.md) | `malie` |
 | [minori](engines/minori.md) | `minori` |
@@ -73,6 +76,8 @@ adapter, not that every release, feature or platform has been tested.
 | [SoftPAL](engines/softpal.md) | `softpal` |
 | [SugarPot](engines/sugarpot.md) | `sugarpot` |
 | [System-NNN](engines/system-nnn.md) | `system-nnn` |
+| [AliceSoft System 1 to 3.0](engines/system3.md) | `system3` |
+| [AliceSoft System 3.5 to 3.9](engines/system35.md) | `system35` |
 | [AliceSoft System 4](engines/system4.md) | `system4` |
 | [TyranoScript](engines/tyrano.md) | `tyrano` |
 | [Visual Novel Maker](engines/vnm.md) | `vnm` |

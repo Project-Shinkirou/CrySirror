@@ -170,6 +170,7 @@ enum Slot {
 #[derive(Clone, Debug)]
 struct Symbol {
     name: String,
+    attributes: u32,
     hash: u32,
     value: Variant,
 }
@@ -298,7 +299,7 @@ impl Table {
         }
         let hash = hash_name(&name);
         let bucket = table.bucket_of(hash);
-        let symbol = Symbol { name, hash, value };
+        let symbol = Symbol { name, hash, value, attributes: 0 };
         if table.buckets[bucket].head.is_some() {
             // `make a chain and insert it after lv1` -- the front of the chain.
             table.buckets[bucket].chain.push(symbol);
@@ -460,6 +461,25 @@ impl SymbolTable {
         Self::rebuild_if_stale(&mut table);
         let slot = Table::find_slot(&mut table, name)?;
         Some(Table::slot_value(&table, slot))
+    }
+
+    // Metadata queries during enumeration must not reorder a bucket.
+    pub(crate) fn attributes(&self, name: &str) -> u32 {
+        let table = self.table.borrow();
+        if table.buckets.is_empty() { return 0; }
+        let bucket = &table.buckets[table.bucket_of(hash_name(name))];
+        bucket.head.as_deref().into_iter().chain(&bucket.chain).find(|s| s.name == name)
+            .map_or(0, |s| s.attributes)
+    }
+
+    pub(crate) fn set_attributes(&self, name: &str, bits: u32) {
+        let mut table = self.table.borrow_mut();
+        if table.buckets.is_empty() { return; }
+        let i = table.bucket_of(hash_name(name));
+        let bucket = &mut table.buckets[i];
+        if let Some(symbol) = bucket.head.as_deref_mut().into_iter().chain(&mut bucket.chain).find(|s| s.name == name) {
+            symbol.attributes = bits & 0x11000;
+        }
     }
 
     /// A read that only asks whether the member is there.  The reference has

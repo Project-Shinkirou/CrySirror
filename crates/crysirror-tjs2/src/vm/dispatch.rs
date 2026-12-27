@@ -259,7 +259,12 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(class_handle) = self.super_class_handle(handle)? {
+            // An instance links back to the class for inherited accessors.
+            // A static member skipped by REGMEMBER must not leak through that link.
+            if let Some(class_handle) = self.super_class_handle(handle)?
+                && (self.is_class_object(handle)
+                    || self.runtime.heap[class_handle.0].members.attributes(name) & 0x10000 == 0)
+            {
                 let receiver = self.inherited_member_this(handle, caller_this);
                 // `tTJSInterCodeContext::PropGet` (`tjsInterCodeExec.cpp:3144`)
                 // walks on only for TJS_E_MEMBERNOTFOUND, so a super class
@@ -287,6 +292,10 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             }
             if let Some(value) = self.call_get_missing(handle, name)? {
                 return Ok(value);
+            }
+            if flags.ensure {
+                self.runtime.heap[handle.0].set(name, Variant::Void);
+                return Ok(Variant::Void);
             }
             return self.missing_member(handle, name, flags);
         };
@@ -355,7 +364,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     /// only this entry point can reach the reference's numeric-index branch;
     /// every other receiver keeps the name-based path, where the value is
     /// converted to a name the way `GetPropertyIndirect` does.
-    pub(super) fn prop_get_member(
+    pub(crate) fn prop_get_member(
         &mut self,
         target: Variant,
         member: &Variant,
@@ -387,7 +396,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     /// NULL member name with `TJS_E_INVALIDTYPE` (`tjsObject.cpp:1405-1408`
     /// for `PropGet`, `:1577-1581` for `PropSetByVS`) -- and throws the
     /// official convert error for an octet.
-    fn indirect_member_name(&self, member: &Variant) -> Result<String> {
+    pub(crate) fn indirect_member_name(&self, member: &Variant) -> Result<String> {
         match member {
             Variant::Integer(value) => Ok((*value as i32).to_string()),
             Variant::Void => Err(TjsError::invalid_type()),
@@ -461,7 +470,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     /// Write a member whose operand is the raw value of a VM register or data
     /// area (`SET_STR_ID`/`SET_STR_IND`), the write-side counterpart of
     /// [`Vm::prop_get_member`].
-    pub(super) fn prop_set_member(
+    pub(crate) fn prop_set_member(
         &mut self,
         target: Variant,
         member: &Variant,
@@ -598,6 +607,11 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             let receiver = self.inherited_member_this(handle, caller_this);
             let mut current = self.super_class_handle(handle)?;
             while let Some(class_handle) = current {
+                if !self.is_class_object(handle)
+                    && self.runtime.heap[class_handle.0].members.attributes(name) & 0x10000 != 0
+                {
+                    break;
+                }
                 if let Some(existing) = self.runtime.heap[class_handle.0].get_raw(name)
                     && self
                         .property_setter(existing, &value, receiver)?
@@ -2893,6 +2907,11 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 let Some(pattern) = args.first() else {
                     return Ok(Variant::String(value));
                 };
+                if let Some(re) = regexp_object_handle(&self.runtime, pattern)
+                    && self.runtime.has_object_member(re, "replace")
+                {
+                    return self.runtime.call_object_method(re, "replace", vec![Variant::String(value), args[1].clone()]);
+                }
                 let replacement = args
                     .get(1)
                     .map(Variant::to_tjs_string)
@@ -2951,6 +2970,11 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     .filter(|value| !matches!(value, Variant::Void))
                     .is_some_and(Variant::is_truthy);
                 if let Some(regexp) = regexp_object_handle(&self.runtime, pattern) {
+                    if self.runtime.has_object_member(regexp, "split") {
+                        return self.runtime.call_object_method(regexp, "split", vec![
+                            Variant::String(value), Variant::Void, Variant::Integer(purge_empty.into()),
+                        ]);
+                    }
                     let regex = regexp_regex(&self.runtime, regexp)?;
                     let array = self.runtime.alloc_array_object(split_string_by_regex(
                         &value,
@@ -3031,11 +3055,15 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     }
 
     fn call_octet_method(
-        &self,
-        _value: Vec<u8>,
+        &mut self,
+        value: Vec<u8>,
         name: &str,
-        _args: Vec<Variant>,
+        args: Vec<Variant>,
     ) -> Result<Variant> {
+        if name=="unpack" {
+            let values=crate::octpack::unpack(&value,&args)?;
+            return Ok(Variant::Object(self.runtime.alloc_array_object(values)));
+        }
         // `ProcessOctetFunction` mirrors the string path: an unknown octet
         // method is `TJS_E_MEMBERNOTFOUND` with the member name
         // (`tjsInterCodeExec.cpp:2896`).
@@ -3388,6 +3416,10 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     ) -> Result<()> {
         let members = self.runtime.heap[source.0].member_entries();
         for (name, value) in members {
+            let attributes = self.runtime.heap[source.0].members.attributes(&name);
+            if attributes & 0x10000 != 0 {
+                continue;
+            }
             let mut value = self.materialize_code_object(value);
             match &mut value {
                 Variant::Closure(closure) => closure.this_obj = Some(dest),
@@ -3408,7 +3440,10 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             {
                 continue;
             }
-            self.runtime.heap[dest.0].set(name, value);
+            self.runtime.heap[dest.0].set(name.clone(), value);
+            if attributes != 0 {
+                self.runtime.heap[dest.0].members.set_attributes(&name, attributes);
+            }
         }
         Ok(())
     }

@@ -2,9 +2,11 @@
 //! krkr2_extra_plugin a2b1f666, javascript and squirrel Main.cpp.
 //! Contexts live on their TJS owner, never in global/static VM slots.
 mod bindings;
+mod sq_classes;
 pub(crate) use bindings::tick;
 mod exports;
 mod sq_data;
+pub(crate) mod vbs;
 mod threads;
 use crate::natives::Rt;
 use boa_engine::{Context, JsString, JsValue, Source, object::JsObject};
@@ -18,6 +20,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) vb: vbs::State,
     js: Option<Context>,
     exports: exports::Exports,
     callbacks: BTreeMap<usize, (JsObject, Option<JsObject>)>,
@@ -25,10 +28,11 @@ pub(crate) struct State {
     instances: BTreeMap<usize, JsObject>,
     sq: Option<Interpreter>,
     sq_busy: bool,
-    // Only locally compiled, byte-for-byte identical exports can be reloaded.
-    // The C++ bytecode loader assumes trusted object layouts and instructions.
-    compiled: BTreeMap<String, (Vec<u8>, String)>,
     sq_exports: BTreeMap<u32, V>,
+    sq_classes: BTreeMap<u32, Vec<H>>,
+    sq_receivers:BTreeMap<usize,u32>,
+    released_receivers:Vec<u32>,
+    pub(crate) wsh_extensions:BTreeMap<String,String>,
     sq_functions: BTreeMap<usize, u32>,
     next_export: u32,
     next_hook: u64,
@@ -42,7 +46,9 @@ pub(crate) struct State {
 }
 impl State {
     pub(crate) fn roots(&self, out: &mut Vec<H>) {
+        self.vb.roots(out);
         self.exports.roots(out);
+        out.extend(self.sq_classes.values().flatten().copied());
         for v in self.sq_exports.values() {
             out.extend(v.object_handle());
             if let V::Closure(c) = v {
@@ -54,11 +60,16 @@ impl State {
     pub(crate) fn invalidate(&mut self, id: usize) {
         self.exports.invalidate(id);
         self.sq_functions.remove(&id);
+        if let Some(ticket)=self.sq_receivers.remove(&id) {
+            if let Some(vm)=self.sq.as_mut(){vm.release_receiver(ticket)}
+            else if self.sq_busy { self.released_receivers.push(ticket); }
+        }
         self.continuous.retain(|(owner, _, _)| owner.0 != id);
         self.sq_exports.retain(|_, v| {
             v.object_handle() != Some(H(id))
                 && !matches!(v,V::Closure(c) if c.this_obj==Some(H(id)))
         });
+        self.sq_classes.retain(|key,bases|self.sq_exports.contains_key(key)&&!bases.contains(&H(id)));
         self.callbacks.remove(&id);
         self.objects.remove(&id);
         self.instances.remove(&id);
@@ -148,9 +159,14 @@ fn sq_value(rt: &mut Rt, v: Value) -> Result<V> {
 }
 fn sq_invoke(rt: &mut Rt, target: Callable<'_>, a: &[V]) -> Result<V> {
     let (params, _) = bindings::arguments(rt, a, false)?;
-    let value = bindings::enter(rt, |vm| vm.invoke_bound(target, &params, 1_000_000));
+    let value = bindings::enter(rt, |vm| vm.invoke_export(target, &params, 1_000_000,
+        |ticket|Ok(sq_classes::Export::Instance(ticket))));
     rt.host_mut().scripts.drain_notifications(None)?;
-    sq_value(rt, value.map_err(err)?)
+    match value.map_err(err)? {
+        sq_classes::Export::Data(data)=>sq_value(rt,data),
+        sq_classes::Export::Instance(ticket)=>rt.host().scripts.sq_exports.get(&ticket)
+            .cloned().ok_or_else(||err("expired Squirrel receiver")),
+    }
 }
 fn sq_function(rt: &mut Rt, id: u32) -> V {
     let h = rt.alloc_native_function(move |rt: &mut Rt, _, a: Vec<V>| {
@@ -164,24 +180,25 @@ fn input(rt: &mut Rt, a: &[V], storage: bool) -> Result<String> {
         .first()
         .ok_or_else(TjsError::bad_param_count)?
         .to_tjs_string()?;
-    if storage {
-        if rt.host().scripts.compiled.contains_key(&text) {
-            let bytes = rt.read_storage_binary(&text, "b")?;
-            if let Some((owned, src)) = rt.host().scripts.compiled.get(&text)
-                && *owned == bytes
-            {
-                return Ok(src.clone());
-            }
-            if bytes.starts_with(&[0xfa, 0xfa]) {
-                return Err(err(
-                    "Squirrel bytecode does not match this session's export",
-                ));
-            }
-            rt.host_mut().scripts.compiled.remove(&text);
+    if storage {rt.read_storage_text(&text, "")}else{Ok(text)}
+}
+enum Chunk {
+    Source(String),
+    Bytecode(Vec<u8>),
+}
+impl Chunk {
+    fn read(rt:&mut Rt,a:&[V],storage:bool)->Result<Self>{
+        let text=input(rt,a,false)?;
+        if !storage{return Ok(Self::Source(text))}
+        let bytes=rt.read_storage_binary(&text,"b")?;
+        if bytes.starts_with(&[0xfa,0xfa]){
+            Ok(Self::Bytecode(bytes))
+        }else{
+            Ok(Self::Source(crate::storage::decode_text(&bytes).map_err(err)?))
         }
-        rt.read_storage_text(&text, "")
-    } else {
-        Ok(text)
+    }
+    fn target(&self)->Callable<'_>{
+        match self{Self::Source(s)=>Callable::Source(s),Self::Bytecode(b)=>Callable::Bytecode(b)}
     }
 }
 pub(crate) fn squirrel(rt: &mut Rt) -> Result<()> {
@@ -192,7 +209,10 @@ pub(crate) fn squirrel(rt: &mut Rt) -> Result<()> {
         .global_member("Scripts")
         .object_handle()
         .ok_or_else(|| err("Scripts missing"))?;
-    rt.host_mut().scripts.sq = Some(Interpreter::with_bindings(bindings::dispatch).map_err(err)?);
+    let mut vm = Interpreter::with_bindings(bindings::dispatch).map_err(err)?.with_utf16_strings();
+    vm.bind("createTJSClass", crysirror_squirrel::Argument::Host(0)).map_err(err)?;
+    vm.bind("tjsNull", crysirror_squirrel::Argument::Owned(Value::Null)).map_err(err)?;
+    rt.host_mut().scripts.sq = Some(vm);
     if let Err(error) = threads::install(rt, scripts) {
         rt.host_mut().scripts.sq = None;
         return Err(error);
@@ -206,24 +226,17 @@ pub(crate) fn squirrel(rt: &mut Rt) -> Result<()> {
         "callSQ",
     ] {
         rt.register_object_native(scripts, name, move |rt: &mut Rt, _, a: Vec<V>| {
-            let src = input(rt, &a, name.contains("Storage"))?;
+            if name=="callSQ"{
+                let name=input(rt,&a,false)?;
+                return sq_invoke(rt,Callable::Global(&name),&a[1..])
+            }
+            let chunk=Chunk::read(rt,&a,name.contains("Storage"))?;
             if name.starts_with("load") {
-                let id = rt
-                    .host_mut()
-                    .scripts
-                    .sq
-                    .as_mut()
-                    .ok_or_else(|| err("recursive loadSQ"))?
-                    .compile(&src)
-                    .map_err(err)?;
+                let vm = rt.host_mut().scripts.sq.as_mut().ok_or_else(||err("recursive loadSQ"))?;
+                let id=match &chunk{Chunk::Source(s)=>vm.compile(s),Chunk::Bytecode(bytes)=>vm.load_bytecode(bytes)}.map_err(err)?;
                 return Ok(sq_function(rt, id));
             }
-            let target = if name == "callSQ" {
-                Callable::Global(&src)
-            } else {
-                Callable::Source(&src)
-            };
-            sq_invoke(rt, target, &a[1..])
+            sq_invoke(rt,chunk.target(),&a[1..])
         });
     }
     bindings::install(rt, scripts);
@@ -473,4 +486,10 @@ pub(crate) fn js_entries(rt: &mut Rt, h: H) -> Result<Option<Vec<(String, V)>>> 
         ));
     }
     Ok(Some(entries))
+}
+
+pub(crate) fn wsh_js(rt: &mut Rt) -> Result<()> {
+    javascript(rt)?;
+    exports::enter(rt, |cx| cx.eval(Source::from_bytes("globalThis.kirikiri = globalThis.krkr")))?;
+    Ok(())
 }

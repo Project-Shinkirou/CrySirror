@@ -79,6 +79,7 @@ SHADERS := $(foreach n,$(SIGLUS_SHADERS),$(ROMFS)/shaders/$(n)_vsh.dksh $(ROMFS)
 all: $(TARGET).nro
 
 rust: $(LIBC_DIR)/.patched $(STD_LIBC_DIR)/.patched $(RUST_SRC)/.patched
+	python3 ../../console-sqlite/prepare.py $(BUILD)/console-sqlite
 	+cd $(WORKSPACE) && \
 	CC_aarch64_switch=$(DEVKITA64)/bin/aarch64-none-elf-gcc AR_aarch64_switch=$(DEVKITA64)/bin/aarch64-none-elf-ar \
 	CXX_aarch64_switch=$(DEVKITA64)/bin/aarch64-none-elf-g++ \
@@ -88,7 +89,9 @@ rust: $(LIBC_DIR)/.patched $(STD_LIBC_DIR)/.patched $(RUST_SRC)/.patched
 	CARGO_TARGET_DIR=target/switch RUSTFLAGS='--cfg getrandom_backend="custom"' \
 	cargo +$(TOOLCHAIN) build --release -p crysirror-console-player --lib $(CONSOLE_FEATURE_ARGS) \
 	  --target platform/switch/rust/aarch64-switch.json -Zbuild-std=std,panic_abort -Zjson-target-spec \
-	  --config 'patch.crates-io.libc.path="platform/switch/runtime/$(LIBC_DIR)"'
+	  --config 'patch.crates-io.libc.path="platform/switch/runtime/$(LIBC_DIR)"' \
+	  --config 'patch.crates-io.rustix.path="platform/switch/runtime/$(BUILD)/console-sqlite/rustix-1.1.6"' \
+	  --config 'patch.crates-io.turso_core.path="platform/switch/runtime/$(BUILD)/console-sqlite/turso_core-0.6.1"'
 
 $(RUST_SRC)/.patched: $(STD_LIBC_DIR)/.patched
 	mkdir -p $(RUST_SRC)

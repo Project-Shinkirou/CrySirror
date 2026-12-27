@@ -3,10 +3,11 @@
 use super::*;
 use crysirror_puppet_eluna::motion::{MotionChannel, motion_affine};
 
+#[derive(Clone)]
 pub(super) struct View {
     // X, Y, uniform scale, rotation in radians
-    channels: [MotionChannel; 4],
-    camera: [f32; 2],
+    pub(super) channels: [MotionChannel; 4],
+    pub(super) camera: [f32; 2],
     zoom: f32,
     slant: f32,
     flip: bool,
@@ -163,7 +164,7 @@ pub(super) fn install(rt: &mut Rt, c: ObjectHandle) {
     rt.register_object_native(c, "captureCanvas", |rt: &mut Rt, t, a: Vec<Variant>| {
         let h = this_of(rt, t, "captureCanvas")?;
         if let Some(target) = a.first().filter(|v| v.object_handle().is_some()) {
-            draw(rt, t, a.clone())?;
+            capture(rt, h, &a)?;
             return Ok(target.clone());
         }
         Ok(player(rt, h)?

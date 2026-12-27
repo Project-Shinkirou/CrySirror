@@ -8,9 +8,12 @@ pub fn options(adapter: &str) -> &'static [&'static str] {
         "reallive" => &["sjis", "gbk", "big5", "utf8", "western", "korean"],
         "avg32" => &["sjis", "gbk", "big5", "utf8"],
         "kid" => &["sjis", "gbk", "big5", "western"],
+        "leaf" => &["sjis", "gbk"],
+        "luca" => &["zh-CN", "ja", "en"],
         "rfvp" | "softpal" | "cmvs" => &["sjis", "gbk", "utf8"],
         "nscripter" => &["sjis", "utf8"],
         "bgi" => &["sjis", "gbk"],
+        "system3" | "system35" => &["sjis", "gbk", "utf8"],
         _ => &[],
     }
 }
@@ -37,9 +40,11 @@ pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
         let adapter = client["adapter"].as_str().unwrap().to_owned();
         let config = &mut client["config"];
         match adapter.as_str() {
-            "reallive" | "avg32" | "nscripter" | "cmvs" | "kid" => config["encoding"] = json!(selected),
+            "reallive" | "avg32" | "nscripter" | "cmvs" | "kid" | "leaf" => config["encoding"] = json!(selected),
+            "luca" => config["language"] = json!(selected),
             "rfvp" | "softpal" => config["nls"] = json!(selected),
             "bgi" => config["gbk"] = json!(selected == "gbk"),
+            "system3" | "system35" => config["encoding"] = json!(selected),
             _ => bail!("native NLS configuration unavailable"),
         }
     }
@@ -49,6 +54,17 @@ pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn luca_selects_the_native_language_without_reinterpreting_bytes() {
+        for language in ["zh-CN", "ja", "en"] {
+            let mut p = json!({"clients":[{"adapter":"luca","config":{"font":"default","language":"zh-CN"}}]});
+            apply(&mut p, Some(language)).unwrap();
+            let config = &p["clients"][0]["config"];
+            assert_eq!(config["language"], language);
+            serde_json::from_value::<crysirror_luca::adapter::Config>(config.clone()).unwrap().validate().unwrap();
+            assert!(apply(&mut p, Some("gbk")).is_err());
+        }
+    }
+    #[test]
     fn native_settings_and_auto_preserve_semantics() {
         for (adapter, key, value) in [
             ("reallive", "encoding", json!("gbk")),
@@ -57,7 +73,10 @@ mod tests {
             ("softpal", "nls", json!("gbk")),
             ("cmvs", "encoding", json!("gbk")),
             ("kid", "encoding", json!("gbk")),
+            ("leaf", "encoding", json!("gbk")),
             ("bgi", "gbk", json!(true)),
+            ("system3", "encoding", json!("gbk")),
+            ("system35", "encoding", json!("gbk")),
         ] {
             let mut p = json!({"clients":[{"adapter":adapter,"config":{}}]});
             let original = p.clone();

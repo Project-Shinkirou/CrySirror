@@ -300,6 +300,51 @@ fn canvas_image_job_uses_engine_compositor_and_freezes_its_admitted_generation()
 }
 #[test]
 #[ignore = "requires a real wgpu adapter; execute explicitly"]
+fn layer_prefix_freezes_the_current_backdrop_but_refuses_history() {
+    use crysirror_core::{image_processing::ImageProcessState, service::HostServices};
+    use crysirror_scene::layer::filters::LumaTone;
+    let (_root, mut rt, mut renderer) = fixture();
+    rt.set_canvas_image_presenter(true);
+    let program = LumaTone {
+        weights: [0.299, 0.587, 0.114],
+        gain: [1.; 3],
+        offset: [0.; 3],
+        exponent: [1.; 3],
+    }.layer_program(1.).unwrap();
+    submit(&mut rt, json!({"layers":[
+        {"op":"put","layer":{"id":1,"rect":[0,0,16,16],"paint":{"kind":"solid","color":[255,0,0,255]}}},
+        {"op":"put","layer":{"id":2,"rect":[0,0,16,16],"order":[1,0],"paint":{"kind":"backdrop"},"filter":{"program":program}}},
+        {"op":"put","layer":{"id":3,"rect":[0,0,16,16],"order":[2,0],"paint":{"kind":"backdrop","history":true}}}
+    ]}));
+    assert!(matches!(
+        rt.host.begin_layer_prefix_image(ClientId(1), [16, 16], [3, 0]),
+        Err(crysirror_core::Error::Unsupported(_))
+    ));
+    let mut job = rt.host.begin_layer_prefix_image(ClientId(1), [16, 16], [2, 0]).unwrap();
+    submit(&mut rt, json!({"layers":[{"op":"remove","id":1},{"op":"remove","id":2},{"op":"remove","id":3}]}));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let image = loop {
+        rt.tick(0, Default::default()).unwrap();
+        rt.prepare_canvas_images(|request, assets| {
+            renderer.snapshot_readback(assets, request.client, request.size, &request.layers)
+        }).unwrap();
+        match job.poll().unwrap() {
+            ImageProcessState::Ready(image) => break image,
+            ImageProcessState::Failed(reason) => panic!("{reason}"),
+            ImageProcessState::Pending => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    for pixel in image.rgba().chunks_exact(4) {
+        assert_eq!(pixel[3], 255);
+        assert!(pixel[..3].iter().all(|v| v.abs_diff(76) <= 1), "{pixel:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter; execute explicitly"]
 fn frozen_canvas_composes_overlapping_children_before_group_opacity() {
     let (_root, mut rt, mut r) = fixture();
     submit(&mut rt,json!({"layers":[

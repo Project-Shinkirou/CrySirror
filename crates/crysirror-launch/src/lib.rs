@@ -13,5 +13,7 @@ pub mod detect;
 pub mod input_track;
 pub mod integrated_roots;
 pub mod nls;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod siglus_saves;
 pub mod source_path;
 pub mod virtual_window;
