@@ -18,25 +18,33 @@ mod flash;
 mod minori;
 mod exhibit;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "rpg-engines")]
 mod rgss;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "rpg-engines")]
 mod rpg2k;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "rpg-engines")]
 mod wolf;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "rpg-engines")]
 mod rmmv;
 #[cfg(not(target_arch = "wasm32"))]
 mod vnm;
 #[cfg(not(target_arch = "wasm32"))]
 mod renpy;
+#[cfg(feature = "simulation-engines")]
 mod amanatsu;
 #[cfg(feature = "unity-player")]
 mod unity;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "naughty-dog")]
 mod naughty_dog;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "simulation-engines")]
 mod cm3d2;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "simulation-engines")]
 mod com3d2;
 #[cfg(not(target_arch = "wasm32"))]
 mod cmvs;
@@ -60,6 +68,7 @@ mod willplus;
 #[cfg(not(target_arch = "wasm32"))]
 mod aoi;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "rpg-engines")]
 mod srpgstudio;
 #[cfg(not(target_arch = "wasm32"))]
 mod artemis;
@@ -321,8 +330,10 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         return catsystem2(dir,&local,&name,prefix,&format!("{config}/{startup}"));
     }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "simulation-engines")]
     if let Some(plan) = com3d2::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "simulation-engines")]
     if let Some(plan) = cm3d2::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = renpy::detect(dir, &name)? { return Ok(plan); }
@@ -332,17 +343,23 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = tyrano::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = exhibit::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     if let Some(plan) = rgss::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     if let Some(plan) = rpg2k::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     if let Some(plan) = wolf::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     if let Some(plan) = rmmv::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = vnm::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(feature = "simulation-engines")]
     if let Some(plan) = amanatsu::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "naughty-dog")]
     if let Some(plan) = naughty_dog::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = system4::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
@@ -371,6 +388,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = aoi::detect(dir,&names,&name)? {return Ok(plan);}
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     if let Some(plan) = srpgstudio::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = artemis::detect(dir,&names,&name)? {return Ok(plan);}

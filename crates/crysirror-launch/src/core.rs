@@ -117,16 +117,21 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_willplus::adapter::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "simulation-engines")]
     crysirror_cm3d2::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_exhibit::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crysirror_rgss::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crysirror_rpg2k::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crysirror_wolf::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crysirror_rmmv::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_vnm::register(&mut registry)?;
@@ -137,14 +142,17 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_tyrano::adapter::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "simulation-engines")]
     crysirror_amanatsu::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_pasture::adapter::register(&mut registry)?;
     #[cfg(feature = "unity-player")]
     crysirror_unity::player::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "naughty-dog")]
     crysirror_naughty_dog::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crysirror_srpgstudio::adapter::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_artemis::adapter::register(&mut registry)?;
@@ -199,12 +207,15 @@ pub fn load_project(path: &Path) -> Result<Project> {
     for c in project.clients.iter().filter(|c| c.adapter == "majiro") {
         serde_json::from_value::<crysirror_majiro::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(feature = "simulation-engines")]
     for c in project.clients.iter().filter(|c| c.adapter == "cm3d2") {
         serde_json::from_value::<crysirror_cm3d2::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(feature = "simulation-engines")]
     for c in project.clients.iter().filter(|c| c.adapter == "amanatsu") {
         serde_json::from_value::<crysirror_amanatsu::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(feature = "naughty-dog")]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_naughty_dog::ENGINE_ID) {
         serde_json::from_value::<crysirror_naughty_dog::Config>(c.config.clone())?.validate()?;
     }
@@ -365,8 +376,10 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crate::rgss_rtp::mount(&mut rt)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "rpg-engines")]
     crate::rgss_rtp::mount_rpg2k(&mut rt)?;
     if plan.mounts.is_empty() {
         return Ok(Core::Plain(rt));
@@ -541,9 +554,11 @@ fn load_fonts_with_override(rt: &mut Runtime, override_font: Option<&[u8]>) -> R
         rt.assets.text.add_font(alias, bytes.to_vec())?;
         rt.host.text.add_font(alias, bytes.to_vec())?;
     }
+    #[cfg(feature = "rpg-engines")]
     if rt.project.clients.iter().any(|client| client.adapter == "rgss") {
         crate::rgss_fonts::load(rt)?;
     }
+    #[cfg(feature = "rpg-engines")]
     if rt.project.clients.iter().any(|client| client.adapter == "rpg2k") {
         crate::rgss_fonts::load_rpg2k(rt)?;
     }

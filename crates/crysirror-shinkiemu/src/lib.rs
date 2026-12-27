@@ -31,7 +31,7 @@ struct Engine {
     configuration: &'static [abi::ConfigField],
 }
 
-const ENGINES: [Engine; 34] = [
+const ENGINES: [Engine; 30] = [
     Engine {
         upstream: "QLIE",
         family: "qlie",
@@ -177,24 +177,6 @@ const ENGINES: [Engine; 34] = [
         configuration: COMMON_CONFIGURATION,
     },
     Engine {
-        upstream: "CM3D2",
-        family: "cm3d2",
-        plugin: "crysirror-cm3d2",
-        configuration: THREE_D_CONFIGURATION,
-    },
-    Engine {
-        upstream: "COM3D2",
-        family: "com3d2",
-        plugin: "crysirror-com3d2",
-        configuration: THREE_D_CONFIGURATION,
-    },
-    Engine {
-        upstream: "AmanatsuLocation",
-        family: "amanatsu",
-        plugin: "crysirror-amanatsu",
-        configuration: COMMON_CONFIGURATION,
-    },
-    Engine {
         upstream: "Ren'Py",
         family: "renpy",
         plugin: "crysirror-renpy",
@@ -223,12 +205,6 @@ const ENGINES: [Engine; 34] = [
         family: "flash",
         plugin: "crysirror-flash",
         configuration: COMMON_CONFIGURATION,
-    },
-    Engine {
-        upstream: "Naughty Dog (Uncharted 2)",
-        family: "naughty-dog",
-        plugin: "crysirror-naughty-dog",
-        configuration: THREE_D_CONFIGURATION,
     },
     Engine {
         upstream: "YU-RIS",
@@ -782,10 +758,6 @@ static APIS: [abi::CoreApi; ENGINES.len()] = [
     api::<27>(),
     api::<28>(),
     api::<29>(),
-    api::<30>(),
-    api::<31>(),
-    api::<32>(),
-    api::<33>(),
 ];
 static PACKAGE_API: abi::CoreApi = api::<PACKAGE_INDEX>();
 
@@ -935,15 +907,13 @@ fn detect_plan(
     })
 }
 
-// Launch plans preserve the specific script dialect or disc title. Keep
-// those details for the runtime and share one ABI entry per engine family.
+// Launch plans preserve the script dialect behind a shared family entry.
 fn engine_family_name(engine: &str) -> &str {
     match engine {
         "YU-RIS (compiled ysbin)"
         | "YU-RIS (2003 ysbin, script version 119)"
         | "YU-RIS / ERIS (loose source)"
         | "YU-RIS (standalone loose YST)" => "YU-RIS",
-        "Naughty Dog (Uncharted)" | "Naughty Dog (Uncharted 3)" => "Naughty Dog (Uncharted 2)",
         _ => engine,
     }
 }
@@ -1594,8 +1564,8 @@ mod tests {
         );
 
         use crysirror_wgpu::RenderingPath;
-        const RENDER_INDEX: usize = 24;
-        assert_eq!(ENGINES[RENDER_INDEX].plugin, "crysirror-cm3d2");
+        const RENDER_INDEX: usize = 27;
+        assert_eq!(ENGINES[RENDER_INDEX].plugin, "crysirror-unity");
         let rendering = |value| entry(b"rendering_path", abi::VALUE_ENUM, value, 0);
         for (value, expected) in [
             (b"raster".as_slice(), RenderingPath::Raster),
@@ -1986,10 +1956,7 @@ mod tests {
                 "crysirror-qlie" => {
                     expected.extend(["skip_disc_check", "font_locale", "mixed_resource_names"])
                 }
-                "crysirror-cm3d2"
-                | "crysirror-com3d2"
-                | "crysirror-unity"
-                | "crysirror-naughty-dog" => expected.push("rendering_path"),
+                "crysirror-unity" => expected.push("rendering_path"),
                 "crysirror-krkr" => expected.extend(["launch_arguments", "locale"]),
                 "crysirror-softpal" => expected.push("lang"),
                 "crysirror-cmvs" => expected.push("font_face_index"),

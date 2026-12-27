@@ -7,8 +7,11 @@ adapter is based on upstream commit
 
 The YU-RIS entry shares a single ABI table across ERIS source, standalone
 YST, compiled ysbin and script version 119. Launch plans preserve the
-dialect-specific adapter. The Naughty Dog entry also accepts the first and
-third Uncharted disc profiles through the existing title detector.
+dialect-specific adapter. The Shinki native and Web packages disable the launcher's default features.
+The standalone player keeps `rpg-engines` (RPG Maker, WOLF and SRPG Studio),
+`simulation-engines` (CM3D2, COM3D2 and AmanatsuLocation) and `naughty-dog`
+(Uncharted 1–3). The native package enables `unity-player` independently.
+Build each package separately to avoid Cargo feature unification across hosts.
 
 One shared library exposes the CrySirror package descriptor and selects a
 logical engine from the game's installed resources. Sessions use the CrySirror

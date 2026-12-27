@@ -7,6 +7,10 @@ rust-version.workspace = true
 description = "Window-independent CrySirror player: engine detection, launch plans, runtime bootstrap and frame materialization (shared by the desktop and console hosts)"
 
 [features]
+default = ["rpg-engines", "simulation-engines", "naughty-dog"]
+rpg-engines = ["dep:crysirror-rgss", "dep:crysirror-rpg2k", "dep:crysirror-rmmv", "dep:crysirror-wolf", "dep:crysirror-srpgstudio"]
+simulation-engines = ["dep:crysirror-cm3d2", "dep:crysirror-amanatsu"]
+naughty-dog = ["dep:crysirror-naughty-dog"]
 unity-player = ["dep:crysirror-unity"]
 nfs = ["crysirror-network/nfs", "crysirror-siglus-integrated/nfs", "crysirror-bgi-integrated/nfs", "crysirror-softpal/nfs", "crysirror-rfvp-integrated/nfs", "crysirror-cmvs-integrated/nfs"]
 smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bgi-integrated/smb", "crysirror-softpal/smb", "crysirror-rfvp-integrated/smb", "crysirror-cmvs-integrated/smb"]
@@ -16,7 +20,7 @@ crysirror-translation.workspace = true
 crysirror-unity = {workspace=true, optional=true, features=["player"]}
 crysirror-malie.workspace = true
 crysirror-exhibit.workspace = true
-crysirror-amanatsu = { workspace = true, features = ["runtime"] }
+crysirror-amanatsu = { workspace = true, optional = true, features = ["runtime"] }
 crysirror-vita-io.workspace = true
 crysirror-qlie = {workspace=true,features=["runtime"]}
 crysirror-sugarpot = {workspace=true,features=["runtime"]}
@@ -72,7 +76,7 @@ crysirror-kid.workspace = true
 crysirror-leaf.workspace = true
 crysirror-cocos2d.workspace = true
 crysirror-tyrano.workspace = true
-crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
+crysirror-cm3d2 = { workspace = true, optional = true, features = ["runtime"] }
 crysirror-pasture = { workspace = true, features = ["runtime"] }
 crysirror-aoi.workspace = true
 crysirror-livemaker.workspace = true
@@ -80,12 +84,12 @@ crysirror-siglus-integrated.workspace = true
 crysirror-bgi-integrated.workspace = true
 crysirror-softpal.workspace = true
 crysirror-silky.workspace = true
-crysirror-srpgstudio.workspace = true
+crysirror-srpgstudio = { workspace = true, optional = true }
 crysirror-artemis.workspace = true
 crysirror-bishop.workspace = true
 crysirror-script-js.workspace = true
 crysirror-renpy.workspace = true
-crysirror-naughty-dog = { workspace = true, features = ["runtime"] }
+crysirror-naughty-dog = { workspace = true, optional = true, features = ["runtime"] }
 crysirror-cmvs-native = { workspace = true, features = ["std-fs"] }
 crysirror-cmvs-integrated.workspace = true
 crysirror-minori.workspace = true
@@ -96,10 +100,10 @@ crysirror-nscripter.workspace = true
 crysirror-yuris.workspace = true
 crysirror-circus = {workspace=true,features=["runtime"]}
 crysirror-siglus.workspace = true
-crysirror-rgss.workspace = true
-crysirror-rpg2k.workspace = true
-crysirror-wolf.workspace = true
-crysirror-rmmv.workspace = true
+crysirror-rgss = { workspace = true, optional = true }
+crysirror-rpg2k = { workspace = true, optional = true }
+crysirror-wolf = { workspace = true, optional = true }
+crysirror-rmmv = { workspace = true, optional = true }
 crysirror-vnm.workspace = true
 bzip2 = "0.6.1"
 sha2 = "0.10"

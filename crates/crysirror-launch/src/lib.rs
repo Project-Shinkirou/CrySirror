@@ -5,7 +5,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod compressed_archive;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "rpg-engines")]
 mod rgss_rtp;
+#[cfg(feature = "rpg-engines")]
 mod rgss_fonts;
 pub mod core;
 #[cfg(not(target_arch = "wasm32"))]

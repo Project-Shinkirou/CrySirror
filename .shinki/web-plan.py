@@ -52,13 +52,17 @@ def main():
         or descriptor["implementations"] != EXPECTED
         or subset != dict(native, implementations=EXPECTED)
         or not all(item in native["implementations"] for item in EXPECTED)
-        or len(native["implementations"]) != 34
+        or len(native["implementations"]) != 30
+        or any(
+            item["family_id"] in {"amanatsu", "cm3d2", "com3d2", "naughty-dog"}
+            for item in native["implementations"]
+        )
         or len(set(plan["targets"])) != 9
         or len(plan["targets"]) != 9
         or TARGET not in plan["targets"]
     ):
         raise ValueError(
-            "expected the Worker subset, eight native targets and unchanged native inventory"
+            "expected the Worker subset, eight native targets and 30 native VN entries"
         )
     graph = subprocess.check_output(
         [
@@ -84,7 +88,14 @@ def main():
     entries = {line.split()[0] for line in graph.splitlines() if line}
     forbidden = entries.intersection(
         {
-            # Amanatsu uses the serialized-file parser from crysirror-unity.
+            "crysirror-amanatsu",
+            "crysirror-cm3d2",
+            "crysirror-naughty-dog",
+            "crysirror-rgss",
+            "crysirror-rpg2k",
+            "crysirror-rmmv",
+            "crysirror-wolf",
+            "crysirror-srpgstudio",
             # The Unity player and CLR are not registered in this Worker.
             "crysirror-clr",
             "crysirror-script-js",

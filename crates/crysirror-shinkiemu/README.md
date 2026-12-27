@@ -16,7 +16,7 @@ schema. Use the following settings only where the selected schema offers them.
 | Siglus | `font_face_index`, `resource_language` |
 | KiriKiri | `locale`, `launch_arguments` |
 | QLIE | `font_locale`, `mixed_resource_names`, `skip_disc_check` |
-| CM3D2, COM3D2, Unity, Naughty Dog | `rendering_path` |
+| Unity | `rendering_path` |
 
 The RFVP integrated runtime uses the selected encoding for HCB detection
 and gameplay. Its native font override applies to the default font. External

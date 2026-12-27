@@ -14,7 +14,7 @@ crate-type = ["rlib", "cdylib"]
 serde_json.workspace = true
 anyhow.workspace = true
 crysirror-core.workspace = true
-crysirror-launch = { path = "../crysirror-launch", features = ["unity-player"] }
+crysirror-launch = { path = "../crysirror-launch", default-features = false, features = ["unity-player"] }
 crysirror-wgpu.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
