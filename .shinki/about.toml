@@ -18,3 +18,13 @@ workarounds = ["ring", "rustls", "unicode-ident"]
 # The locked jpeg-encoder ships its IJG notice inside src/fdct.rs.
 [jpeg-encoder]
 accepted = ["IJG"]
+
+# cfg_block 0.1.1 (locked crate SHA-256 18758054972164c3264f7c8386f5fc6da6114cb46b619fd365d4e3b2dc3ae487)
+# https://github.com/pluots/cfg_block/blob/862de24b007bcf5ca036579c16e57d4df440c8ae/LICENSE
+# Preserve Trevor Gross's Apache-2.0 notice, which is a short license-file.
+[cfg_block.clarify]
+license = 'Apache-2.0'
+[[cfg_block.clarify.files]]
+path = 'LICENSE'
+checksum = '408bbc4d10bdf74d8c9b74b64ea4910603257e24133da18edc4d16198e3b4010'
+license = 'Apache-2.0'
