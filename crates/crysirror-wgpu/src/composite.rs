@@ -46,7 +46,7 @@ fn prefetch_input(assets: &mut Assets, primitives: &[Primitive]) -> Result<()> {
 pub(super) struct CompositePipeline {
     extended: std::sync::atomic::AtomicBool,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    pipeline: crate::pipeline::LazyPipeline,
 }
 
 pub(super) struct Compositor {
@@ -111,26 +111,28 @@ impl CompositePipeline {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("subtree crossfade"),
-            layout: Some(&pl),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
+        let pipeline = crate::pipeline::lazy_pipeline(d, &pl, &shader, move |d, layout, shader| {
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("subtree crossfade"),
+                layout: Some(layout),
+                cache: None,
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+            })
         });
         Self {
             layout, pipeline,

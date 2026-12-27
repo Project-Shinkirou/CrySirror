@@ -75,12 +75,12 @@ struct LayerOutput {
 }
 
 pub(super) struct PuppetPipelines {
-    parts: HashMap<(PartBlend, ClipMode, bool), wgpu::RenderPipeline>,
-    mask: wgpu::RenderPipeline,
-    coverage_writer: wgpu::RenderPipeline,
-    resolve: [wgpu::RenderPipeline; 2],
+    parts: HashMap<(PartBlend, ClipMode, bool), crate::pipeline::LazyPipeline>,
+    mask: crate::pipeline::LazyPipeline,
+    coverage_writer: crate::pipeline::LazyPipeline,
+    resolve: [crate::pipeline::LazyPipeline; 2],
     /// Resolves layers into `premul`-format outputs.
-    resolve_layer: [wgpu::RenderPipeline; 2],
+    resolve_layer: [crate::pipeline::LazyPipeline; 2],
     premul: wgpu::TextureFormat,
 }
 
@@ -144,16 +144,6 @@ impl PuppetPipelines {
             bind_group_layouts: &[Some(texture_layout), Some(texture_layout), Some(texture_layout)],
             immediate_size: 0,
         });
-        let region_origin = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<BackdropInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![3 => Uint32x4, 4 => Uint32, 5 => Float32x4, 6 => Uint32],
-        };
-        let vertex = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 7 => Float32x3, 8 => Float32x2],
-        };
         let face = |compare, pass_op| wgpu::StencilFaceState { compare, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op };
         let depth = |compare, pass_op| wgpu::DepthStencilState {
             format: STENCIL,
@@ -162,17 +152,15 @@ impl PuppetPipelines {
             stencil: wgpu::StencilState { front: face(compare, pass_op), back: face(compare, pass_op), read_mask: 0xff, write_mask: 0xff },
             bias: Default::default(),
         };
-        let pipeline = |label: &str, stored: bool, mode: Option<PartBlend>, mask: ClipMode, target: wgpu::ColorTargetState, ds: Option<wgpu::DepthStencilState>| {
-            let plain = [Some(vertex.clone())];
-            let buffered = [Some(vertex.clone()), Some(region_origin.clone())];
+        let pipeline = |label: &'static str, stored: bool, mode: Option<PartBlend>, mask: ClipMode, target: wgpu::ColorTargetState, ds: Option<wgpu::DepthStencilState>| {
             let covered = matches!(mask, ClipMode::Coverage | ClipMode::InverseCoverage);
-            let (vs, fs, layout, buffers) = match (mode, covered) {
-                (Some(b), true) if b.reads_destination() => ("vs_backdrop", "fs_destination_covered", &covered_backdrop_layout, buffered.as_slice()),
-                (Some(b), false) if b.reads_destination() => ("vs_backdrop", "fs_destination", &backdrop_layout, buffered.as_slice()),
-                (Some(_), true) => ("vs_part", "fs_covered", &backdrop_layout, plain.as_slice()),
-                (Some(_), false) => ("vs_part", "fs_part", &layout, plain.as_slice()),
-                (None, true) => ("vs_part", "fs_coverage", &layout, plain.as_slice()),
-                (None, false) => ("vs_part", "fs_mask", &layout, plain.as_slice()),
+            let (vs, fs, layout, needs_origin) = match (mode, covered) {
+                (Some(b), true) if b.reads_destination() => ("vs_backdrop", "fs_destination_covered", &covered_backdrop_layout, true),
+                (Some(b), false) if b.reads_destination() => ("vs_backdrop", "fs_destination", &backdrop_layout, true),
+                (Some(_), true) => ("vs_part", "fs_covered", &backdrop_layout, false),
+                (Some(_), false) => ("vs_part", "fs_part", &layout, false),
+                (None, true) => ("vs_part", "fs_coverage", &layout, false),
+                (None, false) => ("vs_part", "fs_mask", &layout, false),
             };
             let destination_effect = match mode {
                 Some(PartBlend::ColorDodge) => 1.,
@@ -182,20 +170,34 @@ impl PuppetPipelines {
                 Some(PartBlend::Cubism { .. }) => 5.,
                 _ => 0.,
             };
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), targets: &[Some(target)], compilation_options: wgpu::PipelineCompilationOptions { constants: &[
-                    ("stored_channels", f64::from(stored)),
-                    ("saturate_source", f64::from(stored && mode == Some(PartBlend::Normal))),
-                    ("invert_coverage", f64::from(mask == ClipMode::InverseCoverage)),
-                    ("destination_effect", destination_effect),
-                ], ..Default::default() } }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: ds,
-                multisample: Default::default(),
-                multiview_mask: None,
+            crate::pipeline::lazy_pipeline(d, layout, &shader, move |d, layout, shader| {
+                let region_origin = wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BackdropInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![3 => Uint32x4, 4 => Uint32, 5 => Float32x4, 6 => Uint32],
+                };
+                let vertex = wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 7 => Float32x3, 8 => Float32x2],
+                };
+                let attributes = [Some(vertex), Some(region_origin)];
+                let buffers = &attributes[..if needs_origin { 2 } else { 1 }];
+                d.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState { module: shader, entry_point: Some(vs), buffers, compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(fs), targets: &[Some(target)], compilation_options: wgpu::PipelineCompilationOptions { constants: &[
+                        ("stored_channels", f64::from(stored)),
+                        ("saturate_source", f64::from(stored && mode == Some(PartBlend::Normal))),
+                        ("invert_coverage", f64::from(mask == ClipMode::InverseCoverage)),
+                        ("destination_effect", destination_effect),
+                    ], ..Default::default() } }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: ds,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                })
             })
         };
         let mut parts = HashMap::new();
@@ -227,16 +229,20 @@ impl PuppetPipelines {
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::RED,
             }, None);
-        let resolve_to = |format: wgpu::TextureFormat| [false, true].map(|stored| d.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
-            label: Some("puppet resolve"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_unpremultiply"), targets: &[Some(format.into())], compilation_options: wgpu::PipelineCompilationOptions { constants: &[("stored_channels", f64::from(stored))], ..Default::default() } }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-        }));
+        let resolve_to = |format: wgpu::TextureFormat| [false, true].map(|stored| {
+            crate::pipeline::lazy_pipeline(d, &layout, &shader, move |d, layout, shader| {
+                d.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
+                    label: Some("puppet resolve"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState { module: shader, entry_point: Some("vs_full"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some("fs_unpremultiply"), targets: &[Some(format.into())], compilation_options: wgpu::PipelineCompilationOptions { constants: &[("stored_channels", f64::from(stored))], ..Default::default() } }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                })
+            })
+        });
         let resolve = resolve_to(output);
         let resolve_layer = resolve_to(premul);
         Self {
@@ -663,4 +669,32 @@ impl PuppetRenderer {
         }
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter; execute explicitly"]
+fn shared_draw_pipelines_compile_only_the_requested_variants() {
+    use std::sync::{Arc, LazyLock};
+
+    let gpu = Arc::new(pollster::block_on(crate::Gpu::request(&wgpu::Instance::default(), None)).unwrap());
+    let renderer = crate::Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let slots = &renderer.draw_pipelines;
+    let shared = Arc::clone(slots);
+    let parts = &slots.puppet.parts;
+    assert!(!parts.is_empty());
+    assert!(parts.values().all(|p| LazyLock::get(p).is_none()));
+    assert!(slots.quad_pipelines.iter().all(|p| LazyLock::get(p).is_none()));
+    assert!(slots.filtered_pipelines.iter().all(|p| LazyLock::get(p).is_none()));
+    assert!(LazyLock::get(&slots.mesh_pipeline).is_none());
+    assert!(LazyLock::get(&slots.ray_composite_pipeline).is_none());
+
+    let first = LazyLock::force(&slots.quad_pipelines[0]);
+    assert!(std::ptr::eq(first, LazyLock::force(&shared.quad_pipelines[0])));
+    assert!(LazyLock::get(&slots.filtered_pipelines[0]).is_none());
+    assert!(parts.values().all(|p| LazyLock::get(p).is_none()));
+
+    let key = (PartBlend::Normal, ClipMode::None, false);
+    let part = LazyLock::force(&parts[&key]);
+    assert!(std::ptr::eq(part, LazyLock::force(&shared.puppet.parts[&key])));
+    assert_eq!(parts.values().filter(|p| LazyLock::get(p).is_some()).count(), 1);
 }

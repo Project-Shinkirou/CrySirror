@@ -24,13 +24,13 @@ pub(super) struct TransitionPipelines {
     format: wgpu::TextureFormat,
     raw_format: wgpu::TextureFormat,
     present_layout: wgpu::BindGroupLayout,
-    copy_pipeline: wgpu::RenderPipeline,
+    copy_pipeline: crate::pipeline::LazyPipeline,
     /// The copy into an 8-bit UNORM display that needs explicit sRGB encoding.
-    encode_pipeline: wgpu::RenderPipeline,
-    decode_pipeline: wgpu::RenderPipeline,
+    encode_pipeline: crate::pipeline::LazyPipeline,
+    decode_pipeline: crate::pipeline::LazyPipeline,
     wipe_layout: wgpu::BindGroupLayout,
-    wipe_pipeline: wgpu::RenderPipeline,
-    ordered_dither_pipeline: wgpu::RenderPipeline,
+    wipe_pipeline: crate::pipeline::LazyPipeline,
+    ordered_dither_pipeline: crate::pipeline::LazyPipeline,
     sampler: wgpu::Sampler,
     black: wgpu::TextureView,
     white: wgpu::TextureView,
@@ -113,26 +113,28 @@ impl TransitionPipelines {
             bind_group_layouts: &[Some(&present_layout)],
             immediate_size: 0,
         });
-        let present = |entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
-                label: Some("present"),
-                layout: Some(&present_pl),
-                vertex: wgpu::VertexState {
-                    module: &present_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &present_shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(format.into())],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
+        let present = |entry: &'static str| {
+            crate::pipeline::lazy_pipeline(device, &present_pl, &present_shader, move |device, layout, shader| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
+                    label: Some("present"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(format.into())],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                })
             })
         };
         let copy_pipeline = present("fs_copy");
@@ -177,42 +179,18 @@ impl TransitionPipelines {
             bind_group_layouts: &[Some(&wipe_layout)],
             immediate_size: 0,
         });
-        let wipe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
-            label: Some("siglus wipe"),
-            layout: Some(&wipe_pl),
-            vertex: wgpu::VertexState {
-                module: &wipe_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &wipe_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(raw_format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-        });
-        let dither_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("engine ordered dither"),
-            source: wgpu::ShaderSource::Wgsl(crysirror_shaders::wgsl::ORDERED_DITHER.into()),
-        });
-        let ordered_dither_pipeline =
+        let wipe_pipeline = crate::pipeline::lazy_pipeline(device, &wipe_pl, &wipe_shader, move |device, layout, shader| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
-                label: Some("engine ordered dither"),
-                layout: Some(&wipe_pl),
+                label: Some("siglus wipe"),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
-                    module: &dither_shader,
+                    module: shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &dither_shader,
+                    module: shader,
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(raw_format.into())],
@@ -221,6 +199,34 @@ impl TransitionPipelines {
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
+            })
+        });
+        let dither_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("engine ordered dither"),
+            source: wgpu::ShaderSource::Wgsl(crysirror_shaders::wgsl::ORDERED_DITHER.into()),
+        });
+        let ordered_dither_pipeline =
+            crate::pipeline::lazy_pipeline(device, &wipe_pl, &dither_shader, move |device, layout, shader| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: None,
+                    label: Some("engine ordered dither"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(raw_format.into())],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                })
             });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wipe sampler"),
@@ -506,7 +512,7 @@ mod tests {
         ));
         let size = [8, 8];
         let target = pipelines.frame_tex(&gpu.device, size);
-        let mut presentation = Transitions::new(pipelines, false);
+        let mut presentation = Transitions::new(pipelines.clone(), false);
         presentation.begin(&gpu.device, size);
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -514,6 +520,8 @@ mod tests {
         let frames = presentation.frames.as_ref().unwrap();
         assert!(frames.has_last);
         assert!(frames.out.is_none());
+        assert!(std::sync::LazyLock::get(&pipelines.copy_pipeline).is_some());
+        assert!(std::sync::LazyLock::get(&pipelines.wipe_pipeline).is_none());
 
         let wipe = TransitionFrame {
             owner: 1, serial: 1, code: 0, options: [0; 16], progress: 0.5,
@@ -521,6 +529,8 @@ mod tests {
         };
         presentation.finish(&gpu.device, &mut encoder, &target.render, Some(&wipe), size);
         assert!(presentation.frames.as_ref().unwrap().out.is_some());
+        assert!(std::sync::LazyLock::get(&pipelines.wipe_pipeline).is_some());
+        assert!(std::sync::LazyLock::get(&pipelines.ordered_dither_pipeline).is_none());
         gpu.queue.submit([encoder.finish()]);
     }
 

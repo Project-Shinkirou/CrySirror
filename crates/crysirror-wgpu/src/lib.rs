@@ -346,7 +346,7 @@ fn filter_sampling(record:&mut FilterGpu,sampling:crysirror_scene::layer::ImageS
     }
     record.c[3]=flags as f32;
 }
-/// Immutable pipeline handles and compatible layouts for one device and output
+/// Lazy pipeline slots and compatible layouts for one device and output
 /// format. Isolated subtree renderers share these objects with their parent.
 /// Render targets, uniforms, texture caches and temporal state stay per renderer.
 struct DrawPipelines {
@@ -355,13 +355,13 @@ struct DrawPipelines {
     transition: Arc<transition::TransitionPipelines>,
     camera_layout: wgpu::BindGroupLayout,
     quad_shader: wgpu::ShaderModule,
-    quad_pipelines: Vec<wgpu::RenderPipeline>,
-    filtered_pipelines: Vec<wgpu::RenderPipeline>,
-    rgba_add_pipeline: wgpu::RenderPipeline,
-    rgba_subtract_pipeline: wgpu::RenderPipeline,
-    stored_pipeline: wgpu::RenderPipeline,
-    mesh_pipeline: wgpu::RenderPipeline,
-    ray_composite_pipeline: wgpu::RenderPipeline,
+    quad_pipelines: Vec<crate::pipeline::LazyPipeline>,
+    filtered_pipelines: Vec<crate::pipeline::LazyPipeline>,
+    rgba_add_pipeline: crate::pipeline::LazyPipeline,
+    rgba_subtract_pipeline: crate::pipeline::LazyPipeline,
+    stored_pipeline: crate::pipeline::LazyPipeline,
+    mesh_pipeline: crate::pipeline::LazyPipeline,
+    ray_composite_pipeline: crate::pipeline::LazyPipeline,
     coverage_layout: wgpu::BindGroupLayout,
     filter_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
@@ -713,57 +713,56 @@ impl DrawPipelines {
                     operation:if blend==Blend::Subtract {wgpu::BlendOperation::ReverseSubtract}else{wgpu::BlendOperation::Add}},
                     fixed(wgpu::BlendFactor::One,wgpu::BlendFactor::One))
             } else {(color,alpha)};
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                cache: None,
-                label: Some("layer compositing"),
-                layout: Some(if filtered {
-                    &filtered_layout
-                } else {
-                    &quad_layout
-                }),
-                vertex: wgpu::VertexState {
-                    module: &quad_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<clip_sampling::LayerVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &LAYER_ATTR,
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &quad_shader,
-                    entry_point: Some(if matches!(blend,Blend::StoredByte{..}) {
-                        "fs_stored"
-                    } else {
-                        match (
-                            filtered,
-                            matches!(
-                                blend,
-                                Blend::Multiply
-                                    | Blend::Screen
-                                    | Blend::Atop
-                                    | Blend::AtopMultiply
-                                    | Blend::AtopScreen
-                            ),
-                        ) {
-                            (false, true) => "fs_premultiply",
-                            (false, false) => "fs_main",
-                            (true, true) => "fs_filtered_premultiply",
-                            (true, false) => "fs_filtered",
-                        }
+            let layout = if filtered { &filtered_layout } else { &quad_layout };
+            crate::pipeline::lazy_pipeline(d, layout, &quad_shader, move |d, layout, shader| {
+                d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    cache: None,
+                    label: Some("layer compositing"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<clip_sampling::LayerVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &LAYER_ATTR,
+                        })],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(if matches!(blend,Blend::StoredByte{..}) {
+                            "fs_stored"
+                        } else {
+                            match (
+                                filtered,
+                                matches!(
+                                    blend,
+                                    Blend::Multiply
+                                        | Blend::Screen
+                                        | Blend::Atop
+                                        | Blend::AtopMultiply
+                                        | Blend::AtopScreen
+                                ),
+                            ) {
+                                (false, true) => "fs_premultiply",
+                                (false, false) => "fs_main",
+                                (true, true) => "fs_filtered_premultiply",
+                                (true, false) => "fs_filtered",
+                            }
+                        }),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState { color, alpha }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
                     }),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState { color, alpha }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                })
             })
         };
         let quad_pipelines: Vec<_> = blends.iter().map(|b| quad_pipeline(*b, false, false)).collect();
@@ -774,69 +773,73 @@ impl DrawPipelines {
             mode: crysirror_image::rgb_lut::ConstantByteBlend::Normal,
             force_source_opaque:false,force_output_opaque:false,
         },true,false);
-        let mesh_pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            cache: None,
-            label: Some("3D opaque"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &mesh_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex3d>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &MESH_ATTR,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &mesh_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
+        let mesh_pipeline = crate::pipeline::lazy_pipeline(d, &mesh_layout, &mesh_shader, move |d, layout, shader| {
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                cache: None,
+                label: Some("3D opaque"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex3d>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &MESH_ATTR,
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+            })
         });
-        let ray_composite_pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            cache: None,
-            label: Some("replace raytraced color"),
-            layout: Some(&quad_layout),
-            vertex: wgpu::VertexState {
-                module: &quad_shader,
-                entry_point: Some("vs_plain"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex2d>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &QUAD_ATTR,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &quad_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
+        let ray_composite_pipeline = crate::pipeline::lazy_pipeline(d, &quad_layout, &quad_shader, move |d, layout, shader| {
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                cache: None,
+                label: Some("replace raytraced color"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_plain"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex2d>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &QUAD_ATTR,
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+            })
         });
         let puppet = Arc::new(puppet::PuppetPipelines::new(
             d,

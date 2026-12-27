@@ -8,6 +8,31 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+// Keep the initializer on the owning worker when WebGPU handles are thread-local.
+#[cfg(target_arch = "wasm32")]
+type Factory = Box<dyn FnOnce() -> wgpu::RenderPipeline>;
+#[cfg(not(target_arch = "wasm32"))]
+type Factory = Box<dyn FnOnce() -> wgpu::RenderPipeline + Send + Sync>;
+
+/// Each slot belongs to one device, output format and shader variant. Dereferencing
+/// at set_pipeline compiles it once, including across shared subtree renderers.
+pub(super) type LazyPipeline = std::sync::LazyLock<wgpu::RenderPipeline, Factory>;
+
+pub(super) fn lazy_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    build: impl FnOnce(&wgpu::Device, &wgpu::PipelineLayout, &wgpu::ShaderModule) -> wgpu::RenderPipeline
+        + Send
+        + Sync
+        + 'static,
+) -> LazyPipeline {
+    let device = device.clone();
+    let layout = layout.clone();
+    let shader = shader.clone();
+    LazyPipeline::new(Box::new(move || build(&device, &layout, &shader)))
+}
+
 /// A render preparation dependency is still pending. Hosts retain their last
 /// completed picture and retry encoding; simulation/input must not be replayed.
 #[derive(Debug)]
