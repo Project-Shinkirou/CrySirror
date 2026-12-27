@@ -317,6 +317,7 @@ impl Session {
         services: ServiceContext,
         game: PathBuf,
         options: Options,
+        #[cfg(windows)] interop: Option<gpu_interop::Output>,
     ) -> Result<(Self, abi::SurfaceInfo), Failure> {
         let shared = Arc::new(Shared::new(services));
         let (ready, startup) = sync_channel(1);
@@ -327,7 +328,7 @@ impl Session {
             .spawn(move || {
                 let font_path = options.font_path.clone();
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    run(&worker_shared, receiver, &game, &ready, options)
+                    run(&worker_shared, receiver, &game, &ready, options, #[cfg(windows)] interop)
                 }))
                 .map_err(|_| worker_failure())
                 .and_then(|result| {
@@ -555,6 +556,7 @@ fn run(
     game: &std::path::Path,
     ready: &SyncSender<abi::SurfaceInfo>,
     options: Options,
+    #[cfg(windows)] mut interop: Option<gpu_interop::Output>,
 ) -> anyhow::Result<()> {
     let font = if options.font_path.is_none() && options.simplified_chinese {
         Some(
@@ -579,13 +581,25 @@ fn run(
         |plan| options.configure(plan),
         || shared.services.is_cancelled(),
     )?;
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let gpu = Arc::new(pollster::block_on(Gpu::request_for(
-        &instance,
-        None,
-        options.rendering_path,
-    ))?);
+    let gpu = Arc::new(pollster::block_on(async {
+        #[cfg(windows)]
+        if let Some(output) = interop.as_ref() {
+            if let Some((_instance, adapter)) = output.host_adapter().await {
+                match Gpu::request_adapter_for(adapter, options.rendering_path).await {
+                    Ok(gpu) => return Ok(gpu),
+                    Err(error) => eprintln!("CrySirror interop device unavailable: {error:#}"),
+                }
+            } else {
+                eprintln!("CrySirror interop adapter unavailable");
+            }
+            interop = None;
+        } else if std::env::var_os("SHINKI_INTEROP_TRACE").is_some() {
+            eprintln!("CrySirror interop was not negotiated");
+        }
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        Gpu::request_for(&instance, None, options.rendering_path).await
+    })?);
     let mut renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.set_rendering_path(options.rendering_path)?;
     player.rt().set_canvas_image_presenter(true);
@@ -599,6 +613,7 @@ fn run(
             &mut player,
             &mut renderer,
             &mut realtime,
+            #[cfg(windows)] &mut interop,
         )
     }));
     let drained = realtime.quiesce(&renderer);
@@ -624,6 +639,7 @@ fn drive(
     player: &mut core::Core,
     renderer: &mut Renderer,
     realtime: &mut core::RealtimeOutput,
+    #[cfg(windows)] interop: &mut Option<gpu_interop::Output>,
 ) -> anyhow::Result<()> {
     player.rt().host.text_input.set_presenter_available(true);
     player.rt().host.text_input.focus(true);
@@ -734,6 +750,32 @@ fn drive(
                 options.window_input.is_some() && WindowInput::has_target(player),
                 Ordering::Release,
             );
+        }
+        #[cfg(windows)]
+        if needs_frame && pacer.delay(Instant::now()).is_zero()
+            && let Some(out)=interop.as_mut().filter(|o|o.active()) {
+            let info=surface_info(canvas,raster);
+            info.validate().map_err(|e|anyhow::anyhow!("invalid interop extent ({e})"))?;
+            let epoch={
+                let output=shared.output.lock().unwrap();
+                let old=output.as_ref().expect("output initialized");
+                let changed=old.info.logical!=info.logical||old.info.raster!=info.raster;
+                old.epoch.checked_add(u64::from(changed)).ok_or_else(||anyhow::anyhow!("output epoch exhausted"))?
+            };
+            let next=generation.checked_add(1).ok_or_else(||anyhow::anyhow!("frame generation exhausted"))?;
+            if let Some(target)=out.acquire(&renderer.gpu.device,&renderer.gpu.queue,canvas.into(),raster.into(),epoch,next){
+                realtime.render_to_target(renderer,player.rt(),crysirror_wgpu::RenderTarget{view:&target.view,size:raster})?;
+                let mut output=shared.output.lock().unwrap();
+                if out.present(target){
+                    let state=output.as_mut().expect("output initialized");
+                    state.epoch=epoch;
+                    state.info=info;
+                    state.frame=None;
+                    generation=next;
+                }
+                pacer.rendered(Instant::now());
+                needs_frame=false;
+            }
         }
         if needs_frame && pacer.delay(Instant::now()).is_zero()
             && realtime.try_render(renderer, player.rt(), raster)?

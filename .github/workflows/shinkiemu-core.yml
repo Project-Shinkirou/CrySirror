@@ -38,9 +38,9 @@ jobs:
               {"target": "aarch64-apple-ios-sim", "runner": "macos-15", "mode": "signed-input"},
               {"target": "x86_64-apple-ios", "runner": "macos-15-intel", "mode": "signed-input"}
             ]') }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@281c8a936f3ee644a36f08f85b73b94b412b80ce
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f
     with:
-      corekit-rev: 281c8a936f3ee644a36f08f85b73b94b412b80ce
+      corekit-rev: de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: ${{ matrix.mode }}

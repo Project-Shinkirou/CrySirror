@@ -82,9 +82,9 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@281c8a936f3ee644a36f08f85b73b94b412b80ce
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f
     with:
-      corekit-rev: 281c8a936f3ee644a36f08f85b73b94b412b80ce
+      corekit-rev: de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
       mode: ${{ matrix.mobile && 'signed-input' || 'standalone' }}
@@ -108,9 +108,9 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@281c8a936f3ee644a36f08f85b73b94b412b80ce
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f
     with:
-      corekit-rev: 281c8a936f3ee644a36f08f85b73b94b412b80ce
+      corekit-rev: de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f
       plugin-id: CrySirror
       attribution: ${{ needs.preflight.outputs.attribution }}
       targets: ${{ needs.preflight.outputs.targets }}

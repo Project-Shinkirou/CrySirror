@@ -599,6 +599,22 @@ impl RealtimeOutput {
         Ok(true)
     }
 
+    /// Direct presentation uses the same frozen frame and asset lifetimes as readback.
+    pub fn render_to_target(
+        &mut self,
+        renderer: &mut Renderer,
+        rt: &mut Runtime,
+        target: crysirror_wgpu::RenderTarget<'_>,
+    ) -> Result<()> {
+        rt.finish_vfx_offline()?;
+        let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
+        let (scene, surfaces) = install_render_snapshot(renderer, rt, snapshot)?;
+        let (logical, background) = (rt.project.canvas, rt.project.background);
+        rt.assets.with_frame_surfaces(surfaces, |assets| {
+            renderer.render(&scene, assets, target, logical, background)
+        })
+    }
+
     /// Poll without waiting for GPU completion. Frames are delivered in submission order.
     pub fn poll(&mut self, renderer: &Renderer) -> Result<Option<RealtimeFrame>> {
         self.readback.poll(renderer)

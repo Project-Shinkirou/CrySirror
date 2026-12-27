@@ -1037,7 +1037,8 @@ unsafe extern "C" fn open<const INDEX: usize>(
         }
         detect::<INDEX>(path, options.nls.as_deref(), false)?;
         session::check_cancelled(&services)?;
-        let (session, surface) = Session::start(services, path.to_owned(), options)?;
+        let (session, surface) = Session::start(services, path.to_owned(), options,
+            #[cfg(windows)] unsafe { gpu_interop::Output::negotiate(request,gpu_interop::Format::SrgbView) })?;
         if let Err(cause) = session.check_cancelled() {
             session.stop()?;
             return Err(cause);

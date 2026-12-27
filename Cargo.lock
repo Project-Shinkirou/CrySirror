@@ -4190,6 +4190,7 @@ dependencies = [
  "shinki-emu-abi",
  "shinki-emu-build",
  "shinki-emu-sdk",
+ "shinki-emu-wgpu-interop-30",
  "tempfile",
  "wgpu",
 ]
@@ -7797,6 +7798,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lhash"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab873da07ef84ecfcd1b180c080ed2481bcc4c1c8a6c006e4829ec080e38b1fc"
+
+[[package]]
 name = "lib-ruby-parser"
 version = "4.0.6+ruby-3.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8089,6 +8096,15 @@ name = "lzxd"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c17f346186eccb574ba5581acefc514f0c70a642db4f96e245034a0a158a7168"
+
+[[package]]
+name = "mach-dxcompiler-rs"
+version = "0.1.8+2026.10.26-141dd7f.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f6996b121553386b3e8746283f6d3b0032ee892c66237ec0bb445863cc77917"
+dependencies = [
+ "lhash",
+]
 
 [[package]]
 name = "mach2"
@@ -11546,7 +11562,7 @@ dependencies = [
 [[package]]
 name = "roukaku-byte-source"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=4dcf89ad63e3fe5d851d56c9e072863fefc8def4#4dcf89ad63e3fe5d851d56c9e072863fefc8def4"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=0ab1e4b5dbee880bc13bc37de6c20844b2688534#0ab1e4b5dbee880bc13bc37de6c20844b2688534"
 dependencies = [
  "roukaku-core",
  "schemars",
@@ -11558,7 +11574,7 @@ dependencies = [
 [[package]]
 name = "roukaku-core"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=4dcf89ad63e3fe5d851d56c9e072863fefc8def4#4dcf89ad63e3fe5d851d56c9e072863fefc8def4"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=0ab1e4b5dbee880bc13bc37de6c20844b2688534#0ab1e4b5dbee880bc13bc37de6c20844b2688534"
 dependencies = [
  "blake3",
  "hex",
@@ -11575,7 +11591,7 @@ dependencies = [
 [[package]]
 name = "roukaku-media-core"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=4dcf89ad63e3fe5d851d56c9e072863fefc8def4#4dcf89ad63e3fe5d851d56c9e072863fefc8def4"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=0ab1e4b5dbee880bc13bc37de6c20844b2688534#0ab1e4b5dbee880bc13bc37de6c20844b2688534"
 dependencies = [
  "roukaku-byte-source",
  "roukaku-core",
@@ -11588,7 +11604,7 @@ dependencies = [
 [[package]]
 name = "roukaku-property-derive"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=4dcf89ad63e3fe5d851d56c9e072863fefc8def4#4dcf89ad63e3fe5d851d56c9e072863fefc8def4"
+source = "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=0ab1e4b5dbee880bc13bc37de6c20844b2688534#0ab1e4b5dbee880bc13bc37de6c20844b2688534"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12539,12 +12555,12 @@ dependencies = [
 [[package]]
 name = "shinki-emu-abi"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=35f7db403eb294afccc65f199e60c99a5656f984#35f7db403eb294afccc65f199e60c99a5656f984"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
 
 [[package]]
 name = "shinki-emu-build"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=35f7db403eb294afccc65f199e60c99a5656f984#35f7db403eb294afccc65f199e60c99a5656f984"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
 dependencies = [
  "anyhow",
  "cc",
@@ -12566,7 +12582,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-input"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=35f7db403eb294afccc65f199e60c99a5656f984#35f7db403eb294afccc65f199e60c99a5656f984"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
 dependencies = [
  "shinki-emu-abi",
 ]
@@ -12574,7 +12590,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-sdk"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=35f7db403eb294afccc65f199e60c99a5656f984#35f7db403eb294afccc65f199e60c99a5656f984"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
 dependencies = [
  "cc",
  "roukaku-media-core",
@@ -12583,6 +12599,16 @@ dependencies = [
  "shinki-emu-input",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "shinki-emu-wgpu-interop-30"
+version = "0.1.0"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
+dependencies = [
+ "shinki-emu-abi",
+ "wgpu",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -15259,6 +15285,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
+ "mach-dxcompiler-rs",
  "naga",
  "naga-types",
  "ndk-sys 0.6.0+11769913",

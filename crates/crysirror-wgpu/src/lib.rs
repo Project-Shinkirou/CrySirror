@@ -155,7 +155,16 @@ impl Gpu {
                 .await
                 .context("no suitable GPU adapter")?
         };
+        Self::request_adapter_for(adapter, path).await
+    }
+    pub async fn request_adapter_for(adapter: wgpu::Adapter, path: RenderingPath) -> Result<Self> {
         let rt = path == RenderingPath::HardwareRaytrace;
+        if rt {
+            anyhow::ensure!(
+                rt_capabilities::report(&adapter, None).available,
+                "selected adapter lacks hardware ray tracing"
+            );
+        }
         let mut limits = if rt {
             rt_capabilities::negotiate_limits(&adapter.limits())?
         } else {
