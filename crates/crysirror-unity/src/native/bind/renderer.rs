@@ -33,6 +33,7 @@ pub(crate) use modern_property_blocks::PropertyBlockOwnership;
 mod modern_sorting;
 mod modern_shared_materials;
 mod modern_skin_bones;
+mod skin_buffers;
 mod modern_skin_root;
 mod legacy_property_block;
 mod legacy_block_arrays55;
@@ -285,6 +286,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_sorting::install(vm, e);
     modern_shared_materials::install(vm, e);
     modern_skin_bones::install(vm, e);
+    skin_buffers::install(vm, e);
     modern_skin_root::install(vm, e);
     on(vm, e, RE, &["get_isVisible"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
@@ -459,11 +461,16 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         props::update_fields(e, id, |f| props::set_field(f, "m_LightmapTilingOffset", managed::Value::Floats(v.to_array().to_vec())))?;
         Ok(None)
     });
-    on(vm, e, RE, &["SetStaticBatchInfo"], 2, false, |e, _, a| {
+    let packed_batch = matches!(e.unity_version.as_str(), "6000.6.12f1" | "6000.7.0f1")
+        && vm.assemblies().any(|(_, module)| module.name == "UnityEngine.CoreModule"
+            && props::mono6::verified_linux_core(e, module.module_version_id));
+    on(vm, e, RE, &["SetStaticBatchInfo"], 2, false, move |e, _, a| {
         let id = e.world()?.id(&a[0])?;
+        // The native setter stores two UInt16 fields even though CIL passes Int32.
+        let field = |v: i32| managed::Value::Int(if packed_batch { i64::from(v as u16) } else { v.into() });
         let mut info = managed::Fields::default();
-        props::set_field(&mut info, "firstSubMesh", managed::Value::Int(a[1].as_i32()?.into()));
-        props::set_field(&mut info, "subMeshCount", managed::Value::Int(a[2].as_i32()?.into()));
+        props::set_field(&mut info, "firstSubMesh", field(a[1].as_i32()?));
+        props::set_field(&mut info, "subMeshCount", field(a[2].as_i32()?));
         props::update_fields(e, id, |f| props::set_field(f, "m_StaticBatchInfo", managed::Value::Struct(info)))?;
         Ok(None)
     });

@@ -28,7 +28,7 @@ impl Globals {
         built_in.iter().position(|(n, _)| *n == name).or_else(|| Some(built_in.len() + self.0.iter().position(|n| n == name)?))
     }
 
-    fn create(&mut self, name: &str) -> usize {
+    pub(crate) fn create(&mut self, name: &str) -> usize {
         self.find(name).unwrap_or_else(|| {
             self.0.push(name.to_owned());
             self.len() - 1

@@ -4,6 +4,8 @@
 pub(crate) mod volume;
 mod introspection;
 mod modern_material;
+pub(super) use modern_material::{install_stack_query, tracking::install as install_tracking};
+pub(crate) use modern_material::tracking::{Changes, GlobalChanges};
 mod legacy_scalar55;
 mod legacy_material_lists55;
 mod legacy_texture_uv55;
@@ -16,6 +18,8 @@ mod sprite_data;
 mod sprite_shapes;
 pub(crate) use sprite_shapes::physics_paths;
 mod pixel_data;
+pub(super) use pixel_data::sample_image;
+pub(super) mod float_plane;
 pub(crate) mod pages;
 pub(crate) mod mips;
 pub(crate) mod textures;
@@ -160,7 +164,7 @@ pub(crate) fn material(e: &Engine, vm: &mut Runtime, id: i32) -> R<std::sync::Ar
 /// Every property the material stores or its shader declares, and the
 /// `_ST` vectors of its textures.
 pub(super) fn property_names(e: &Engine, material: &MaterialData) -> R<Vec<String>> {
-    let mut out: Vec<String> = material.floats.keys().chain(material.colors.keys()).cloned().collect();
+    let mut out: Vec<String> = material.floats.keys().chain(material.integers.keys()).chain(material.colors.keys()).cloned().collect();
     out.extend(material.textures.keys().map(|t| format!("{t}_ST")));
     if let Some(shader) = material.shader {
         out.extend(introspection::info(e, shader)?.properties.iter().map(|p| p.name.clone()));
@@ -177,7 +181,14 @@ pub(super) fn declared_property(e: &Engine, material: &MaterialData, name: &str)
 pub(crate) fn update_material(e: &Engine, vm: &mut Runtime, id: i32, f: impl FnOnce(&mut MaterialData)) -> R<()> {
     let mut m = material(e, vm, id)?;
     f(std::sync::Arc::make_mut(&mut m));
-    e.gfx()?.materials.insert(id, m);
+    let mut gfx = e.gfx()?;
+    let gfx = &mut *gfx;
+    if let Some(changes) = gfx.material_changes.get_mut(&id).filter(|c| c.enabled) {
+        if let Some(previous) = gfx.materials.get(&id) {
+            changes.record_keywords(&previous.keywords, &m.keywords);
+        }
+    }
+    gfx.materials.insert(id, m);
     Ok(())
 }
 
@@ -187,10 +198,7 @@ pub(crate) fn shader_name(e: &Engine, id: i32) -> R<String> {
 
 /// `Shader.Find`: loaded shaders, the build's ScriptMapper, then built-ins.
 pub(crate) fn find_shader(e: &Engine, vm: &mut Runtime, name: &str) -> R<Option<i32>> {
-    let found = {
-        let w = e.world()?;
-        w.order.iter().copied().find(|&i| w.objects.get(&i).is_some_and(|o| o.class == CLASS_SHADER && o.name == name))
-    };
+    let found = e.world()?.named_shader(name);
     if found.is_some() {
         return Ok(found);
     }
@@ -214,13 +222,10 @@ pub(crate) fn find_shader(e: &Engine, vm: &mut Runtime, name: &str) -> R<Option<
     }
     for file in ["resources/unity_builtin_extra", "library/unity default resources", "globalgamemanagers.assets"] {
         let Ok(index) = e.files()?.player_file(file) else { continue };
-        let ids: Vec<i64> = e.files()?.files[index].file.objects.iter().filter(|o| o.class_id == CLASS_SHADER).map(|o| o.path_id).collect();
-        for pid in ids {
-            let n = e.files()?.decode(crate::native::assets::Source { file: index, path_id: pid }).ok().map(|f| shader_field_name(&f));
-            if n.as_deref() == Some(name) {
-                let v = loader::load_pptr(e, vm, index, crate::PPtr { file_id: 0, path_id: pid })?;
-                return Ok(e.world()?.try_id(&v));
-            }
+        let shader = e.files()?.fallback_shader(index, name);
+        if let Some(path_id) = shader {
+            let v = loader::load_pptr(e, vm, index, crate::PPtr { file_id: 0, path_id })?;
+            return Ok(e.world()?.try_id(&v));
         }
     }
     // The panel renderer implements the UI Toolkit shaders itself and only
@@ -781,24 +786,37 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let id = e.world()?.id(&a[0])?;
             let n = pname(e, &a[1])?;
             let m = material(e, vm, id)?;
+            if integer {
+                let value = match m.integers.get(&n) {
+                    Some(v) => *v,
+                    None => declared_property(e, &m, &n)?.filter(|(ty, _)| *ty == 5)
+                        .map_or(0, |(_, default)| default[0] as i32),
+                };
+                return Ok(Some(Value::I32(value)));
+            }
             let value = match m.floats.get(&n) {
                 Some(value) => *value,
                 None => declared_property(e, &m, &n)?.filter(|(ty, _)| matches!(ty, 2 | 3))
                     .map_or(0., |(_, default)| default[0]),
             };
-            Ok(Some(if integer { Value::I32(value as i32) } else { Value::F32(value) }))
+            Ok(Some(Value::F32(value)))
         });
     }
     on(vm, e, MA, &["SetFloatImpl", "SetIntImpl"], 2, false, move |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let n = pname(e, &a[1])?;
-        let v = match &a[2] {
-            Value::I32(i) => *i as f32,
-            v => f32_arg(v)?,
-        };
-        update_material(e, vm, id, |m| {
-            m.floats.insert(n, v);
-        })?;
+        let property = a[1].as_i32()?;
+        match &a[2] {
+            Value::I32(i) => modern_material::tracking::write(e, vm, id, property, |m| {
+                m.integers.insert(n, *i);
+            })?,
+            v => {
+                let value = f32_arg(v)?;
+                modern_material::tracking::write(e, vm, id, property, |m| {
+                    m.floats.insert(n, value);
+                })?;
+            }
+        }
         Ok(None)
     });
     let get_color = move |e: &Engine, vm: &mut Runtime, this: &Value, name: &Value, out: &Value, vector: bool| -> R<Option<Value>> {
@@ -1019,6 +1037,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         if keywords2019::active(e) && !g.keyword_registry_2019.reserve(&k) {
             return Ok(None);
         }
+        g.record_global_keyword(&k);
         if !g.global_keywords.contains(&k) {
             g.global_keywords.push(k);
         }
@@ -1030,6 +1049,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         if keywords2019::active(e) && !g.keyword_registry_2019.reserve(&k) {
             return Ok(None);
         }
+        g.record_global_keyword(&k);
         g.global_keywords.retain(|x| *x != k);
         Ok(None)
     });
@@ -1044,17 +1064,18 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, SH, &["SetGlobalFloatImpl", "SetGlobalIntImpl"], 2, true, |e, _, a| {
         let mut g = e.gfx()?;
         let n = g.property_name(a[0].as_i32()?);
-        let v = match &a[1] {
-            Value::I32(i) => *i as f32,
-            v => f32_arg(v)?,
-        };
-        g.global_floats.insert(n, v);
+        match &a[1] {
+            Value::I32(i) => { g.global_integers.insert(n, *i); }
+            v => { g.global_floats.insert(n, f32_arg(v)?); }
+        }
+        g.shader_changes.property(a[0].as_i32()?);
         Ok(None)
     });
     let set_global_vec = |e: &Engine, vm: &mut Runtime, name: &Value, v: &Value, color: bool| -> R<Option<Value>> {
         let c = if color { Vec4::from(e.layouts.color(vm, v)?) } else { e.layouts.vec4(vm, v)? };
         let mut g = e.gfx()?;
         let n = g.property_name(name.as_i32()?);
+        g.shader_changes.property(name.as_i32()?);
         g.global_vectors.insert(n, c);
         Ok(None)
     };
@@ -1065,6 +1086,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let t = e.world()?.try_id(&a[1]);
         let mut g = e.gfx()?;
         let n = g.property_name(a[0].as_i32()?);
+        g.shader_changes.property(a[0].as_i32()?);
         if let Some(t) = t {
             g.global_textures.insert(n, t);
         } else {
@@ -1074,7 +1096,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     };
     on(vm, e, SH, &["SetGlobalTextureImpl", "SetGlobalRenderTextureImpl"], 2, true, set_global_texture);
     on(vm, e, SH, &["SetGlobalRenderTextureImpl"], 3, true, set_global_texture);
-    on(vm, e, SH, &["GetGlobalFloatImpl", "GetGlobalIntImpl"], 1, true, |e, _, a| {
+    on(vm, e, SH, &["GetGlobalIntImpl"], 1, true, |e, _, a| {
+        let g = e.gfx()?;
+        Ok(Some(Value::I32(g.global_integers.get(&g.property_name(a[0].as_i32()?)).copied().unwrap_or(0))))
+    });
+    on(vm, e, SH, &["GetGlobalFloatImpl"], 1, true, |e, _, a| {
         let g = e.gfx()?;
         Ok(Some(Value::F32(g.global_floats.get(&g.property_name(a[0].as_i32()?)).copied().unwrap_or(0.0))))
     });
@@ -1250,6 +1276,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, T2, &["GetPixels"], 5, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let c = read_block(e, id, a[5].as_i32()?, a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?)?;
+        if let Some(colors)=float_plane::block(e,vm,id,a[5].as_i32()?,[a[1].as_i32()?,a[2].as_i32()?,a[3].as_i32()?,a[4].as_i32()?])? {return Ok(Some(colors));}
         color_array(e, vm, &c, false).map(Some)
     });
     on(vm, e, T2, &["GetPixels32"], 1, false, |e, vm, a| {

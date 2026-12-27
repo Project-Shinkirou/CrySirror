@@ -235,6 +235,10 @@ fn textures(vm: &mut Runtime, e: &Shared) {
 /// Meshes hold the full-detail level only.
 fn mesh_lods(vm: &mut Runtime, e: &Shared) {
     const MESH: &str = "UnityEngine.Mesh";
+    // Keep the stock CIL topology checks and native multi-level adapter.
+    if vm.has_any_binding(MESH, "SetLodImpl_Injected", 5, true) {
+        return;
+    }
     on(vm, e, MESH, &["GetLodCount"], 0, INSTANCE, |_, _, _| Ok(Some(Value::I32(1))));
     on(vm, e, MESH, &["SetLodCount"], 1, INSTANCE, |_, _, a| match a[1].as_i32()? {
         1 => Ok(None),

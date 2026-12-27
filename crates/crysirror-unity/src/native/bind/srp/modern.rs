@@ -84,11 +84,11 @@ fn read_planes(image: &[u8], at: usize, count: usize) -> R<Vec<Vec4>> {
         .collect())
 }
 
-fn read_i32s(vm: &mut Runtime, ptr: isize, count: i32) -> R<Vec<i32>> {
+fn read_i32s(e: &Engine, vm: &mut Runtime, ptr: isize, count: i32) -> R<Vec<i32>> {
     if count < 0 || (count > 0 && ptr == 0) {
         return Err(host("invalid native index array"));
     }
-    let bytes = vm.read_native(ptr as usize, count as usize * 4)?;
+    let bytes = memory::read(e, vm, ptr as usize, count as usize * 4)?;
     Ok(bytes
         .chunks_exact(4)
         .map(|c| i32::from_ne_bytes(c.try_into().unwrap()))
@@ -100,6 +100,8 @@ fn store(e: &Engine, vm: &mut Runtime, bytes: &[u8]) -> R<usize> {
     if bytes.is_empty() {
         return Ok(0);
     }
+    #[cfg(feature = "il2cpp-guest")]
+    if let Some(ptr) = memory::guest_row(e, bytes)? { return Ok(ptr); }
     let ptr = vm.allocate_domain_storage(bytes.len(), 16)?;
     vm.write_native(ptr, bytes)?;
     e.gfx()?.srp.native_2019.push(ptr);
@@ -300,11 +302,11 @@ fn cull(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
         lights: light_rows.into_iter().map(|r| r.light).collect(),
         probe_map: (0..probe_rows.len() as i32).collect(),
         probes: probe_rows.into_iter().map(|r| r.probe).collect(),
-        objects,
+        objects: objects.into(),
     })?;
     let mut results = (key as i64).to_ne_bytes().to_vec();
     results.extend((owner as u64).to_ne_bytes());
-    vm.write_native(a[2].as_native_int()? as usize, &results)?;
+    memory::write(e, vm, a[2].as_native_int()? as usize, &results)?;
     Ok(None)
 }
 
@@ -375,9 +377,9 @@ fn draw_request(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<DrawRequest> {
     if count > 0 && blocks != 0 {
         let ty = e.managed_type(vm, "UnityEngine.Rendering.RenderStateBlock")?;
         let size = native_size(vm, &ty)?;
-        let types = if types == 0 { vec![0; count as usize] } else { read_i32s(vm, types, count)? };
+        let types = if types == 0 { vec![0; count as usize] } else { read_i32s(e, vm, types, count)? };
         for (i, key) in types.into_iter().enumerate() {
-            let bytes = vm.read_native(blocks as usize + i * size, size)?;
+            let bytes = memory::read(e, vm, (blocks as usize).checked_add(i * size).ok_or_else(||host("state block offset"))?, size)?;
             let block = vm.native_value_from_image(&ty, &bytes)?;
             // The first matching block applies.
             let state = context::state(vm, &block)?;
@@ -426,7 +428,12 @@ fn draw_request(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<DrawRequest> {
 
 fn shadow_request(e: &Engine, vm: &mut Runtime, settings: &Value) -> R<(isize, usize)> {
     let ty = e.managed_type(vm, "UnityEngine.Rendering.ShadowDrawingSettings")?;
-    let settings = vm.native_typed_read(settings.as_native_int()? as usize, &ty)?;
+    // SRP passes the address of the caller's struct. In an IL2CPP player
+    // this can point into the guest stack rather than a CLR pin.
+    let address = settings.as_native_int()? as usize;
+    let size = native_size(vm, &ty)?;
+    let bytes = memory::read(e, vm, address, size)?;
+    let settings = vm.native_value_from_image(&ty, &bytes)?;
     let results = member(vm, &settings, "m_CullingResults")?;
     let key = member(vm, &results, "ptr")?.as_native_int()?;
     let light = member(vm, &settings, "m_LightIndex")?.as_i32()?;
@@ -437,8 +444,8 @@ fn shadow_request(e: &Engine, vm: &mut Runtime, settings: &Value) -> R<(isize, u
 /// What a `RendererList` (2021.2) draws when a command buffer replays it.
 #[derive(Clone)]
 pub(super) enum RendererList {
-    Draw(DrawRequest),
-    Shadows(isize, usize),
+    Draw(DrawRequest, super::prepare::Preparation),
+    Shadows(isize, usize, super::prepare::Preparation),
     Skybox(i32),
     /// Overlays the player composes itself, and editor overlays.
     Overlay,
@@ -474,22 +481,77 @@ fn list(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<Option<RendererList>>
 
 pub(crate) fn capture_list(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<Option<Queued2019>> {
     Ok(Some(match list(e, vm, handle)?.ok_or_else(|| host("invalid or expired RendererList"))? {
-        RendererList::Draw(request) => Queued2019::Draw(request),
-        RendererList::Shadows(key, light) => Queued2019::Shadows(key, light),
+        RendererList::Draw(request, job) => Queued2019::ListDraw(request, job),
+        RendererList::Shadows(key, light, job) => Queued2019::ListShadows(key, light, job),
         RendererList::Skybox(cam) => Queued2019::Skybox(cam),
         RendererList::Overlay => return Ok(None),
     }))
 }
 
+fn prepare_lists(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    context::valid_2019(e, vm, &a[0])?;
+    let input = deref(vm, &a[1])?;
+    let values = if let Value::Object(list) = input {
+        vm.list_values(list)?
+    } else {
+        let ty = e.managed_type(vm, "UnityEngine.Rendering.RendererList")?;
+        let input_type = vm.runtime_type(&input)?;
+        if vm.type_name(&input_type)? == "UnityEngine.Bindings.ManagedSpanWrapper" {
+            let start = member(vm, &input, "begin")?.as_native_int()? as usize;
+            let len = member(vm, &input, "length")?.as_i32()? as usize;
+            let stride = native_size(vm, &ty)?;
+            if len > crate::MAX_OBJECTS || stride == 0 {
+                return Err(host("invalid RendererList span"));
+            }
+            if len == 0 { return Ok(None); }
+            let bytes = memory::read(e, vm, start, len.checked_mul(stride).ok_or_else(||host("RendererList size"))?)?;
+            bytes.chunks_exact(stride).map(|b| vm.native_value_from_image(&ty,b)).collect::<R<Vec<_>>>()?
+        } else {
+            let mut list_ty = vm.builtin("System.Collections.Generic.List`1");
+            list_ty.generic_args = vec![ty].into();
+            let list = vm.new_list(&list_ty, Vec::new())?;
+            vm.list_grow_from_readonly_span(list, &input, crate::MAX_OBJECTS)?;
+            vm.list_values(list)?
+        }
+    };
+    // Resolve the entire input while the epoch is current. The worker never
+    // borrows VM objects, the active render target, or a raw guest pointer.
+    let mut jobs = Vec::new();
+    for value in values {
+        let (key, filter, work) = match list(e, vm, &value)? {
+            Some(RendererList::Draw(request,job)) => (request.handle, prepare::Filter::Draw(request),job),
+            Some(RendererList::Shadows(key, light,job)) => (key, prepare::Filter::Shadow(light),job),
+            Some(RendererList::Skybox(_) | RendererList::Overlay) => continue,
+            None => return Err(host("invalid or expired RendererList")),
+        };
+        jobs.push((work,e.gfx()?.srp.get(key)?.objects.clone(),filter));
+    }
+    if jobs.is_empty() {return Ok(None)}
+    let mut g=e.gfx()?;
+    let pool=match &g.srp.preparation_pool {
+        Some(pool) => pool.clone(),
+        None => {
+            let pool=crysirror_tasks::TaskPool::new("unity-srp",2,256).map_err(anyhow_err)?;
+            g.srp.preparation_pool=Some(pool.clone());
+            pool
+        }
+    };
+    drop(g);
+    for (job,objects,filter) in jobs {
+        job.start(&pool,objects,filter)?;
+    }
+    Ok(None)
+}
+
 fn renderer_lists(vm: &mut Runtime, e: &Shared) {
     on(vm, e, CTX, &["CreateRendererList_Internal_Injected"], 10, true, |e, vm, a| {
         let request = draw_request(e, vm, &a[..9])?;
-        new_list(e, vm, &a[9], RendererList::Draw(request))
+        new_list(e, vm, &a[9], RendererList::Draw(request, Default::default()))
     });
     on(vm, e, CTX, &["CreateShadowRendererList_Internal_Injected"], 3, true, |e, vm, a| {
         context::valid_2019(e, vm, &a[0])?;
         let (key, light) = shadow_request(e, vm, &a[1])?;
-        new_list(e, vm, &a[2], RendererList::Shadows(key, light))
+        new_list(e, vm, &a[2], RendererList::Shadows(key, light, Default::default()))
     });
     on(vm, e, CTX, &["CreateSkyboxRendererList_Internal_Injected"], 8, true, |e, vm, a| {
         context::valid_2019(e, vm, &a[0])?;
@@ -506,13 +568,19 @@ fn renderer_lists(vm: &mut Runtime, e: &Shared) {
             new_list(e, vm, &a[arity - 1], RendererList::Overlay)
         });
     }
-    on(vm, e, CTX, &["PrepareRendererListsAsync_Internal_Injected"], 2, true, |_, _, _| Ok(None));
+    on(vm, e, CTX, &["PrepareRendererListsAsync_Internal_Injected"], 2, true, prepare_lists);
     // Invalid -2, empty 0, populated 1.
     on(vm, e, CTX, &["QueryRendererListStatus_Internal_Injected"], 2, true, |e, vm, a| {
         Ok(Some(Value::I32(match list(e, vm, &a[1])? {
             None => -2,
-            Some(RendererList::Draw(r)) => i32::from(e.gfx()?.srp.get(r.handle)?.objects.iter().any(|o| r.selects(o))),
-            Some(RendererList::Shadows(key, light)) => i32::from(e.gfx()?.srp.get(key)?.caster_bounds(light).is_some()),
+            Some(RendererList::Draw(r, job)) => match job.status()? {
+                Some(s) => s,
+                None => i32::from(e.gfx()?.srp.get(r.handle)?.objects.iter().any(|o| r.selects(o))),
+            },
+            Some(RendererList::Shadows(key, light, job)) => match job.status()? {
+                Some(s) => s,
+                None => i32::from(e.gfx()?.srp.get(key)?.caster_bounds(light).is_some()),
+            },
             Some(RendererList::Skybox(_)) => 1,
             Some(RendererList::Overlay) => 0,
         })))
@@ -608,13 +676,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 return Err(host("index map buffer is shorter than the visible count"));
             }
             let bytes = map.iter().flat_map(|i| i.to_ne_bytes()).collect::<Vec<_>>();
-            vm.write_native(a[1].as_native_int()? as usize, &bytes)?;
+            memory::write(e, vm, a[1].as_native_int()? as usize, &bytes)?;
             Ok(None)
         });
     }
     for (name, probes) in [("SetLightIndexMap", false), ("SetReflectionProbeIndexMap", true)] {
         on(vm, e, RESULTS, &[name], 3, true, move |e, vm, a| {
-            let map = read_i32s(vm, a[1].as_native_int()?, a[2].as_i32()?)?;
+            let map = read_i32s(e, vm, a[1].as_native_int()?, a[2].as_i32()?)?;
             let mut g = e.gfx()?;
             let c = g
                 .srp
@@ -713,7 +781,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         }
         let mut attachments = Vec::new();
         for i in 0..count as usize {
-            let bytes = vm.read_native(a[4].as_native_int()? as usize + i * size, size)?;
+            let bytes = memory::read(e, vm, (a[4].as_native_int()? as usize).checked_add(i * size).ok_or_else(||host("attachment offset"))?, size)?;
             let d = vm.native_value_from_image(&ty, &bytes)?;
             attachments.push(Attachment {
                 load: member(vm, &d, "m_LoadAction")?.as_i32()?,
@@ -733,8 +801,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // targets do not hold.
     for arity in [6, 7] {
     on(vm, e, CTX, &["BeginSubPass_Internal"], arity, true, |e, vm, a| {
-        let colors = read_i32s(vm, a[1].as_native_int()?, a[2].as_i32()?)?;
-        let inputs = read_i32s(vm, a[3].as_native_int()?, a[4].as_i32()?)?;
+        let colors = read_i32s(e, vm, a[1].as_native_int()?, a[2].as_i32()?)?;
+        let inputs = read_i32s(e, vm, a[3].as_native_int()?, a[4].as_i32()?)?;
         queue_raw(e, &a[0], Queued2019::SubPass(colors, inputs, bool_arg(&a[5])?))
     });
     }
@@ -855,6 +923,39 @@ fn installed_kks_2019_cull_writes_native_rows_through_original_wrappers() -> any
     let ptr = member(&vm, &results, "ptr")?;
     assert_eq!(vm.invoke_static(core, RESULTS, "GetLightIndexMapSize", &[ptr])?, Some(Value::I32(1)));
 
+    // Exercise the original IntPtr ABI with the current frame's live
+    // culling result, then prove the borrowed address does not survive.
+    let name = "UnityEngine.Rendering.ShadowDrawingSettings";
+    let ty = e.managed_type(&vm, name)?;
+    let settings = named(&e, &mut vm, name, &[
+        ("m_CullingResults", results.clone()), ("m_LightIndex", Value::I32(0)),
+    ])?;
+    let bytes = vm.native_value_image(&ty, &settings)?;
+    let address = vm.allocate_domain_storage(bytes.len(), 8)?;
+    vm.write_native(address, &bytes)?;
+    let shadow_args = [Value::ByRef(ManagedByRef::Boxed(context)), Value::NativeInt(address as isize)];
+    vm.invoke_static(core, CTX, "DrawShadows_Internal_Injected", &shadow_args)?;
+    let key = member(&vm, &results, "ptr")?.as_native_int()?;
+    assert!(matches!(e.gfx()?.srp.pending_2019.last(), Some(Queued2019::Shadows(k, 0)) if *k == key));
+    vm.release_domain_storage(address)?;
+    assert!(shadow_request(&e, &mut vm, &shadow_args[1]).is_err());
+
+    // The script can release a temporary before the context executes
+    // its queue. Exceed the idle pool count with small identical targets.
+    let descriptor = vec![("m_Width",8),("m_Height",8),("m_Format",0),("m_AntiAliasing",1),
+        ("m_VolumeDepth",1),("m_Dimension",2)];
+    let mut held=Vec::new();
+    for _ in 0..10 {
+        let wrapper=rendertexture::temporary(&e,&mut vm,descriptor.clone())?.unwrap();
+        let id=e.world()?.id(&wrapper)?;
+        vm.invoke_static(core,"UnityEngine.RenderTexture","ReleaseTemporary",&[wrapper])?;
+        assert!(!held.contains(&id));
+        held.push(id);
+    }
+    assert!(held.iter().all(|id|e.world().unwrap().objects.contains_key(id)));
+    e.gfx()?.srp.pending_2019.clear();
+    rendertexture::finish_submission(&e,&mut vm)?;
+    assert_eq!(held.iter().filter(|id|e.world().unwrap().objects.contains_key(id)).count(),8);
     // Rows belong to the render loop and are released with it.
     let rows = std::mem::take(&mut e.gfx()?.srp.native_2019);
     for ptr in rows {

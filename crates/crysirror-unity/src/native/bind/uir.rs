@@ -16,6 +16,7 @@
 //!   per frame after cameras (2FB150 from the display loop 793A10);
 //!   device-reset notifications never fire because the device is never lost.
 mod draw;
+pub(crate) mod intermediate;
 mod layout;
 mod mesh;
 mod painter;
@@ -67,6 +68,7 @@ pub(crate) struct Uir {
     class_ids: usize,
     overlay_callback: bool,
     device_events: bool,
+    registering: BTreeMap<i32, Vec<intermediate::Node>>,
 }
 
 impl Uir {
@@ -129,6 +131,14 @@ fn count(value: &Value) -> R<usize> {
     usize::try_from(value.as_i32()?).map_err(|_| host("negative UIR count"))
 }
 
+// Check the multiplication before crossing into guest memory. The guest
+// CPU otherwise allocates a host copy before checking the source mapping.
+fn read_records(e: &Engine, vm: &mut Runtime, addr: usize, count: usize, stride: usize) -> R<Vec<u8>> {
+    let bytes = count.checked_mul(stride).filter(|&len| len <= 64 << 20)
+        .ok_or_else(|| host("oversized UIR record array"))?;
+    super::player_buffer::read(e, vm, addr, bytes)
+}
+
 fn read_i32(bytes: &[u8], at: usize) -> i32 {
     i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
@@ -160,14 +170,20 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             on(vm, e, "UnityEngine.UIElements.ProfilerUIToolkit", &[name], arity, true, |_, _, _| Ok(None));
         }
     }
+    intermediate::install(vm, e);
     mesh::install(vm, e);
     painter::install(vm, e);
     on(vm, e, UTIL, &["AllocateBuffer"], 3, true, |e, _, a| {
         let count = usize::try_from(a[0].as_i32()?).map_err(|_| host("negative UIR buffer size"))?;
         let stride = usize::try_from(a[1].as_i32()?).map_err(|_| host("negative UIR element stride"))?;
+        let size = count.checked_mul(stride).filter(|&s| s<=i32::MAX as usize)
+            .ok_or_else(||host("UIR buffer size overflow"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_|host("UIR buffer allocation failed"))?;
+        bytes.resize(size, 0);
         let mut u = uir(e)?;
         let id = u.handle();
-        u.buffers.insert(id, Arc::new(vec![0; count * stride]));
+        u.buffers.insert(id, Arc::new(bytes));
         Ok(Some(Value::NativeInt(id)))
     });
     on(vm, e, UTIL, &["FreeBuffer"], 1, true, |e, _, a| {
@@ -176,18 +192,18 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, UTIL, &["UpdateBufferRanges"], 5, true, |e, vm, a| {
         let id = a[0].as_native_int()?;
-        let (ranges, count) = (a[1].as_native_int()? as usize, a[2].as_i32()?.max(0) as usize);
-        let start = a[3].as_i32()?.max(0) as usize;
-        let raw = if count == 0 { Vec::new() } else { vm.read_native(ranges, count * 16)? };
+        let (ranges, count) = (a[1].as_native_int()? as usize, count(&a[2])?);
+        let start = usize::try_from(a[3].as_i32()?).map_err(|_| host("negative UIR write offset"))?;
+        let raw = read_records(e, vm, ranges, count, 16)?;
         for r in raw.chunks_exact(16) {
             let offset = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
             let size = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
             let source = u64::from_le_bytes(r[8..16].try_into().unwrap()) as usize;
-            let bytes = vm.read_native(source, size)?;
             let mut u = uir(e)?;
             let buffer = u.buffers.get_mut(&id).ok_or_else(|| host("released UIR buffer"))?;
-            let at = start + offset;
+            let at = start.checked_add(offset).ok_or_else(|| host("UIR write overflow"))?;
             let end = at.checked_add(size).filter(|&n| n <= buffer.len()).ok_or_else(|| host("UIR buffer update outside the buffer"))?;
+            let bytes = super::player_buffer::read(e, vm, source, size)?;
             Arc::make_mut(buffer)[at..end].copy_from_slice(&bytes);
         }
         Ok(None)
@@ -195,15 +211,15 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // {source, destination, ranges of three 32-bit offsets/size, count, flags}.
     on(vm, e, UTIL, &["CopyBufferRanges"], 5, true, |e, vm, a| {
         let count = count(&a[3])?;
-        let raw = if count == 0 { Vec::new() } else { vm.read_native(a[2].as_native_int()? as usize, count * 12)? };
+        let raw = read_records(e, vm, a[2].as_native_int()? as usize, count, 12)?;
         let mut u = uir(e)?;
         let from = u.buffers.get(&a[0].as_native_int()?).cloned().ok_or_else(|| host("released UIR buffer"))?;
         let to = u.buffers.get_mut(&a[1].as_native_int()?).ok_or_else(|| host("released UIR buffer"))?;
         let to = Arc::make_mut(to);
         for r in raw.chunks_exact(12) {
             let [src, dst, size] = [0, 4, 8].map(|at| read_i32(r, at) as u32 as usize);
-            let part = from.get(src..src + size).ok_or_else(|| host("UIR copy outside its source"))?;
-            to.get_mut(dst..dst + size).ok_or_else(|| host("UIR copy outside its destination"))?.copy_from_slice(part);
+            let part = from.get(src..src.saturating_add(size)).ok_or_else(|| host("UIR copy outside its source"))?;
+            to.get_mut(dst..dst.saturating_add(size)).ok_or_else(|| host("UIR copy outside its destination"))?.copy_from_slice(part);
         }
         Ok(None)
     });
@@ -224,7 +240,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let on_block = e.since(2020, 1);
     on(vm, e, UTIL, &["SetVectorArray"], 4, true, move |e, vm, a| {
         let name = super::renderer::prop_name(e, &a[1])?;
-        let bytes = vm.read_native(a[2].as_native_int()? as usize, count(&a[3])? * 16)?;
+        let bytes = read_records(e, vm, a[2].as_native_int()? as usize, count(&a[3])?, 16)?;
         let values: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         if on_block {
             let (pointer, mut block) = super::renderer::block(e, vm, &a[0])?;
@@ -260,7 +276,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, UTIL, &["DrawRanges"], 5, true, |e, vm, a| {
         let stride = count(&a[2])?;
-        let ranges = draw::ranges(vm, &a[3], &a[4])?;
+        let ranges = draw::ranges(e, vm, &a[3], &a[4])?;
         let declaration = vertex::Declaration::fixed_2019(stride);
         draw::submit(e, vm, a[0].as_native_int()?, a[1].as_native_int()?, &declaration, &ranges)?;
         Ok(None)
@@ -271,9 +287,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         if count(&a[2])? != 1 {
             return Err(host("UIR draws use one vertex stream"));
         }
-        let stream = vm.read_native(a[1].as_native_int()? as usize, 8)?;
+        let stream = super::player_buffer::read(e, vm, a[1].as_native_int()? as usize, 8)?;
         let stream = i64::from_le_bytes(stream[..8].try_into().unwrap()) as isize;
-        let ranges = draw::ranges(vm, &a[3], &a[4])?;
+        let ranges = draw::ranges(e, vm, &a[3], &a[4])?;
         let declaration = uir(e)?.declarations.get(&a[5].as_native_int()?).cloned().ok_or_else(|| host("unknown UIR vertex declaration"))?;
         draw::submit(e, vm, a[0].as_native_int()?, stream, &declaration, &ranges)?;
         Ok(None)

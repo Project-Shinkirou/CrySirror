@@ -169,7 +169,6 @@ fn misc(vm: &mut Runtime, e: &Shared) {
         on(vm, e, SH, &["Internal_AddAmbientLight"], 2, STATIC, move |_, vm, a| f(vm, a));
     }
     // Generated text is not kept between frames here.
-    on(vm, e, "UnityEngine.TextCore.Text.TextGenerationInfo", &["DestroyAllTempAllocations"], 0, STATIC, |_, _, _| Ok(None));
     // Jobs have finished once scheduled work is waited for; a manual fence
     // has no work and is complete from the start.
     const JOB: &str = "Unity.Jobs.JobHandle";
@@ -191,9 +190,10 @@ fn misc(vm: &mut Runtime, e: &Shared) {
     if let Some(f) = shared(vm, e, SCREEN, "GetDisplayLayoutImpl", 1, STATIC) {
         on(vm, e, "UnityEngine.DisplayInfo", &["GetLayoutImpl"], 1, STATIC, move |_, vm, a| f(vm, a));
     }
-    if let Some(f) = shared(vm, e, SCREEN, "get_resolutions", 0, STATIC) {
-        on(vm, e, "UnityEngine.DisplayInfo", &["GetResolutionsImpl"], 1, STATIC, move |_, vm, _| f(vm, &[]));
-    }
+    on(vm, e, "UnityEngine.DisplayInfo", &["GetResolutionsImpl"], 1, STATIC, |e, vm, a| {
+        let id = super::runtime::display_index(e, a[0].as_i64()?)?;
+        super::runtime::resolutions(e, vm, id)
+    });
     on(vm, e, SCREEN, &["GetCurrentBackbufferMSAASamplesInternal"], 0, STATIC, |_, _, _| Ok(Some(Value::I32(1))));
     on(vm, e, "UnityEngineInternal.DisplayInternal", &["PrimaryDisplayIndex"], 0, STATIC, |_, _, _| Ok(Some(Value::I32(0))));
     // Transforms are written directly; nothing waits in a hierarchy queue.

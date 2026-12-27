@@ -151,12 +151,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ("multiplyDragByParticleVelocity", "m_Parameters.m_MultiplyDragByParticleVelocity", P::Bool(true)),
         ("vectorField", "m_Parameters.m_VectorField", P::Object),
     ]);
-    for (prop, field) in [
-        ("directionX", "m_DirectionCurveX"), ("directionY", "m_DirectionCurveY"), ("directionZ", "m_DirectionCurveZ"),
-        ("gravity", "m_GravityCurve"), ("rotationSpeed", "m_RotationSpeedCurve"), ("rotationAttraction", "m_RotationAttractionCurve"),
-        ("drag", "m_DragCurve"), ("vectorFieldSpeed", "m_VectorFieldSpeedCurve"), ("vectorFieldAttraction", "m_VectorFieldAttractionCurve"),
-    ] {
-        let path: &'static str = Box::leak(format!("m_Parameters.{field}").into_boxed_str());
+    for (prop, path) in super::particles::force_field::CURVES {
+        if super::particles::force_field::install_pair(vm, e, prop, path) {
+            continue;
+        }
         let get: &'static str = Box::leak(format!("get_{prop}_Injected").into_boxed_str());
         let set: &'static str = Box::leak(format!("set_{prop}_Injected").into_boxed_str());
         on(vm, e, FF, &[get], 1, false, move |e, vm, a| {
@@ -165,8 +163,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
         on(vm, e, FF, &[set], 1, false, move |e, vm, a| set_force_curve(e, vm, a, path));
-        // From 2023 the calls move curves as native pointers inside
-        // `MinMaxCurveBlittable`; the public properties are served instead.
+        // Older instance ABI without the two static pointer calls.
         if e.since(2023, 1) {
             use crysirror_dotnet::clr::runtime::MethodKey;
             let engine = e.clone();

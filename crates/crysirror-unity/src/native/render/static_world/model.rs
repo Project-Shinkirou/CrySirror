@@ -244,11 +244,12 @@ pub(super) fn build(
         .submeshes
         .get(start..end)
         .context("static batch submesh range exceeds mesh")?;
-    for sub in slices {
+    for (offset, sub) in slices.iter().enumerate() {
+        let indices = data.lod_indices(start + offset, geometry.level).context("invalid mesh LOD interval")?;
         if sub.topology == 0 {
             ensure!(
-                sub.indices.len().is_multiple_of(3)
-                    && sub.indices.iter().all(|i| i
+                indices.len().is_multiple_of(3)
+                    && indices.iter().all(|i| i
                         .checked_add(sub.base_vertex)
                         .is_some_and(|v| (v as usize) < mesh.positions.len())),
                 "mesh {name}: invalid triangle index"
@@ -256,11 +257,11 @@ pub(super) fn build(
         }
         mesh.submeshes.push(SubMesh6 {
             first_index: u32::try_from(mesh.indices.len())?,
-            index_count: u32::try_from(sub.indices.len())?,
+            index_count: u32::try_from(indices.len())?,
             topology: sub.topology,
             base_vertex: sub.base_vertex,
         });
-        mesh.indices.extend_from_slice(&sub.indices);
+        mesh.indices.extend_from_slice(indices);
     }
     let index = match &geometry.rig {
         Some(rig) => super::skin::add_mesh(

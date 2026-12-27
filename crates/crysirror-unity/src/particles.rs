@@ -206,14 +206,14 @@ pub fn curve(c: &Fields, t: f32) -> Option<f32> {
 /// A `MinMaxCurve`: `minMaxState` 0 constant, 1 curve, 2 between two
 /// curves, 3 between two constants.
 #[derive(Clone, Copy)]
-struct MinMax<'a>(&'a Fields);
+pub(crate) struct MinMax<'a>(pub(crate) &'a Fields);
 
 impl MinMax<'_> {
     fn state(&self) -> i64 {
         self.0.int("minMaxState").unwrap_or(0)
     }
     /// The value range at normalized time `t`.
-    fn range(&self, t: f32) -> [f32; 2] {
+    pub(crate) fn range(&self, t: f32) -> [f32; 2] {
         let s = f(self.0, "scalar");
         match self.state() {
             1 => {
@@ -268,7 +268,7 @@ fn gradient(g: &Fields, t: f32) -> [f32; 4] {
 
 /// A `MinMaxGradient` (state 0 colour, 1 gradient, 2 two colours, 3 two
 /// gradients, 4 random colour) as its mean at `t`.
-fn minmax_gradient(g: &Fields, t: f32) -> [f32; 4] {
+pub(crate) fn minmax_gradient(g: &Fields, t: f32) -> [f32; 4] {
     let max = || g.fields("maxGradient").map_or([1.; 4], |x| gradient(x, t));
     let min = || g.fields("minGradient").map_or([1.; 4], |x| gradient(x, t));
     let mix = |a: [f32; 4], b: [f32; 4]| [0, 1, 2, 3].map(|i| (a[i] + b[i]) * 0.5);

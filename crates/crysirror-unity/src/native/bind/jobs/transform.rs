@@ -35,7 +35,7 @@ fn accessors(vm: &mut Runtime, e: &Shared, owner: &str) {
                 "SetLocalPosition" => w.set_local_position(id, v)?,
                 _ => {
                     w.tr_mut(id)?.scale = v;
-                    w.mark_changed(id);
+                    w.mark_scale_changed(id);
                 }
             }
             Ok(None)
@@ -61,7 +61,7 @@ fn accessors(vm: &mut Runtime, e: &Shared, owner: &str) {
             let mut w = e.world()?;
             if local {
                 w.tr_mut(id)?.rotation = q.normalize();
-                w.mark_changed(id);
+                w.mark_rotation_changed(id);
             } else {
                 w.set_world_rotation(id, q)?;
             }
@@ -90,7 +90,7 @@ fn accessors(vm: &mut Runtime, e: &Shared, owner: &str) {
             if local {
                 w.set_local_position(id, p)?;
                 w.tr_mut(id)?.rotation = q.normalize();
-                w.mark_changed(id);
+                w.mark_rotation_changed(id);
             } else {
                 w.set_world_position(id, p)?;
                 w.set_world_rotation(id, q)?;

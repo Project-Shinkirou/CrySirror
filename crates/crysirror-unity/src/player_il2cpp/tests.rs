@@ -233,7 +233,11 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         "il2cpp_type_is_byref",
         "il2cpp_class_from_type",
         "il2cpp_class_get_type",
+        "il2cpp_class_value_size",
         "il2cpp_object_header_size",
+        "il2cpp_object_unbox",
+        "il2cpp_format_exception",
+        "il2cpp_format_stack_trace",
         "il2cpp_object_new",
         "il2cpp_object_get_class",
         "il2cpp_object_get_virtual_method",
@@ -460,6 +464,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
             (ty_ops, MockType { kind: 0x12, byref: false, name: "UnityEngine.TestOps", class: cls_ops }),
             (ty_box, MockType { kind: 0x12, byref: false, name: "Game.Boxed`1", class: cls_box }),
             (ty_span, MockType { kind: 0x11, byref: false, name: "UnityEngine.Bindings.ManagedSpanWrapper", class: cls_span }),
+            (0x301e, MockType { kind: 0x11, byref: false, name: "UnityEngine.OwnerView", class: 0x400d }),
             (ty_span_ref, MockType { kind: 0x11, byref: true, name: "UnityEngine.Bindings.ManagedSpanWrapper&", class: cls_span }),
         ] {
             st.types.insert(id, t);
@@ -597,6 +602,14 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
                 ],
             },
         );
+        st.classes.insert(0x400d, MockClass {
+            ptr: 0x400d, image: img_core, ns: "UnityEngine", name: "OwnerView",
+            parent: 0, flags: 0x109, is_valuetype: true, ty: 0x301e,
+            fields: vec![MockField {
+                ptr: 0x5022, name: "owner", ty: ty_go, flags: 0x0006, offset: 16,
+            }],
+            methods: vec![],
+        });
         st.classes.insert(
             cls_vec3,
             MockClass {
@@ -742,6 +755,159 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
                 methods: vec![],
             },
         );
+        let mut resource = st.classes[&cls_box].clone();
+        resource.ptr = 0x4092;
+        resource.ty = 0x3092;
+        resource.name = "NativeResource";
+        resource.fields = vec![MockField { ptr: 0x5059, name: "m_Ptr", ty: ty_intptr, flags: 6, offset: 32 }];
+        st.types.insert(resource.ty, MockType { kind: 0x12, byref: false, name: "Game.NativeResource", class: resource.ptr });
+        let mut operation = resource.clone();
+        operation.ptr = 0x40c1;
+        operation.ty = 0x30c1;
+        operation.ns = "UnityEngine";
+        operation.name = "AsyncOperation";
+        operation.fields[0].ptr = 0x50c1;
+        st.types.insert(operation.ty, MockType { kind: 0x12, byref: false, name: "UnityEngine.AsyncOperation", class: operation.ptr });
+        st.classes.insert(operation.ptr, operation);
+        st.classes.insert(resource.ptr, resource);
+        let mut keyword = st.classes[&cls_vec3].clone();
+        keyword.ptr = 0x4096;
+        keyword.ns = "UnityEngine.Rendering";
+        keyword.name = "GlobalKeyword";
+        keyword.fields = vec![
+            MockField { ptr: 0x5056, name: "m_Index", ty: ty_i32, flags: 6, offset: 24 },
+            MockField { ptr: 0x5055, name: "m_Name", ty: ty_str, flags: 6, offset: 16 },
+        ];
+        keyword.ty = 0x3096;
+        st.types.insert(keyword.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.Rendering.GlobalKeyword", class: keyword.ptr });
+        st.classes.insert(keyword.ptr, keyword);
+        // TextCore.FontReference as reported by the 2021.3.33 Win64 player.
+        let mut font = st.classes[&cls_vec3].clone();
+        font.ptr = 0x40f0;
+        font.ty = 0x30f0;
+        font.ns = "UnityEngine.TextCore.LowLevel";
+        font.name = "FontReference";
+        font.fields = vec![
+            MockField { ptr: 0x50f0, name: "familyName", ty: ty_str, flags: 6, offset: 16 },
+            MockField { ptr: 0x50f1, name: "styleName", ty: ty_str, flags: 6, offset: 24 },
+            MockField { ptr: 0x50f2, name: "faceIndex", ty: ty_i32, flags: 6, offset: 32 },
+            MockField { ptr: 0x50f3, name: "filePath", ty: ty_str, flags: 6, offset: 40 },
+        ];
+        st.types.insert(font.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.TextCore.LowLevel.FontReference", class: font.ptr });
+        st.classes.insert(font.ptr, font);
+        // Sparse metadata harness for an out struct with an array of
+        // string-bearing value records, including a null string element.
+        let mut bone = st.classes[&cls_vec3].clone();
+        bone.ptr=0x40f1;
+        bone.ty=0x30f1;
+        bone.name="HumanBone";
+        bone.fields=vec![
+            MockField { ptr:0x50f4,name:"m_BoneName",ty:ty_str,flags:6,offset:16 },
+            MockField { ptr:0x50f5,name:"m_HumanName",ty:ty_str,flags:6,offset:24 },
+        ];
+        st.types.insert(bone.ty,MockType {kind:0x11,byref:false,name:"UnityEngine.HumanBone",class:bone.ptr});
+        st.classes.insert(bone.ptr,bone);
+        st.types.insert(0x30f2,MockType {kind:0x1d,byref:false,name:"UnityEngine.HumanBone[]",class:0x40f2});
+        let mut desc=st.classes[&cls_vec3].clone();
+        desc.ptr=0x40f3;
+        desc.ty=0x30f3;
+        desc.name="HumanDescription";
+        desc.fields=vec![MockField {ptr:0x50f6,name:"human",ty:0x30f2,flags:6,offset:16}];
+        st.types.insert(desc.ty,MockType {kind:0x11,byref:false,name:"UnityEngine.HumanDescription",class:desc.ptr});
+        st.classes.insert(desc.ptr,desc);
+        let mut group = st.classes[&cls_vec3].clone();
+        group.ptr = 0x40a0;
+        group.name = "RendererCollection";
+        group.fields = vec![
+            MockField { ptr: 0x50a0, name: "height", ty: ty_f32, flags: 6, offset: 24 },
+            MockField { ptr: 0x50a1, name: "objects", ty: 0x30a1, flags: 6, offset: 16 },
+        ];
+        group.ty = 0x30a0;
+        st.types.insert(group.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.RendererCollection", class: group.ptr });
+        st.types.insert(0x30a1, MockType { kind: 0x1d, byref: false, name: "UnityEngine.GameObject[]", class: 0x40a1 });
+        st.classes.insert(group.ptr, group);
+        let mut buffer = st.classes[&cls_vec3].clone();
+        buffer.ptr = 0x4097;
+        buffer.name = "PlaneStorage";
+        buffer.fields = vec![MockField { ptr: 0x5054, name: "FixedElementField", ty: ty_f32, flags: 6, offset: 16 }];
+        buffer.ty = 0x3097;
+        st.types.insert(buffer.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.PlaneStorage", class: buffer.ptr });
+        st.classes.insert(buffer.ptr, buffer);
+        // A closed generic parent is returned by class_get_parent, but
+        // only the definition is present in the image enumeration.
+        let mut inflated = st.classes[&cls_box].clone();
+        inflated.ptr = 0x4099;
+        st.classes.insert(inflated.ptr, inflated);
+        let mut derived = st.classes[&cls_box].clone();
+        derived.ptr = 0x4098;
+        derived.parent = 0x4099;
+        derived.name = "Derived";
+        derived.fields = vec![
+            MockField { ptr:0x5051, name:"count",ty:ty_i32,flags:6,offset:16 },
+            MockField { ptr:0x5052, name:"caption",ty:ty_str,flags:1,offset:24 },
+        ];
+        derived.fields.push(MockField { ptr:0x5053,name:"strings",ty:0x3070,flags:6,offset:32 });
+        // An inline Slot<GameObject> needs the closed value type, even
+        // before the game has run its first field initializer.
+        let mut slot = st.classes[&cls_vec3].clone();
+        slot.image = img_game;
+        slot.ptr = 0x4094;
+        slot.ns = "Game";
+        slot.name = "Slot`1";
+        slot.ty = 0x3094;
+        slot.fields = vec![MockField { ptr: 0x5057, name: "value", ty: 0x3093, flags: 6, offset: 16 }];
+        st.types.insert(0x3093, MockType { kind: 0x13, byref: false, name: "T", class: 0 });
+        st.types.insert(slot.ty, MockType { kind: 0x11, byref: false, name: "Game.Slot`1", class: slot.ptr });
+        st.classes.insert(slot.ptr, slot.clone());
+        slot.ptr = 0x4095;
+        slot.ty = 0x3095;
+        slot.fields.clear();
+        st.types.insert(slot.ty, MockType { kind: 0x15, byref: false, name: "Game.Slot`1<UnityEngine.GameObject>", class: slot.ptr });
+        st.classes.insert(slot.ptr, slot);
+        derived.fields.push(MockField { ptr: 0x5058, name: "inline", ty: 0x3095, flags: 6, offset: 40 });
+        st.classes.insert(derived.ptr, derived);
+        // As well as Game.Boxed<T>, there is Game.Derived+Boxed<T>.
+        // The closed parent of NestedChild has its own IL2CPP class address.
+        let mut nested = st.classes[&cls_box].clone();
+        nested.ptr = 0x40b1;
+        nested.ns = "";
+        nested.ty = 0x30b1;
+        st.types.insert(nested.ty, MockType {kind:0x12,byref:false,name:"Game.Derived/Boxed`1",class:nested.ptr});
+        st.classes.insert(nested.ptr,nested.clone());
+        nested.ptr = 0x40b3;
+        nested.ty = 0x30b3;
+        st.types.insert(nested.ty, MockType {kind:0x15,byref:false,name:"Game.Derived/Boxed`1<UnityEngine.GameObject>",class:nested.ptr});
+        st.classes.insert(nested.ptr,nested);
+        let mut child = st.classes[&cls_box].clone();
+        child.ptr = 0x40b2;
+        child.ty = 0x30b2;
+        child.parent = 0x40b3;
+        child.name = "NestedChild";
+        st.types.insert(child.ty, MockType {kind:0x12,byref:false,name:"Game.NestedChild",class:child.ptr});
+        st.classes.insert(child.ptr,child);
+        // The closed List and its element live outside the two reflected
+        // Unity images, just like a collection from the player's core library.
+        let mut list=st.classes[&cls_box].clone();
+        list.image=0;
+        list.ptr=0x4070;
+        list.ty=0x3070;
+        list.ns="System.Collections.Generic";
+        list.name="List`1";
+        list.fields=vec![
+            MockField{ptr:0x5061,name:"_items",ty:0x3071,flags:1,offset:16},
+            MockField{ptr:0x5062,name:"_size",ty:ty_i32,flags:1,offset:24},
+            MockField{ptr:0x5063,name:"_version",ty:ty_i32,flags:1,offset:28},
+        ];
+        st.classes.insert(list.ptr,list);
+        st.types.insert(0x3070,MockType{kind:0x15,byref:false,name:"System.Collections.Generic.List`1<System.String>",class:0x4070});
+        st.types.insert(0x3071,MockType{kind:0x1d,byref:false,name:"System.String[]",class:0x4071});
+        let mut string=st.classes[&cls_box].clone();
+        string.image=0;
+        string.ptr=0x4072;
+        string.ns="System";
+        string.name="String";
+        string.ty=ty_str;
+        st.classes.insert(string.ptr,string);
         (
             asm_list, cls_obj, cls_go, cls_comp, cls_behav, cls_mono, cls_tr, cls_vec3, cls_time,
             cls_script,
@@ -807,7 +973,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
                     .unwrap()
                     .classes
                     .values()
-                    .filter(|c| c.image == img)
+                    .filter(|c| c.image == img && !matches!(c.ptr, 0x4099 | 0x4095 | 0x40b3))
                     .count();
                 Ok(Out::Ret(n as u64))
             }),
@@ -824,7 +990,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
                     .unwrap()
                     .classes
                     .values()
-                    .filter(|c| c.image == img)
+                    .filter(|c| c.image == img && !matches!(c.ptr, 0x4099 | 0x4095 | 0x40b3))
                     .map(|c| c.ptr)
                     .collect();
                 list.sort_unstable();
@@ -844,7 +1010,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
                     .unwrap()
                     .classes
                     .values()
-                    .find(|c| c.image == img && c.ns == ns && c.name == name)
+                    .find(|c| c.image == img && !matches!(c.ptr, 0x4099 | 0x4095 | 0x40b3) && c.ns == ns && c.name == name)
                     .map(|c| c.ptr)
                     .unwrap_or(0);
                 Ok(Out::Ret(found))
@@ -887,7 +1053,9 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
             }),
         );
     }
-    m.provide("il2cpp_class_get_declaring_type", Arc::new(|_| Ok(Out::Ret(0))));
+    m.provide("il2cpp_class_get_declaring_type", Arc::new(|m| {
+        Ok(Out::Ret(if matches!(m.arg(0)?, 0x40b1 | 0x40b3) {0x4098} else {0}))
+    }));
     {
         let st = state.clone();
         m.provide(
@@ -1158,6 +1326,9 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
             Arc::new(move |m| {
                 let (c, name_ptr, arity) = (m.arg(0)?, m.arg(1)?, m.arg(2)? as usize);
                 let name = m.cstr(name_ptr)?;
+                if c == 0x9010 && name == "GetGenericArguments" && arity == 0 {
+                    return Ok(Out::Ret(0x9011));
+                }
                 let found = st
                     .lock()
                     .unwrap()
@@ -1243,6 +1414,24 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
             }),
         );
     }
+    m.provide("il2cpp_class_value_size", Arc::new(|m| {
+        let out = m.arg(1)?;
+        m.w32(out, 8)?;
+        Ok(Out::Ret(match m.arg(0)? { 0x4007 => 12, 0x400d => 8, 0x4097 => 160, 0x4096 | 0x40a0 | 0x40f1 => 16, 0x40f0 => 32, 0x40f3 => 8, _ => 0 }))
+    }));
+    for (name, text) in [
+        ("il2cpp_format_exception", "Game.TestException: engine failure"),
+        ("il2cpp_format_stack_trace", "  at Game.Run()"),
+    ] {
+        m.provide(name, Arc::new(move |m| {
+            let buffer = m.arg(1)?;
+            assert!(m.arg(2)? > text.len() as u64);
+            m.write(buffer, text.as_bytes())?;
+            m.write(buffer + text.len() as u64, &[0])?;
+            Ok(Out::Ret(0))
+        }));
+    }
+    m.provide("il2cpp_object_unbox", Arc::new(|m| Ok(Out::Ret(m.arg(0)? + 16))));
     m.provide("il2cpp_object_header_size", Arc::new(|_| Ok(Out::Ret(16))));
     {
         let st = state.clone();
@@ -1444,11 +1633,66 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     // 1. Boot Il2Cpp runtime in guest x64 JIT.
     let guest = Arc::new(Il2Cpp::start(&mut m, "Test_Data").unwrap());
 
+    // Model the reflection-only System.Type[] for Boxed<GameObject>.
+    // No offsets into a particular release's Il2CppGenericClass are supplied.
+    let args = m.alloc(40).unwrap();
+    m.w64(args + 32, 0x9013).unwrap();
+    state.lock().unwrap().objects.insert(0x9012, 0x9010);
+    state.lock().unwrap().objects.insert(args, 0x9014);
+    for (name, result) in [
+        ("il2cpp_class_is_inflated", 1), ("il2cpp_type_get_object", 0x9012),
+        ("il2cpp_class_from_system_type", cls_go),
+        ("il2cpp_array_object_header_size", 32), ("il2cpp_array_length", 1),
+    ] {
+        let ptr = m.provide(name, Arc::new(move |_| Ok(Out::Ret(result))));
+        m.exports.insert(name.to_owned(), ptr);
+    }
+    let stride=m.provide("il2cpp_array_element_size",Arc::new(|m| Ok(Out::Ret(if m.arg(0)?==0x40f2 {16} else {8}))));
+    m.exports.insert("il2cpp_array_element_size".into(),stride);
+    let array_element=m.provide("il2cpp_class_get_element_class",Arc::new(move |m| {
+        if m.arg(0)? == 0x40f2 {return Ok(Out::Ret(0x40f1));}
+        if m.arg(0)? == 0x9014 {return Ok(Out::Ret(0x9010));}
+        if m.arg(0)? == 0x40a1 {return Ok(Out::Ret(cls_go));}
+        assert_eq!(m.arg(0)?,0x4071);
+        Ok(Out::Ret(0x4072))
+    }));
+    m.exports.insert("il2cpp_class_get_element_class".into(),array_element);
+    let st=state.clone();
+    let new_array=m.provide("il2cpp_array_new",Arc::new(move |m| {
+        let component = m.arg(0)?;
+        let (class,stride)=match component {
+            0x4072 => (0x4071,8),
+            0x40f1 => (0x40f2,16),
+            x if x==cls_go => (0x40a1,8),
+            _ => panic!("unknown test element class"),
+        };
+        let len=m.arg(1)?;
+        let ptr=m.alloc(32+len*stride)?;
+        st.lock().unwrap().objects.insert(ptr,class);
+        m.w64(ptr+24,len)?;
+        m.w64(ptr+8,component)?;
+        Ok(Out::Ret(ptr))
+    }));
+    m.exports.insert("il2cpp_array_new".into(),new_array);
+    let reflection = m.provide("reflect_generic_arguments", Arc::new(move |m| {
+        assert_eq!(m.arg(0)?, 0x9011);
+        assert_eq!(m.arg(1)?, 0x9012);
+        Ok(Out::Ret(args))
+    }));
+    m.exports.insert("il2cpp_runtime_invoke".into(), reflection);
+
     // 2. Populate metadata-only CLR assemblies from Il2Cpp reflection.
     let mut vm = Runtime::with_game_config(RuntimeConfig::default());
     let map = metadata::populate(&mut m, &guest, &mut vm).unwrap();
+    let actual = map.type_for_class(&mut vm, &guest, &mut m, 0x40b3).unwrap().unwrap();
+    assert_eq!(&actual.generic_args[..], &[map.class_to_type[&cls_go].clone()]);
+    assert_eq!(actual.token, map.class_to_type[&0x40b1].token);
+    assert_eq!(map.class_for_type(&vm,&guest,&mut m,&actual).unwrap(), Some(0x40b3));
+    vm.new_object(&actual).unwrap();
+    m.exports.insert("il2cpp_runtime_invoke".into(), invoke_trampoline);
+    assert!(state.lock().unwrap().handles.is_empty());
     assert_eq!(map.assembly_count, 2);
-    assert_eq!(map.type_count, 12);
+    assert_eq!(map.type_count, 25);
 
     // Verify GenericParam row was emitted for `Game.Boxed`1`.
     let game_asm_id = vm
@@ -1457,6 +1701,23 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         .map(|(id, _)| id)
         .unwrap();
     let box_ty = vm.find_type(game_asm_id, "Game.Boxed`1").unwrap();
+    let derived = vm.find_type(game_asm_id, "Game.Derived").unwrap();
+    let mut closed = box_ty.clone();
+    closed.generic_args = vec![map.class_to_type[&cls_go].clone()].into();
+    assert!(vm.type_assignable(&derived, &closed).unwrap());
+    let child = vm.find_type(game_asm_id, "Game.NestedChild").unwrap();
+    let mut nested = vm.find_type(game_asm_id, "Game.Derived+Boxed`1").unwrap();
+    nested.generic_args = closed.generic_args.clone();
+    assert!(vm.type_assignable(&child, &nested).unwrap());
+    assert!(!vm.type_assignable(&child, &closed).unwrap());
+    let derived_object = vm.new_object(&derived).unwrap();
+    let Value::Struct(inline) = vm.get_field(derived_object, "inline").unwrap() else { panic!("lost generic struct") };
+    assert_eq!(&inline.ty.generic_args[..], &[map.class_to_type[&cls_go].clone()]);
+    assert!(inline.fields.values().any(Value::is_null));
+    assert!(vm.new_object(&box_ty).is_err());
+    closed.generic_args = vec![vm.builtin("System.Int32")].into();
+    assert!(!vm.type_assignable(&derived, &closed).unwrap());
+    assert!(!vm.type_assignable(&box_ty, &derived).unwrap());
     assert_eq!(
         vm.assembly(game_asm_id)
             .unwrap()
@@ -1473,6 +1734,12 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         .find_map(|(id, _)| vm.find_type(id, "UnityEngine.Vector3").ok())
         .expect("UnityEngine.Vector3");
     assert_eq!(vm.unmanaged_size(&vec3_ty).unwrap(), Some(12));
+    let buffer = vm.find_type(vec3_ty.assembly, "UnityEngine.PlaneStorage").unwrap();
+    assert_eq!(vm.unmanaged_size(&buffer).unwrap(), Some(160));
+    let mut image = vec![0; 160];
+    image[156..].copy_from_slice(&(-22.5f32).to_le_bytes());
+    let value = vm.native_value_from_image(&buffer, &image).unwrap();
+    assert_eq!(vm.native_value_image(&buffer, &value).unwrap(), image);
 
     // 3. Create CrySirror's real Unity Engine & install all Unity internal calls.
     let engine = empty_engine("2020.3.33f1", [1280, 720]);
@@ -1586,10 +1853,88 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     m.w64(scratch + 0x30, hero_str).unwrap();
 
     // 4. Construct GuestBridge and verify all 11 engine calls connected!
+    let iter = m.names.iter().position(|s| s == "il2cpp_class_get_methods").unwrap();
+    let enumerations = m.calls[iter];
+    assert!(enumerations > 0 && !map.link_methods.is_empty());
     let (bridge, coverage) = GuestBridge::new(m, guest.clone(), engine.clone(), map, &mut vm, &pe).unwrap();
+    assert_eq!(bridge.machine.borrow().calls[iter], enumerations, "linking enumerated classes again");
+    assert!(bridge.metadata.link_methods.is_empty(), "transient reflection table retained");
     assert_eq!(coverage.connected, 11, "unbound={:?} unconverted={:?}", coverage.unbound, coverage.unconverted);
     assert!(coverage.unbound.is_empty());
     assert!(coverage.unconverted.is_empty());
+    bridge.verify_reference_identity(&mut vm, 0x4098);
+    bridge.verify_message_argument(&mut vm, cls_vec3);
+    {
+        let mut m = bridge.machine.borrow_mut();
+        let error = guest.new_object(&mut m, 0x4098).unwrap();
+        m.set(10, error);
+    }
+    bridge.log_exception().unwrap();
+    assert!(bridge.engine.log.lock().unwrap().iter().any(|line|
+        line.contains("Game.TestException: engine failure\n  at Game.Run()")));
+    bridge.machine.borrow_mut().set(10, 0);
+    assert!(bridge.log_exception().is_err());
+    bridge.verify_operation_yield(&mut vm);
+    bridge.verify_json_overwrite(cls_vec3);
+    {
+        let mut m = bridge.machine.borrow_mut();
+        let definition = bridge.metadata.type_to_class[&box_ty];
+        let mut mock = state.lock().unwrap();
+        let mut candidate = mock.classes[&cls_go].methods[1].clone();
+        candidate.ptr = 0x9101;
+        let methods = &mut mock.classes.get_mut(&0x4099).unwrap().methods;
+        methods.push(candidate.clone());
+        candidate.ptr = 0x9102;
+        methods.push(candidate);
+        drop(mock);
+        let class_token = m.provide("il2cpp_class_get_type_token", Arc::new(move |m| {
+            let c = m.arg(0)?;
+            Ok(Out::Ret(if c == definition || c == 0x4099 { 0x02000001 } else { 0x02000002 }))
+        }));
+        m.exports.insert("il2cpp_class_get_type_token".into(), class_token);
+        let method_token = m.provide("il2cpp_method_get_token", Arc::new(move |m| {
+            Ok(Out::Ret(0x06000000 | (m.arg(0)? & 0xff)))
+        }));
+        m.exports.insert("il2cpp_method_get_token".into(), method_token);
+        let receiver = guest.new_object(&mut m, 0x4098).unwrap();
+        // The second candidate has the same name and arity as the first.
+        assert_eq!(guest.instance_method(&mut m, receiver, definition, 0x9202).unwrap(), 0x9102);
+        assert!(guest.instance_method(&mut m, receiver, definition, 0x9203).is_err());
+        assert_eq!(guest.instance_method(&mut m, receiver, 0x4098, 0x9201).unwrap(), 0x9201);
+    }
+    {
+        let ty = vm.find_type(game_asm_id, "Game.NativeResource").unwrap();
+        let object = vm.new_object(&ty).unwrap();
+        let raw = guest.new_object(&mut bridge.machine.borrow_mut(), 0x4092).unwrap();
+        bridge.machine.borrow_mut().w64(raw + 32, 719).unwrap();
+        bridge.sync_native_constructor(&mut vm, object, raw, "m_Ptr").unwrap();
+        assert_eq!(vm.get_field(object, "m_Ptr").unwrap(), Value::NativeInt(719));
+        assert_eq!(bridge.receiver_to_guest(&mut vm, &Value::Object(object)).unwrap(), raw);
+    }
+    bridge.verify_array_shapes(&mut vm);
+    bridge.verify_list_writes(&mut vm, args);
+    {
+        let mut m=bridge.machine.borrow_mut();
+        let barrier=m.provide("il2cpp_gc_wbarrier_set_field",Arc::new(|m| {
+            let slot=m.arg(1)?;
+            let raw=m.arg(2)?;
+            m.w64(slot,raw)?;
+            Ok(Out::Ret(0))
+        }));
+        m.exports.insert("il2cpp_gc_wbarrier_set_field".into(),barrier);
+    }
+    {
+        let _guard=ActiveGuard::enter(&bridge);
+        bridge.verify_keyword_layout(&mut vm);
+        bridge.verify_font_output(&mut vm);
+        bridge.verify_native_arrays(args);
+        bridge.verify_producer(args).unwrap();
+        bridge.verify_covariant_array(&mut vm, cls_go, cls_obj).unwrap();
+        bridge.verify_restore_without_callback(&mut vm,&derived);
+        bridge.verify_class_fields(&mut vm, &derived).unwrap();
+        crate::native::bind::web::buffers::verify_buffers(&engine, &mut vm).unwrap();
+        crate::native::bind::srp::memory::verify_guest_rows(&engine, &mut vm).unwrap();
+    }
 
     // Fill the guest icall table with the registered stub addresses!
     {
@@ -1674,10 +2019,85 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     let world = engine.world().unwrap();
     let go_id = {
         let mut m = bridge.machine.borrow_mut();
-        m.r64(fresh_go + 16).unwrap() as i64 as i32
+        let native = m.r64(fresh_go + 16).unwrap();
+        m.r32(native + 8).unwrap() as i32
     };
     assert_ne!(go_id, 0);
     assert_eq!(world.obj(go_id).unwrap().name, "Hero");
     let tr_id = world.transform_of(go_id).unwrap();
     assert_eq!(world.tr(tr_id).unwrap().position, Vec3::new(1.5, 2.5, -3.25));
+    let go = world.wrapper(go_id).unwrap();
+    let transform = world.wrapper(tr_id).unwrap();
+    drop(world);
+    let request = Value::Object(vm.type_object(&bridge.metadata.class_to_type[&cls_tr]).unwrap());
+    let found = crate::native::bind::core::fast_component(&engine, &mut vm, &go, &request).unwrap();
+    assert_eq!(found, transform);
+    let mut m = bridge.machine.borrow_mut();
+    let next = m.reg(4) - 64;
+    m.w64(next, 0x4242).unwrap();
+    bridge.write_component_slot(&mut m, &mut vm, next, &found).unwrap();
+    let pointer = m.r64(next - 8).unwrap();
+    let native = m.r64(pointer + 16).unwrap();
+    assert_eq!(m.r32(native + 8).unwrap() as i32, tr_id);
+    bridge.write_component_slot(&mut m, &mut vm, next, &Value::Null).unwrap();
+    assert_eq!(m.r64(next - 8).unwrap(), 0);
+    assert_eq!(m.r64(next).unwrap(), 0x4242);
+    assert!(bridge.write_component_slot(&mut m, &mut vm, scratch, &found).is_err());
+    bridge.check_owner_view(&mut m, &mut vm, fresh_go, &go);
+    // Exercise an object registered only in the independent bundle table.
+    let obj = vm.new_object(&bridge.metadata.class_to_type[&cls_obj]).unwrap();
+    crate::native::world::reference::store_bundle(&mut vm, obj, Some(17)).unwrap();
+    let bundle = crate::native::bind::assets::LiveBundle {
+        index: 17, file: 0, wrapper: vm.root(obj).unwrap(), entries: vec![],
+        preload: vec![], main: Default::default(), scenes: vec![], name: "QA".into(),
+        manifest: None,
+    };
+    engine.bundles().unwrap().live.insert(obj, bundle);
+    let n = state.lock().unwrap().handles.len();
+    let wrapped = Value::Object(obj);
+    let (ptr, returned) = bridge.round_trip_engine_wrapper(&mut m, &mut vm, &wrapped).unwrap();
+    assert_eq!(returned, wrapped);
+    let header = m.r64(ptr + 16).unwrap();
+    assert_eq!(m.r32(header + 8).unwrap(), 1_000_017);
+    assert_eq!(bridge.round_trip_engine_wrapper(&mut m, &mut vm, &wrapped).unwrap().0, ptr);
+    bridge.retire_bundle_handles(&mut m).unwrap();
+    assert_eq!(state.lock().unwrap().handles.len(), n + 1);
+    engine.bundles().unwrap().live.remove(&obj);
+    bridge.retire_bundle_handles(&mut m).unwrap();
+    assert_eq!(m.r64(ptr + 16).unwrap(), 0);
+    assert!(!m.heap.contains_key(&header));
+    assert_eq!(state.lock().unwrap().handles.len(), n);
+
+    // il2cpp_object_new can run .cctor before it returns. Model a nested
+    // engine call (Time.time), then tail-call the ordinary mock allocator.
+    let entry = m.region(4096).unwrap();
+    let observed = m.alloc(8).unwrap();
+    let alloc = m.exports["il2cpp_object_new"];
+    let clock = m.r64(icall_table).unwrap();
+    let mut code = vec![0x51, 0x48,0x83,0xec,0x20, 0x48,0xb8]; // save rcx + shadow space
+    code.extend(clock.to_le_bytes());
+    code.extend([0xff,0xd0,0x48,0xba]); // call rax, mov rdx, observed
+    code.extend(observed.to_le_bytes());
+    code.extend([0xf3,0x0f,0x11,0x02,0x48,0x83,0xc4,0x20,0x59,0x48,0xb8]);
+    code.extend(alloc.to_le_bytes());
+    code.extend([0xff,0xe0]);
+    m.write(entry,&code).unwrap();
+    m.executable(entry,4096).unwrap();
+    m.exports.insert("il2cpp_object_new".into(),entry);
+    drop(m);
+    let _guard=ActiveGuard::enter(&bridge);
+    let new_id=crate::native::bind::core::create_game_object(&engine,&mut vm,None,"Nested",false).unwrap();
+    let receiver=engine.world().unwrap().wrapper(new_id).unwrap();
+    let raw=bridge.receiver_to_guest(&mut vm,&receiver).unwrap();
+    assert_eq!(bridge.machine.borrow_mut().r32(observed).unwrap(),12.5f32.to_bits());
+    assert_eq!(bridge.receiver_to_guest(&mut vm,&receiver).unwrap(),raw);
+    assert_eq!(engine.world().unwrap().obj(new_id).unwrap().name,"Nested");
+    bridge.verify_nested_references(&mut vm, &receiver, raw).unwrap();
+    assert_ne!(bridge.machine.borrow_mut().r64(raw + 16).unwrap(), 0);
+    let collections = vm.heap.stats().collections;
+    engine.world().unwrap().forget(&mut vm, new_id).unwrap().unwrap();
+    bridge.retire_managed(&vm).unwrap();
+    assert_eq!(vm.heap.stats().collections, collections);
+    assert_eq!(bridge.machine.borrow_mut().r64(raw + 16).unwrap(), 0);
+    bridge.retire_world_objects().unwrap();
 }

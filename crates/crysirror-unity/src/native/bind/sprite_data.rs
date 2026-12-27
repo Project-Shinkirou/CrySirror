@@ -10,6 +10,9 @@ use crysirror_dotnet::clr::{Runtime, Value, heap::RootedObject, runtime::NativeB
 use glam::{Vec2, Vec3, Vec4};
 use std::collections::HashMap;
 
+mod attachments;
+mod renderer_blend;
+pub(super) mod blend;
 mod raw19;
 mod modern_color;
 pub(crate) mod modern_flip;
@@ -193,6 +196,7 @@ struct Deform {
 #[derive(Default)]
 pub(crate) struct Storage {
     data: HashMap<i32, Channels>,
+    pub(super) outlines: HashMap<(i32,usize),(usize,i32)>,
     bones: HashMap<i32, RootedObject>,
     deform: HashMap<i32, Deform>,
     pub snap: f32,
@@ -214,6 +218,16 @@ pub(crate) struct GroupSprite {
     pub sorting_order: i32,
 }
 impl Storage {
+    pub(super) fn clear_outlines(&mut self, vm: &mut Runtime, id:i32, index:Option<usize>)->R<()> {
+        let keys: Vec<_> = self.outlines.keys().copied()
+            .filter(|&(owner,i)| owner==id && index.is_none_or(|target| target==i)).collect();
+        for key in keys {
+            if let Some((ptr,_))=self.outlines.remove(&key) {
+                vm.release_domain_storage(ptr)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn invalidate(&mut self, vm: &mut Runtime, id: i32) -> R<()> {
         if let Some(data) = self.data.remove(&id) {
             data.release(vm)?;
@@ -235,6 +249,7 @@ impl Storage {
         Ok(())
     }
     pub(crate) fn remove(&mut self, vm: &mut Runtime, id: i32) -> R<()> {
+        self.clear_outlines(vm,id,None)?;
         self.bones.remove(&id);
         self.invalidate(vm, id)?;
         self.clear_renderer(vm, id)
@@ -524,12 +539,21 @@ pub(crate) struct Geometry {
     pub triangles: Vec<[usize; 3]>,
 }
 pub(crate) fn geometry(e: &Engine, vm: &mut Runtime, id: i32, rid: i32) -> R<Option<Geometry>> {
+    let pose = renderer_blend::pose(e, id, rid)?;
+    if pose.is_some() && !e.gfx()?.sprites.data.contains_key(&id) {
+        if let Some(mut channels) = props::with_fields(e, id, |f, _| cooked(vm, f))?? {
+            channels.authored = false;
+            e.gfx()?.sprites.data.insert(id, channels);
+        } else {
+            initial(e, vm, id)?;
+        }
+    }
     let g = e.gfx()?;
     let Some(c) = g.sprites.data.get(&id) else {
         return Ok(None);
     };
     let deform = g.sprites.deform.get(&rid).filter(|d| d.sprite == id);
-    if !c.authored && !deform.is_some_and(|d| d.published.is_some() || d.borrowed_2019.is_some()) {
+    if pose.is_none() && !c.authored && !deform.is_some_and(|d| d.published.is_some() || d.borrowed_2019.is_some()) {
         // Inspecting the original buffers must not replace atlas packing,
         // draw-mode geometry or pivots with the editable fallback quad.
         return Ok(None);
@@ -545,7 +569,7 @@ pub(crate) fn geometry(e: &Engine, vm: &mut Runtime, id: i32, rid: i32) -> R<Opt
     let uv = read(vm, 4)?;
     let colors = read(vm, 3)?;
     let idx = read(vm, INDEX)?;
-    let vertices = pos
+    let mut vertices = pos
         .chunks_exact(12)
         .enumerate()
         .map(|(i, p)| {
@@ -559,6 +583,12 @@ pub(crate) fn geometry(e: &Engine, vm: &mut Runtime, id: i32, rid: i32) -> R<Opt
             )
         })
         .collect::<Vec<_>>();
+    // A published deformation stream already contains final positions.
+    if let Some(pose) = pose
+        && !deform.is_some_and(|d| d.published.is_some() || d.borrowed_2019.is_some())
+    {
+        pose.apply(&mut vertices)?;
+    }
     let triangles = idx
         .chunks_exact(6)
         .map(|s| {
@@ -726,6 +756,7 @@ fn install_group_2019(vm: &mut Runtime, e: &Shared) {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    attachments::install(vm, e);
     modern_sort_point::install(vm, e);
     modern_color::install(vm, e);
     modern_flip::install(vm, e);

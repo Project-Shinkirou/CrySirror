@@ -18,10 +18,11 @@ pub(super) struct Simulation {
     time: f64,
     next: u64,
     particles: Vec<Entry>,
+    pub(super) manual: bool,
 }
 
 impl Simulation {
-    fn step(&mut self, now: f64) -> R<()> {
+    pub(super) fn step(&mut self, now: f64) -> R<()> {
         if !now.is_finite() || now <= self.time {
             return Ok(());
         }
@@ -105,12 +106,17 @@ fn field<'a>(vm: &Runtime, v: &'a Value, name: &str) -> R<&'a Value> {
 }
 
 fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
+    prepare_system(e, vm, id, None)
+}
+
+pub(super) fn prepare_system(e: &Engine, vm: &mut Runtime, id: i32, trigger_time: Option<f32>) -> R<bool> {
+    let manual = trigger_time.is_some();
     {
         let state = e.particles()?;
-        if state.scripted.contains_key(&id) {
+        if !manual && state.scripted.contains_key(&id) {
             return Ok(true);
         }
-        if state.published.contains_key(&id) {
+        if !manual && state.published.contains_key(&id) {
             return Ok(false);
         }
     }
@@ -125,7 +131,7 @@ fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
             .find(|i| w.obj(*i).is_ok_and(|o| o.class == 199));
         (w.world_matrix(w.transform_of(go)?)?, r)
     };
-    if let Some(r) = renderer
+    if !manual && let Some(r) = renderer
         && props::get_num(e, r, "m_Enabled", 1.)? != 0.
     {
         return Ok(false);
@@ -135,7 +141,7 @@ fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
         return Ok(false);
     }
     let seed = (id as u32).wrapping_mul(0x9e37_79b9) | 1;
-    let import = crate::particles::script_system(&fields, world, seed, presented(e, id)?.time)
+    let import = crate::particles::script_system(&fields, world, seed, trigger_time.unwrap_or(presented(e, id)?.time))
         .map_err(|err| host(format!("script particle simulation: {err:#}")))?;
     let system = import.system;
     let emitter = system.emitters[0]
@@ -146,7 +152,8 @@ fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
         Quat::from_array(crate::gltf::mirror_quat(import.rotation)).normalize(),
         Vec3::from_array(crate::gltf::mirror_point(import.position)),
     );
-    let sim = Simulation {
+    let mut sim = Simulation {
+        manual,
         emitter,
         transform: engine.to_cols_array_2d(),
         next: 1,
@@ -154,6 +161,11 @@ fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
         particles: Vec::new(),
     };
     let mut state = e.particles()?;
+    if let Some(previous) = state.scripted.get_mut(&id) {
+        previous.step(sim.time)?;
+        sim.next = previous.next;
+        sim.particles = std::mem::take(&mut previous.particles);
+    }
     state.published.insert(
         id,
         Published {
@@ -357,6 +369,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_bursts_convert_the_parent_frame_and_respect_capacity() {
+        for space in [SimulationSpace::Local, SimulationSpace::World] {
+            let mut spec = crysirror_vfx::EmitterSpec::default();
+            spec.space = space;
+            spec.capacity = 3;
+            spec.initialize.shape = crysirror_vfx::SpawnShape::Point;
+            spec.initialize.lifetime = [2.; 2];
+            spec.spawn.bursts = vec![crysirror_vfx::Burst { time: 0., count: 2 }];
+            let emitter = spec.compile(&Default::default()).unwrap();
+            let transform = Mat4::from_translation(Vec3::X * 5.).to_cols_array_2d();
+            let mut parent = spawn_particle(&emitter, 42, transform).unwrap();
+            parent.position = [2., 4., 0.];
+            parent.age = 1.;
+            let mut sim = Simulation {
+                manual: true, emitter, transform, next: 1, time: 0., particles: Vec::new()
+            };
+            let source = Mat4::from_translation(Vec3::X * 11.);
+            let parents = [parent.clone(), parent];
+            sim.trigger(&parents, source, 8, 0., 1).unwrap();
+            assert!(sim.empty());
+            sim.trigger(&parents, source, 8, 1., 2).unwrap();
+            let drawn = sim.draw();
+            assert_eq!(drawn.len(), 3);
+            let x = if space == SimulationSpace::Local { 8. } else { 13. };
+            for p in drawn {
+                assert_eq!(p.position, [x, 4., 0.]);
+                assert_eq!(p.previous_position, p.position);
+                assert_eq!(p.lifetime, 1.);
+            }
+            sim.step(1.1).unwrap();
+            assert!(sim.empty());
+        }
+    }
+
+    #[test]
     fn canvas_particle_preserves_birth_attributes_moves_once_and_expires() {
         let emitter = crysirror_vfx::EmitterSpec::default()
             .compile(&Default::default())
@@ -376,6 +423,7 @@ mod tests {
             spin: 2.,
         };
         let mut sim = Simulation {
+            manual: false,
             emitter,
             transform,
             next: 8,
@@ -399,6 +447,7 @@ mod tests {
             state.scripted.insert(
                 id,
                 Simulation {
+                    manual: false,
                     emitter: crysirror_vfx::EmitterSpec::default()
                         .compile(&Default::default())
                         .unwrap(),
@@ -431,5 +480,98 @@ mod tests {
                 id == 12
             );
         }
+    }
+}
+
+impl Simulation {
+    pub(super) fn draw(&self) -> Vec<Particle> {
+        self.particles
+            .iter()
+            .map(|entry| entry.particle.clone())
+            .collect()
+    }
+
+    pub(super) fn trigger(
+        &mut self,
+        parents: &[Particle],
+        parent_world: Mat4,
+        flags: i64,
+        probability: f32,
+        event: u64,
+    ) -> R<()> {
+        let spec = &self.emitter.spec;
+        let child_local = spec.space == SimulationSpace::Local;
+        let world = Mat4::from_cols_array_2d(&self.transform);
+        let into_child = if child_local {
+            world.inverse() * parent_world
+        } else {
+            parent_world
+        };
+        // A manual event is a burst at the parent, never an independent
+        // time-rate emitter. Delayed cycles need a separate event clock.
+        let count = spec
+            .spawn
+            .bursts
+            .iter()
+            .filter(|b| b.time == 0.)
+            .fold(0u32, |sum, b| sum.saturating_add(b.count));
+        if count == 0 || probability <= 0. {
+            return Ok(());
+        }
+        for (index, parent) in parents.iter().enumerate() {
+            if self.particles.len() >= spec.capacity as usize {
+                break;
+            }
+            if probability < 1.
+                && crysirror_vfx::random_f32(spec.seed, event, index as u32) >= probability
+            {
+                continue;
+            }
+            let center = into_child.transform_point3(Vec3::from_array(parent.position));
+            for _ in 0..count.min(spec.capacity - self.particles.len() as u32) {
+                let mut p = spawn_particle(&self.emitter, self.next, self.transform)
+                    .map_err(|err| host(format!("manual particle spawn: {err:#}")))?;
+                self.next = self.next.wrapping_add(1);
+                let origin = if child_local {
+                    Vec3::ZERO
+                } else {
+                    world.w_axis.truncate()
+                };
+                p.position = (center + (Vec3::from_array(p.position) - origin)).to_array();
+                p.previous_position = p.position;
+                if flags & 1 != 0 {
+                    for (c, inherited) in p.color.iter_mut().zip(parent.color) {
+                        *c *= inherited;
+                    }
+                }
+                if flags & 2 != 0 {
+                    for (n, inherited) in p.size.iter_mut().zip(parent.size) {
+                        *n *= inherited;
+                    }
+                }
+                if flags & 4 != 0 {
+                    p.rotation += parent.rotation;
+                }
+                if flags & 8 != 0 && parent.lifetime > 0. {
+                    p.lifetime *= (1. - parent.age / parent.lifetime).clamp(0., 1.);
+                    if p.lifetime <= 0. {
+                        continue;
+                    }
+                }
+                self.particles.push(Entry {
+                    size: p.size,
+                    color: p.color,
+                    particle: p,
+                    spin: 0.,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Simulation {
+    pub(super) fn empty(&self) -> bool {
+        self.particles.is_empty()
     }
 }

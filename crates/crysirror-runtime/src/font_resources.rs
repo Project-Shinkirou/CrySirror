@@ -286,6 +286,9 @@ struct ClientFonts {
     text: TextSystem,
 }
 impl FontLibrary for ClientFonts {
+    fn visit_outlines(&self, visit: &mut dyn FnMut(&str, &[u8], u32) -> bool) -> crysirror_core::Result<()> {
+        self.text.visit_outlines(visit).map_err(err)
+    }
     fn line_height_for_em(&self, alias:&str,em:f32)->crysirror_core::Result<f32> {
         self.text.line_height_for_em(alias,em).map_err(err)
     }

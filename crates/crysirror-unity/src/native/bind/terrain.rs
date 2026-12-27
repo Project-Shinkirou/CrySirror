@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 mod legacy;
+#[cfg(test)]
+mod prototype_tests;
 pub(crate) mod early;
 
 const T: &str = "UnityEngine.Terrain";
@@ -625,8 +627,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             if let Some(array) = stored {
                 // Copies: the managed API returns a new array each call.
                 let values = vm.array_values(&Value::Object(array.object()))?;
-                let ty = e.managed_type(vm, element)?;
-                return Ok(Some(Value::Object(vm.new_array(ty, values)?)));
+                return Ok(Some(prototype_copy(e, vm, element, values)?));
             }
             let ty = e.managed_type(vm, element)?;
             Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
@@ -634,7 +635,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, TD, &[setter], 1, false, move |e, vm, a| {
             let id = me(e, a)?;
             let values = if a[1].is_null() { Vec::new() } else { vm.array_values(&a[1])? };
-            let ty = e.managed_type(vm, element)?;
             if getter == "get_splatPrototypes" {
                 let layers = values.len();
                 update(e, id, |d| {
@@ -642,8 +642,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                 })?;
                 e.gfx()?.early_terrain.base_dirty.insert(id);
             }
-            let copy = vm.new_array(ty, values)?;
-            let root = vm.root(copy)?;
+            let copy = prototype_copy(e, vm, element, values)?;
+            let root = vm.root(copy.as_object()?)?;
             e.gfx()?.early_terrain.arrays.insert((id, slot), std::sync::Arc::new(root));
             Ok(None)
         });
@@ -652,6 +652,30 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 type Stored = std::sync::Arc<crysirror_dotnet::clr::heap::RootedObject>;
+// TerrainData owns native copies. Editing one returned prototype must
+// not change the stored prefab or scalar fields until the next setter.
+fn prototype_copy(e: &Engine, vm: &mut Runtime, element: &str, mut values: Vec<Value>) -> R<Value> {
+    use crysirror_dotnet::clr::value::ManagedByRef;
+    let ty = e.managed_type(vm, element)?;
+    let mut pinned = Vec::new();
+    if matches!(element, "UnityEngine.TreePrototype" | "UnityEngine.DetailPrototype") {
+        let fields = vm.instance_fields(&ty)?;
+        for item in &mut values {
+            if item.is_null() { continue; }
+            let src = item.as_object()?;
+            let dst = vm.new_object(&ty)?;
+            pinned.push(vm.root(dst)?);
+            for field in &fields {
+                let field_ref = |object| ManagedByRef::Field { object, field: field.clone().into() };
+                let v = vm.read_byref(&field_ref(src))?;
+                vm.write_byref(&field_ref(dst), v)?;
+            }
+            *item = Value::Object(dst);
+        }
+    }
+    Ok(Value::Object(vm.new_array(ty, values)?))
+}
+
 fn stored_array(e: &Engine, id: i32, slot: &'static str) -> R<Option<Stored>> {
     Ok(e.gfx()?.early_terrain.arrays.get(&(id, slot)).cloned())
 }

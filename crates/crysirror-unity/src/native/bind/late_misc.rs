@@ -167,14 +167,22 @@ fn memory(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     const ALLOCATOR: &str = "UnityEngine.Bindings.BindingsAllocator";
-    on(vm, e, ALLOCATOR, &["Malloc"], 1, STATIC, |e, vm, a| {
-        let size = usize::try_from(a[0].as_i32()?).map_err(|_| host("negative binding allocation"))?;
-        Ok(Some(Value::NativeInt(collections::persistent_bytes(e, vm, &vec![0; size])? as isize)))
-    });
-    on(vm, e, ALLOCATOR, &["Free", "FreeNativeOwnedMemory"], 1, STATIC, |e, vm, a| {
-        collections::release_bytes(e, vm, a[0].as_native_int()? as usize)?;
-        Ok(None)
-    });
+    // Verified modern players install a matched allocator for UTF-16
+    // spans first. The collection allocator cannot retire those blocks.
+    if !vm.has_named_binding(ALLOCATOR, "Malloc", 1, STATIC) {
+        on(vm, e, ALLOCATOR, &["Malloc"], 1, STATIC, |e, vm, a| {
+            let size = usize::try_from(a[0].as_i32()?).map_err(|_| host("negative binding allocation"))?;
+            Ok(Some(Value::NativeInt(collections::persistent_bytes(e, vm, &vec![0; size])? as isize)))
+        });
+    }
+    for name in ["Free", "FreeNativeOwnedMemory"] {
+        if !vm.has_any_binding(ALLOCATOR, name, 1, STATIC) {
+            on(vm, e, ALLOCATOR, &[name], 1, STATIC, |e, vm, a| {
+                collections::release_bytes(e, vm, a[0].as_native_int()? as usize)?;
+                Ok(None)
+            });
+        }
+    }
     // Game files are plain files here, never entries of a mounted archive.
     const VFS: &str = "Unity.IO.LowLevel.Unsafe.VirtualFileSystem";
     on(vm, e, VFS, &["ToLogicalPath"], 1, STATIC, |_, _, a| Ok(Some(a[0].clone())));
@@ -249,9 +257,6 @@ fn objects(vm: &mut Runtime, e: &Shared) {
             a.remove(6);
             collect(vm, &a)
         });
-    }
-    if let Some(f) = shared(vm, e, "UnityEngine.Networking.DownloadHandlerAssetBundle", "get_isDone", 0, INSTANCE) {
-        on(vm, e, "UnityEngine.Networking.DownloadHandlerAssetBundle", &["get_isDownloadComplete"], 0, INSTANCE, move |_, vm, a| f(vm, a));
     }
     const PARTICLES: &str = "UnityEngine.ParticleSystemExtensionsImpl";
     if let Some(f) = shared(vm, e, PARTICLES, "GetTriggerParticles", 3, STATIC) {

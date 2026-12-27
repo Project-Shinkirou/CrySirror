@@ -808,6 +808,15 @@ fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool)
             engine.gfx()?.sprites.remove(vm, t)?;
             engine.gfx()?.registered_atlases.retain(|&a|a!=t);
             engine.gfx()?.pages.remove(vm, t)?;
+            if o.class == super::bind::ui::CLASS_CANVAS_RENDERER {
+                let mut gfx = engine.gfx()?;
+                if let Some(view) = gfx.renderers.remove(&t).and_then(|r| r.mesh_view)
+                    && let Some(mesh) = w.forget(vm, view)?
+                {
+                    gfx.forget_asset(view, mesh.class);
+                }
+                gfx.canvas_depths.remove(&t);
+            }
             engine.gfx()?.forget_asset(t, o.class);
             match o.class {
                 super::bind::camera::CLASS_CAMERA if super::bind::camera::sorting_2017::active(engine) => {
@@ -818,10 +827,16 @@ fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool)
                 }
                 super::bind::sprite_shape::CLASS => {engine.gfx()?.shapes.remove(&t);}
                 super::bind::tilemap::CLASS_TILEMAP => engine.gfx()?.tilemaps.forget(t),
-                198 => super::bind::particles::forget(engine, t)?,
+                198 | 330 => super::bind::particles::forget(engine, t)?,
                 240 | 241 => { engine.audio()?.forget_mixer(t); }
                 super::bind::audio::CLASS_AUDIO_CLIP => { engine.audio()?.forget_clip(t); }
-                super::bind::audio::CLASS_AUDIO_SOURCE => { engine.audio()?.voices.remove(&t); }
+                super::bind::audio::CLASS_AUDIO_SOURCE => {
+                    engine.audio()?.voices.remove(&t);
+                    super::bind::audio::random_container::forget(engine, t, super::bind::audio::CLASS_AUDIO_SOURCE)?;
+                }
+                class @ (super::bind::audio::random_container::CLASS_ARC | super::bind::audio::random_container::CLASS_ELEM) => {
+                    super::bind::audio::random_container::forget(engine, t, class)?;
+                }
                 _ => {}
             }
         }
@@ -880,6 +895,7 @@ pub(crate) fn will_render_canvases(engine: &Engine, vm: &mut Runtime) -> R<()> {
 /// One player frame after the clock was advanced.
 pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
     let _scope = engine.scope();
+    super::bind::physics2d::low_level::watchers::automatic(engine, vm, 1)?;
     super::bind::readback::frame(engine, vm)?;
     super::bind::audio::activate_sources(engine, vm)?;
     super::bind::tilemap::present::frame(engine, vm)?;
@@ -893,19 +909,23 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
     run_starts(engine, vm)?;
     super::bind::legacy_network::frame(engine, vm)?;
     super::clock::fixed_updates(engine, || {
+        super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::BeforeFixedScripts)?;
         super::bind::runtime::native_events::phase(engine, vm, 2)?;
         broadcast(engine, vm, "FixedUpdate")?;
         super::bind::animation::fixed_frame(engine, vm)?;
         super::bind::physics::body::fixed(engine, vm)?;
+        super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Fixed)?;
         super::bind::physics2d::fixed(engine, vm)?;
         run_coroutines(engine, vm, CoroutinePhase::Fixed)?;
         super::bind::runtime::native_events::legacy_end_phase(engine, vm, 8)
     })?;
+    super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Update)?;
     super::bind::runtime::native_events::phase(engine, vm, 1)?;
     broadcast(engine, vm, "Update")?;
     run_invokes(engine, vm)?;
     run_coroutines(engine, vm, CoroutinePhase::Update)?;
     run_starts(engine, vm)?;
+    super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Late)?;
     super::bind::nav_settings::agent_frame(engine, engine.clock()?.delta)?;
     super::bind::playables::frame(engine, vm)?;
     super::bind::indirect::frame(engine)?;

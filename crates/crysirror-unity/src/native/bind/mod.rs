@@ -4,6 +4,7 @@
 //! 2018.2 and 2019.4 (`get_x_Injected`) spellings share one implementation.
 pub(crate) mod animation;
 mod binding_spans;
+mod hierarchy;
 pub(crate) mod assets;
 pub(crate) mod audio;
 pub(crate) mod auto;
@@ -11,14 +12,19 @@ pub(crate) mod camera;
 pub(crate) mod commandbuffer;
 mod early_wrappers;
 mod entity_ids;
+mod baselib_sync;
+mod baselib_time;
 mod rational_time;
 mod unity6;
 mod transform_handle;
 mod renamed6000;
 mod late6000;
+mod text_edit;
 pub(crate) mod late_misc;
 #[cfg(test)]
 mod early_objects_tests;
+#[cfg(test)]
+pub(crate) mod inventory;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -79,6 +85,7 @@ pub(crate) mod scenes;
 pub(crate) mod text;
 pub(crate) mod ui;
 pub(crate) mod values;
+mod player_buffer;
 pub(crate) mod web;
 mod unet;
 pub(crate) mod legacy_network;
@@ -376,13 +383,25 @@ fn native_error(e: &Engine, vm: &mut Runtime, label: &str, err: crysirror_dotnet
         Error::Managed { type_name, message, stack_trace }
             if stack_trace.is_empty() && type_name.starts_with("UnityEngine.") =>
         {
-            match e.managed_type(vm, &type_name).and_then(|ty| vm.guest_exception(&ty, &message)) {
-                Ok(exception) => exception,
+            match e.managed_type_if_loaded(vm, &type_name) {
+                Ok(Some(ty)) => vm.guest_exception(&ty, &message).unwrap_or_else(|error| error),
+                // Stripped players may lack the class in the CLR mirror. Keep
+                // the managed error so the guest can raise it in its own VM.
+                Ok(None) => Error::Managed { type_name, message, stack_trace },
                 Err(error) => error,
             }
         }
         other => other,
     }
+}
+
+#[test]
+fn stripped_exception_type_preserves_the_managed_error() {
+    let e = crate::native::session::empty_engine("2021.3.33f1", [1280, 720]);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let error = native_error(&e, &mut vm, "Transform::GetParent", crate::native::world::destroyed());
+    assert!(matches!(error, crysirror_dotnet::clr::Error::Managed { type_name, message, .. }
+        if type_name == "UnityEngine.MissingReferenceException" && message.contains("destroyed")));
 }
 
 pub(crate) use physics::body::joints::is_joint;
@@ -430,8 +449,16 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     assets::install(vm, engine);
     json::install(vm, engine);
     camera::install(vm, engine);
-    mesh::install(vm, engine);
+    let arrays = mesh::install(vm, engine);
+    if let Some(allocator) = &binding_spans {
+        text_edit::install(vm, engine, allocator, arrays.as_ref());
+    }
+    hierarchy::install(vm, engine, binding_spans.as_ref(), arrays.as_ref());
     material::install(vm, engine);
+    material::install_tracking(vm, engine, arrays.as_ref());
+    if let Some(allocator) = &binding_spans {
+        material::install_stack_query(vm, engine, allocator.clone());
+    }
     ui::install(vm, engine);
     msgpack::install(vm, engine);
     audio::install(vm, engine);
@@ -461,7 +488,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     playables::install(vm, engine);
     video::install(vm, engine);
     terrain::install(vm, engine);
-    physics2d::install(vm, engine);
+    physics2d::install(vm, engine, binding_spans.as_ref());
     lines::install(vm, engine);
     culling::install(vm, engine);
     cloth::install(vm, engine);
@@ -472,7 +499,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     analytics::install(vm, engine);
     misc_core::install(vm, engine);
     core_rest::install(vm, engine);
-    font_engine::install(vm, engine);
+    font_engine::install(vm, engine, arrays.as_ref());
     runtime_services::install(vm, engine);
     device_settings::install(vm, engine);
     ray_tracing::install(vm, engine);
@@ -491,6 +518,9 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     tiers::install(vm,engine);
     indirect::install(vm, engine);
     sprite_data::install(vm, engine);
+    if let Some(allocator) = &binding_spans {
+        sprite_data::blend::install(vm, engine, allocator);
+    }
     sprite_shape::install(vm, engine);
     // Constant-returning player internals no subsystem bound.
     release2020::install(vm, engine);
@@ -498,6 +528,8 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     leaves2022::install(vm, engine);
     release2023::install(vm, engine);
     entity_ids::install(vm, engine);
+    baselib_time::install(vm, engine);
+    baselib_sync::install(vm, engine);
     rational_time::install(vm, engine);
     unity6::install(vm, engine);
     renamed6000::install(vm, engine);

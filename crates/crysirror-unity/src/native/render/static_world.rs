@@ -4,17 +4,25 @@
 //! clear and subsequent camera/UI draws.
 mod atlas;
 pub(crate) mod lod;
+
+/// Only select an explicitly requested available level. Automatic
+/// screen-relative selection is not yet wired to the camera.
+pub(crate) fn mesh_level(fields: &crate::managed::Fields, count: usize) -> usize {
+    fields.int("m_ForceMeshLod").and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n < count).unwrap_or(0)
+}
 mod model;
 pub(crate) mod volumes;
 pub(crate) mod programs;
 mod skin;
+pub(crate) use skin::frame_weights;
 #[cfg(test)]
 mod renderer_shared_materials_tests;
 #[cfg(test)]
 mod renderer_property_block_tests;
 #[cfg(test)]
 mod skinned_root_bone_tests;
-pub(crate) use skin::bake_mesh;
+pub(crate) use skin::{bake_mesh, buffers as skinned_buffers};
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +57,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 struct Geometry {
     mesh: i32,
     revision: u64,
+    level: usize,
     batch: Option<(usize, usize)>,
     materials: Vec<Option<UnityMaterial>>,
     atlas: Option<atlas::Receiver>,
@@ -87,6 +96,7 @@ fn same_materials(a: &ProgramMaterials, b: &ProgramMaterials) -> bool {
 /// A presented ParticleSystem: its engine VFX entity state.
 #[derive(Clone)]
 struct RetainedParticles {
+    trails: Option<std::sync::Arc<crate::managed::Fields>>,
     transform: Value,
     system: crysirror_vfx::SystemSpec,
 }
@@ -792,7 +802,7 @@ impl Presentation {
         let q = glam::Quat::from_array(mirror_quat(rot.to_array())).normalize();
         let (x, y, z) = q.to_euler(EulerRot::XYZ);
         let transform = json!({"translation": mirror_point(pos.to_array()), "rotation_degrees": [x.to_degrees(), y.to_degrees(), z.to_degrees()], "scale": [1.0, 1.0, 1.0]});
-        Ok(Some(RetainedParticles { transform, system }))
+        Ok(Some(RetainedParticles { transform, system, trails: None }))
     }
 
     fn convert_particles(
@@ -845,14 +855,17 @@ impl Presentation {
         crate::native::bind::particles::publish(e, ps, &import.system, engine, world, local)?;
         let (x, y, z) = q.to_euler(EulerRot::XYZ);
         let transform = json!({"translation": mirror_point(import.position), "rotation_degrees": [x.to_degrees(), y.to_degrees(), z.to_degrees()], "scale": [1.0, 1.0, 1.0]});
-        Ok(Some((RetainedParticles { transform, system: import.system }, import.time_dependent)))
+        let trails = fields.fields("TrailModule").filter(|m| m.bool("enabled")==Some(true) && m.int("mode").unwrap_or(0)==0)
+            .map(|m| std::sync::Arc::new(m.clone()));
+        Ok(Some((RetainedParticles { transform, system: import.system, trails }, import.time_dependent)))
     }
 
     /// SubModule children become emitters of the parent system, spawned by
     /// parent particle events at the parent particle. Birth, collision and
     /// death are converted; a birth child spawns its burst once at the birth
     /// (Unity keeps a birth child emitting over the parent's life), and
-    /// trigger/manual children are reported. Each child spawns its total
+    /// trigger-volume children are reported. Script-driven manual children
+    /// publish their own explicit particles below. Each child spawns its total
     /// burst count (one without bursts) in the parent's emission frame.
     fn attach_sub_emitters(&mut self, e: &Engine, vm: &mut Runtime, host: &mut dyn HostServices, client: ClientId, ps: i32, import: &mut crate::particles::ParticleImport) -> Result<()> {
         let refs = sub_emitters(e, vm, ps)?;
@@ -864,6 +877,7 @@ impl Presentation {
                 0 => crysirror_vfx::EventKind::Birth,
                 1 => crysirror_vfx::EventKind::Collision,
                 2 => crysirror_vfx::EventKind::Death,
+                4 => continue,
                 _ => {
                     self.warn_once(e, format!("ParticleSystem {ps}: sub-emitter type {kind} is not converted"));
                     continue;
@@ -928,7 +942,11 @@ impl Presentation {
         // Sub-emitter children are drawn as emitters of their parents.
         let mut children = BTreeSet::new();
         for &(ps, _, _) in &systems {
-            children.extend(sub_emitters(e, vm, ps)?.into_iter().map(|(child, _, _)| child));
+            for (child, kind, _) in sub_emitters(e, vm, ps)? {
+                if kind != 4 || !crate::native::bind::particles::manual_visible(e, child)? {
+                    children.insert(child);
+                }
+            }
         }
         systems.retain(|(ps, _, _)| !children.contains(ps));
         let legacy = legacy_candidates(e)?;
@@ -1108,19 +1126,11 @@ impl Presentation {
                             w.obj(id)?.class == renderer::CLASS_SKINNED_MESH_RENDERER && cloth.is_none(),
                         )
                     };
-                    let revision = match &cloth {
-                        Some(c) => Some(c.revision),
-                        None => e.gfx()?.meshes.get(&mid).map(|m| m.revision),
-                    };
-                    let revision = match revision {
-                        Some(v) => v,
+                    let (revision, level) = match &cloth {
+                        Some(c) => (c.revision, 0),
                         None => {
-                            mesh::mesh(e, mid)?;
-                            e.gfx()?
-                                .meshes
-                                .get(&mid)
-                                .context("decoded mesh absent")?
-                                .revision
+                            let data = mesh::draw_mesh(e, mid)?;
+                            (data.revision, mesh_level(&fields, data.lod_count()))
                         }
                     };
                     let renderer_world = matrix;
@@ -1161,7 +1171,7 @@ impl Presentation {
                     let outside = if let Some(outside) = override_outside {
                         outside
                     } else if !skinned && cloth.is_none() {
-                        let data = mesh::mesh(e, mid)?;
+                        let data = mesh::draw_mesh(e, mid)?;
                         let bounds = match batch {
                             Some(range) => self.batch_bounds.get(mid, &data, range),
                             None => Some(data.bounds),
@@ -1174,6 +1184,11 @@ impl Presentation {
                             continue;
                         }
                         casting = ShadowCasting::Only;
+                    }
+                    if let (Some(rig), Some(pose)) = (&rig, &animation)
+                        && e.gfx()?.track_skin_buffers
+                    {
+                        skinned_buffers::capture(e, vm, id, mid, renderer_world, rig, pose)?;
                     }
                     // Off-camera casters still cast into the visible scene.
                     // Their depth pass consumes coverage, never baked lighting.
@@ -1210,7 +1225,7 @@ impl Presentation {
                         let program_ready = !skinned || deformation.is_some();
                         let object = deformation.as_ref().map_or(matrix, |(_, root)| *root);
                         let ids = if program_ready { renderer::shared_materials(e, vm, id)? } else { Vec::new() };
-                        let count = mesh::mesh(e, mid)?.submeshes.len();
+                        let count = mesh::draw_mesh(e, mid)?.submeshes.len();
                         let subs: Vec<usize> = match batch {
                             Some((first, n)) => (first..first + n).collect(),
                             None => (0..count).collect(),
@@ -1232,7 +1247,7 @@ impl Presentation {
                             wanted += passes.len();
                             let Some(mat) = mat else { break };
                             for choice in passes {
-                            match programs::draw(&mut self.programs, e, vm, host, client, frame, mid, s, mat, object, deformation.as_ref().map(|(d, _)| d), fields.bool("m_ReceiveShadows").unwrap_or(true), (id, k), local_probe, layer, &reflections, fields.int("m_ReflectionProbeUsage").unwrap_or(1), choice) {
+                            match programs::draw(&mut self.programs, e, vm, host, client, frame, mid, (s, level), mat, object, deformation.as_ref().map(|(d, _)| d), fields.bool("m_ReceiveShadows").unwrap_or(true), (id, k), local_probe, layer, &reflections, fields.int("m_ReflectionProbeUsage").unwrap_or(1), choice) {
                                 Ok(Some(spec)) => specs.push((specs.len(), spec)),
                                 Ok(None) => break 'submeshes,
                                 Err(err) => {
@@ -1288,6 +1303,7 @@ impl Presentation {
                     let reuse = prev.filter(|p| {
                         p.geometry.mesh == mid
                             && p.geometry.revision == revision
+                            && p.geometry.level == level
                             && p.geometry.batch == batch
                             && p.geometry.rig == rig
                             && p.casting == casting
@@ -1305,7 +1321,7 @@ impl Presentation {
                                 }
                             }
                             let textures = texture_revisions(e, &materials, atlas)?;
-                            Geometry { mesh: mid, revision, batch, materials, rig, textures, residual, atlas }
+                            Geometry { mesh: mid, revision, level, batch, materials, rig, textures, residual, atlas }
                         }
                     };
                     let changed = prev.is_none_or(|p| p.geometry != geom);
@@ -1314,7 +1330,7 @@ impl Presentation {
                     let asset = if changed {
                         let decoded = match &cloth {
                             Some(c) => c.clone(),
-                            None => mesh::mesh(e, mid)?,
+                            None => mesh::draw_mesh(e, mid)?,
                         };
                         let mut publish = |png: &[u8]| -> Result<String> {
                             let path = host.upload_model_image(client, png, "png")?;
@@ -1421,7 +1437,7 @@ impl Presentation {
                     let (mid,matrix)=(draw.mesh,draw.matrix);
                     let Some((transform, residual)) = split_transform(matrix) else { continue };
                     let id = 0x6e00_0000_i32.checked_add(i32::try_from(i)?).context("tree entity index")?;
-                    let decoded = mesh::mesh(e, mid)?;
+                    let decoded = mesh::draw_mesh(e, mid)?;
                     let (mut materials,batch) = if let Some(renderer) = renderer {
                         (model::materials(e,vm,renderer)?,None)
                     } else {
@@ -1431,7 +1447,7 @@ impl Presentation {
                     };
                     for m in materials.iter_mut().flatten() { model::shadow_inputs(m)?; }
                     let textures = texture_revisions(e, &materials, None)?;
-                    let geometry = Geometry { mesh: mid, revision: decoded.revision, batch,
+                    let geometry = Geometry { mesh: mid, revision: decoded.revision, level: 0, batch,
                         materials, atlas: None, rig: None, textures, residual };
                     let prev = self.retained.get(&id);
                     let asset = if let Some(p) = prev.filter(|p| p.geometry == geometry) {
@@ -1481,7 +1497,7 @@ impl Presentation {
                             ["SRPDefaultUnlit", "UniversalForward", "UniversalForwardOnly", "LightweightForward"].map(String::from).into()
                         } else { Vec::new() };
                         for (pass, choice) in programs::material_passes(e, vm, mat, &modes)?.into_iter().enumerate() {
-                        match programs::draw(&mut self.programs, e, vm, host, client, frame, mesh_id, sub.max(0) as usize, mat, matrix, None, receive, (key, 0), None, layer, &reflections, 1, choice) {
+                        match programs::draw(&mut self.programs, e, vm, host, client, frame, mesh_id, (sub.max(0) as usize, 0), mat, matrix, None, receive, (key, 0), None, layer, &reflections, 1, choice) {
                             Ok(Some(spec)) => {
                                 let eid = 0x7000_0000 | (pass as u32 & 7) << 25 | (n as u32 & 0x01ff_ffff);
                                 match self.program_entities.get(&eid) {
@@ -1504,7 +1520,11 @@ impl Presentation {
                     let eid = 0x5000_0000 | (ps as u32 & 0x0fff_ffff);
                     let draw = staged_particles.remove(&ps);
                     let layout = draw.as_ref().map(|(layout,_)|layout.clone());
-                    let Some(entry) = self.particle_entry(e, vm, host, client, ps, renderer_id, layout)? else { continue };
+                    let Some(mut entry) = self.particle_entry(e, vm, host, client, ps, renderer_id, layout)? else { continue };
+                    if let Some(module) = &entry.trails {
+                        crate::native::bind::particles::trails::advance(e, ps, module)?;
+                    }
+                    crate::native::bind::particles::apply_manual(e, ps, &mut entry.system)?;
                     if let Some((_,spec))=draw {
                         match self.program_entities.get(&eid) {
                             None => ops.push(json!({"op":"spawn","entity":{"id":eid,"name":format!("billboards:{ps}"),"geometry":crysirror_scene::model::Geometry::Program(spec.clone())}})),

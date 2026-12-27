@@ -3,10 +3,11 @@
 //! `NoAllocHelpers`, which exposes `List<T>` storage to engine calls.
 mod buffers;
 pub(crate) use buffers::release_stale_views;
+pub(crate) use buffers::device::{draw_mesh, write_view};
 mod managed_buffer;
 mod modern_array;
 mod modern_channel_readback;
-mod modern_descriptor_list;
+pub(super) mod modern_descriptor_list;
 mod modern_index_buffer;
 mod modern_index_queries;
 mod modern_indices;
@@ -16,6 +17,7 @@ mod modern_skin_readback;
 mod modern_skin_rig;
 mod modern_submesh;
 mod modern_submesh_buffer;
+mod lod;
 mod modern_triangle_readback;
 mod modern_vertex_layout;
 mod modern_vertex_upload;
@@ -94,6 +96,7 @@ pub(crate) fn mesh(e: &Engine, id: i32) -> R<std::sync::Arc<MeshData>> {
                 Ok((m, uv)) => {
                     let mut data = from_mesh6(&m);
                     data.uv = uv;
+                    buffers::weights::restore(&mut data, &f)?;
                     data.index_format = f.int("m_IndexFormat").unwrap_or(0) as i32;
                     if modern_vertex_layout::modern_target(e) {
                         data.channel_source = modern_vertex_layout::serialized_layout(&f)
@@ -129,6 +132,8 @@ pub(crate) fn from_mesh6(m: &crate::unity6::Mesh6) -> MeshData {
     let mut d = MeshData {
         skin: (!m.bind_poses.is_empty() || !m.weights.is_empty() || !m.blend_shapes.is_empty()).then(|| {
             std::sync::Arc::new(crate::native::gfx::MeshSkin {
+                weight_layout: None,
+                packed_weights: Default::default(),
                 joints: m.joints.clone(), weights: m.weights.clone(),
                 bind_poses: m.bind_poses.clone(), shapes: m.blend_shapes.clone(),
             })
@@ -158,6 +163,9 @@ fn update(e: &Engine, id: i32, f: impl FnOnce(&mut MeshData)) -> R<()> {
     let revision=gfx.revision();
     let m=std::sync::Arc::make_mut(gfx.meshes.get_mut(&id).ok_or_else(||host("mesh storage"))?);
     f(m);
+    if let Some(lods) = &mut m.lods {
+        lods.ranges.truncate(m.submeshes.len());
+    }
     m.channel_source.invalidate();
     m.revision=revision;
     Ok(())
@@ -424,7 +432,9 @@ fn combine(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     Ok(None)
 }
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+pub(super) use modern_triangle_readback::ArrayCapsule;
+
+pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Option<ArrayCapsule> {
     legacy3::install(vm, e);
     static_batch::install(vm,e);
     skin_channels::install(vm, e);
@@ -435,6 +445,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_index_buffer::install(vm, e);
     let array_capsule = modern_triangle_readback::install(vm, e);
     modern_descriptor_list::install(vm, e, array_capsule.as_ref());
+    if let Some(list) = modern_descriptor_list::vector_list(vm, e, array_capsule.as_ref()) {
+        super::particles::custom::install_wrapped(vm, e, list);
+    }
     modern_skin_readback::install(vm, e, array_capsule.as_ref());
     modern_index_queries::install(vm, e, array_capsule.as_ref());
     modern_native_geometry::install(vm, e);
@@ -443,6 +456,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_vertex_upload::install(vm, e);
     modern_submesh::install(vm, e);
     modern_submesh_buffer::install(vm, e);
+    lod::install(vm, e, array_capsule.as_ref());
     const M: &str = "UnityEngine.Mesh";
     on(vm, e, M, &["Internal_Create"], 1, true, |e, vm, a| {
         let obj = a[0].as_object()?;
@@ -712,7 +726,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let id=e.world()?.id(&a[0])?;let format=a[1].as_i32()?;
         if !matches!(format,0|1){return Err(host("invalid mesh index format"));}
         if mesh(e,id)?.index_format != format {
-            update(e,id,|m| {m.index_format=format; m.submeshes=vec![SubMesh::default()]; m.index_starts.clear();})?;
+            update(e,id,|m| {m.index_format=format; m.lods=None; m.submeshes=vec![SubMesh::default()]; m.index_starts.clear();})?;
             buffers::clear_indices(e,id)?;
         }
         Ok(None)
@@ -734,4 +748,5 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     let _: Option<TypeHandle> = None;
     buffers::install(vm, e);
     public_api::install(vm, e);
+    array_capsule
 }

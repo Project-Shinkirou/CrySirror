@@ -90,6 +90,7 @@ pub(super) fn release_decoded_payload(class: i32, fields: &mut Fields) {
 }
 
 mod sources;
+mod shader_index;
 mod particle_source;
 pub(crate) use particle_source::ParticleSource;
 
@@ -107,6 +108,8 @@ pub(crate) struct Files {
     scene_instances: HashMap<usize, Vec<usize>>,
     type_trees: TypeTrees,
     shader_catalog: Option<(usize, HashMap<String, crate::PPtr>)>,
+    // Cache only the decoded name, never the shader blob or an instance ID.
+    fallback_shader_names: HashMap<usize, shader_index::ShaderIndex>,
     /// Objects that animation clips assign to properties.
     pub animated: super::bind::animation::ObjectTable,
 }
@@ -147,6 +150,7 @@ impl Files {
             scene_instances: HashMap::new(),
             type_trees: TypeTrees::default(),
             shader_catalog: None,
+            fallback_shader_names: HashMap::new(),
             animated: Default::default(),
             registry,
         }
@@ -197,6 +201,41 @@ impl Files {
             self.shader_catalog = Some((managers, catalog));
         }
         Ok(self.shader_catalog.as_ref().and_then(|(file, entries)| entries.get(name).map(|p| (*file, *p))))
+    }
+
+    /// Search lazily in file order. Cache only path IDs and decoded names.
+    pub(super) fn fallback_shader(&mut self, file: usize, name: &str) -> Option<i64> {
+        use crate::typetree::ShaderName;
+        let mut layouts = HashMap::new();
+        let data = &self.files[file].file;
+        let mut index = self.fallback_shader_names.remove(&file).unwrap_or_default();
+        let found = index.find(name, data.objects.len(), |i| {
+            let info = &data.objects[i];
+            if info.class_id != super::bind::material::CLASS_SHADER {
+                return Ok(None);
+            }
+            let src = Source { file, path_id: info.path_id };
+            let projected = self.tree(src)
+                .filter(|_| data.format >= 17 && !data.big_endian)
+                .and_then(|tree| layouts.entry(std::ptr::from_ref(tree))
+                    .or_insert_with(|| ShaderName::compile(tree)).as_ref())
+                .and_then(|layout| layout.read(&data.bytes(info).ok()?).ok());
+            let decoded = match projected {
+                Some(name) => name,
+                None => {
+                    let fields = self.decode(src).map_err(|_| ())?;
+                    super::bind::material::shader_field_name(&fields)
+                }
+            };
+            Ok(Some((decoded, info.path_id)))
+        });
+        self.fallback_shader_names.insert(file, index);
+        found
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indexed_shader_count(&self) -> usize {
+        self.fallback_shader_names.values().map(shader_index::ShaderIndex::len).sum()
     }
 
     /// No player behind these files: every built-in lookup finds nothing.
@@ -359,6 +398,7 @@ impl Files {
     }
     pub(super) fn restore_patch(&mut self, checkpoint:(usize,usize,HashMap<String,usize>,TreeRegistry), old:&[usize]) {
         self.files.truncate(checkpoint.0);
+        self.fallback_shader_names.retain(|&file, _| file < checkpoint.0);
         self.bundles.truncate(checkpoint.1);
         self.by_name=checkpoint.2;
         self.registry=checkpoint.3;

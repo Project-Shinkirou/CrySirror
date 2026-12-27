@@ -150,12 +150,19 @@ impl World {
     }
 }
 
+const FIRST_BUNDLE_ID: i32 = 1_000_000;
+
+#[cfg(feature = "il2cpp-guest")]
+pub(crate) fn bundle_index(id: i32) -> Option<usize> {
+    usize::try_from(id.checked_sub(FIRST_BUNDLE_ID)?).ok()
+}
+
 /// Bundles keep their own registry, separate from the scene world.
 pub(crate) fn store_bundle(vm: &mut Runtime, obj: ObjectRef, index: Option<usize>) -> R<()> {
     let live_id = match index {
         Some(index) => i32::try_from(index)
             .ok()
-            .and_then(|i| i.checked_add(1_000_000))
+            .and_then(|i| i.checked_add(FIRST_BUNDLE_ID))
             .ok_or_else(|| host("bundle instance ID overflow"))?,
         None => 0,
     };

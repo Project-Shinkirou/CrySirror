@@ -108,9 +108,19 @@ fn sample(
             }
         })
     })?;
+    let channels = float_plane::components(props::get_num(e,id,"m_TextureFormat",4.)? as i32);
+    let gfx = e.gfx()?;
+    let exact = channels.and_then(|n| {
+        let raw = gfx.mip_chains.get(&id)?.encoded_levels.get(&(mip as u32))?;
+        (raw.len() == p.width as usize * p.height as usize * n * 4).then_some((raw,n))
+    });
     let texel = |x, y| {
         let col = wrapped_index(x, p.width, wrap[0]);
-        let row = p.height as usize - 1 - wrapped_index(y, p.height, wrap[1]);
+        let y = wrapped_index(y, p.height, wrap[1]);
+        if let Some((raw,n)) = exact {
+            return float_plane::texel(raw, n, y * p.width as usize + col);
+        }
+        let row = p.height as usize - 1 - y;
         let index = (row * p.width as usize + col) * 4;
         std::array::from_fn(|c| f32::from(p.rgba[index + c]) / 255.)
     };
@@ -118,8 +128,19 @@ fn sample(
         Sample::Bilinear([u, v]) => bilinear_at(u * p.width as f32, v * p.height as f32, texel),
         Sample::Texel([x, y]) => texel(x, y),
     };
+    drop(gfx);
     e.layouts.put_color(vm, out, color)?;
     Ok(None)
+}
+
+/// The image-index ABI inserts the image number before the mip index.
+pub(in crate::native::bind) fn sample_image(e: &Engine, vm: &mut Runtime, a: &[Value], filtered: bool) -> R<Option<Value>> {
+    let point = if filtered {
+        Sample::Bilinear([f32_arg(&a[3])?, f32_arg(&a[4])?])
+    } else {
+        Sample::Texel([a[3].as_i32()?, a[4].as_i32()?])
+    };
+    sample(e, vm, &a[0], a[2].as_i32()?, point, &a[5])
 }
 
 pub(super) fn install_sampling(vm: &mut Runtime, e: &Shared) {

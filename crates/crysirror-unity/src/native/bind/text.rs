@@ -80,7 +80,7 @@ struct Generated {
 #[derive(Default)]
 pub(crate) struct Fonts {
     system: TextSystem,
-    by_digest: HashMap<[u8; 32], String>,
+    by_digest: HashMap<([u8; 32], u32), String>,
     fonts: HashMap<i32, FontState>,
     generators: HashMap<isize, Generated>,
     next: isize,
@@ -91,7 +91,7 @@ pub(crate) struct Fonts {
     builtin_font: Option<i32>,
     /// The host's own face, for characters of `Arial` and OS fonts which no
     /// font of the game can draw. The original reads the installed fonts.
-    host: Option<HostFont>,
+    pub(super) host: Option<HostFont>,
 }
 
 pub(crate) type HostFont = (std::sync::Arc<dyn crysirror_core::service::FontLibrary>, String);
@@ -156,12 +156,16 @@ pub(super) fn font_bytes(e: &Engine, id: i32) -> R<Vec<u8>> {
 }
 
 fn register(fonts: &mut Fonts, bytes: Vec<u8>) -> R<String> {
-    let digest = *digest(&bytes);
+    register_face(fonts, bytes, 0)
+}
+
+fn register_face(fonts: &mut Fonts, bytes: Vec<u8>, index: u32) -> R<String> {
+    let digest = (*digest(&bytes), index);
     if let Some(a) = fonts.by_digest.get(&digest) {
         return Ok(a.clone());
     }
     let alias = format!("unity-font-{}", fonts.by_digest.len());
-    fonts.system.add_font_face(&alias, bytes, 0).map_err(anyhow_err)?;
+    fonts.system.add_font_face(&alias, bytes, index).map_err(anyhow_err)?;
     fonts.by_digest.insert(digest, alias.clone());
     if fonts.fallback.is_none() {
         fonts.fallback = Some(alias.clone());
@@ -183,11 +187,15 @@ fn digest(bytes: &[u8]) -> Box<[u8; 32]> {
 
 /// Font state, created on first use from the serialized font.
 fn ensure_font(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
+    ensure_font_with(e, vm, id, None)
+}
+
+fn ensure_font_with(e: &Engine, vm: &mut Runtime, id: i32, published: Option<String>) -> R<()> {
     if e.fonts()?.fonts.contains_key(&id) {
         return Ok(());
     }
     let (f, file) = asset_fields(e, id)?;
-    let mut faces = Vec::new();
+    let mut faces: Vec<_> = published.into_iter().collect();
     let data = font_bytes(e, id)?;
     if !data.is_empty() {
         match register(&mut *e.fonts()?, data) {
@@ -893,14 +901,11 @@ pub(crate) fn notify_rebuilt(e: &Engine, vm: &mut Runtime) -> R<()> {
     Ok(())
 }
 
-fn new_font(e: &Engine, vm: &mut Runtime, this: &Value, name: &str, bytes: Option<Vec<u8>>) -> R<()> {
+fn new_font(e: &Engine, vm: &mut Runtime, this: &Value, name: &str, published: Option<String>) -> R<()> {
     let mut f = Fields::default();
-    if let Some(b) = bytes {
-        f.0.push(("m_FontData".into(), managed::Value::Bytes(b)));
-    }
     f.0.push(("m_FontSize".into(), managed::Value::Float(16.0)));
     let id = super::material::new_asset(e, vm, this.as_object()?, CLASS_FONT, name, f)?;
-    ensure_font(e, vm, id)?;
+    ensure_font_with(e, vm, id, published)?;
     // A runtime font gets its own material over the atlas.
     let atlas = e.fonts()?.fonts.get(&id).and_then(|s| s.atlas.as_ref().map(|a| a.texture));
     let mty = e.managed_type(vm, "UnityEngine.Material")?;
@@ -1338,7 +1343,9 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
         let capacity = crate::native::math::deref(vm, &a[3])?.as_i32()?.max(0) as usize;
         let n = if buffer == 0 { verts.len() } else { verts.len().min(capacity) };
         if buffer != 0 {
-            let mut bytes = vec![0u8; n * stride];
+            let len = n.checked_mul(stride).filter(|&n| n <= i32::MAX as usize)
+                .ok_or_else(|| host("invalid text vertex extent"))?;
+            let mut bytes = vec![0u8; len];
             for (i, (p, c, uv)) in verts.iter().take(n).enumerate() {
                 let at = i * stride;
                 for (k, f) in [p.x, -p.y, p.z].into_iter().enumerate() {
@@ -1348,7 +1355,13 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
                 bytes[at + 16..at + 20].copy_from_slice(&uv.x.to_le_bytes());
                 bytes[at + 20..at + 24].copy_from_slice(&uv.y.to_le_bytes());
             }
-            vm.write_native(buffer, &bytes)?;
+            #[cfg(feature = "il2cpp-guest")]
+            let guest = crate::player_il2cpp::guest_memory(e, |m| m.write(buffer as u64, &bytes))?.is_some();
+            #[cfg(not(feature = "il2cpp-guest"))]
+            let guest = false;
+            if !guest {
+                vm.write_native(buffer, &bytes)?;
+            }
         }
         crate::native::math::put(vm, &a[3], Value::I32(n as i32))?;
         Ok(None)
@@ -1420,10 +1433,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let Some(ch) = char::from_u32(a[1].as_i32()? as u32) else { return Ok(boolean(false)) };
         Ok(boolean(glyph(e, id, ch, 16, 0)?.is_some()))
     });
-    on(vm, e, FT, &["GetOSInstalledFontNames", "GetPathsToOSFonts"], 0, true, |_, vm, _| {
-        let ty = vm.builtin("System.String");
-        Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
-    });
+    for (name, paths) in [("GetOSInstalledFontNames", false), ("GetPathsToOSFonts", true)] {
+        on(vm, e, FT, &[name], 0, true, move |e, vm, _| {
+            super::font_engine::system::names(e, vm, paths)
+        });
+    }
     on(vm, e, FT, &["GetDefault"], 0, true, |e, vm, _| Ok(Some(builtin_font(e, vm)?)));
     on(vm, e, FT, &["Internal_CreateFont"], 2, true, |e, vm, a| {
         let name = if a[1].is_null() { String::new() } else { text(vm, &a[1])? };
@@ -1431,9 +1445,12 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, FT, &["Internal_CreateFontFromPath"], 2, true, |e, vm, a| {
-        // OS font files are outside the game's storage scope.
         let path = text(vm, &a[1])?;
-        new_font(e, vm, &a[0], &path, None)?;
+        let published = if super::font_engine::system::is_path(&path) {
+            super::font_engine::system::source(e, &path, None)?
+                .map(|(bytes, index)| register_face(&mut *e.fonts()?, bytes, index as u32)).transpose()?
+        } else { None };
+        new_font(e, vm, &a[0], &path, published)?;
         Ok(None)
     });
     on(vm, e, FT, &["Internal_CreateDynamicFont"], 3, true, |e, vm, a| {

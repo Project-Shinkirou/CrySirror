@@ -445,28 +445,36 @@ fn decode_mesh(f: &Fields, resolve: StreamResolver, major: u32, runtime_uv: Opti
     m.bone_name_hashes = array(f.get("m_BoneNameHashes")).iter().filter_map(|v| if let Value::Int(i) = v { Some(*i as u32) } else { None }).collect();
     m.root_bone_name_hash = f.int("m_RootBoneNameHash").unwrap_or(0) as u32;
     if let Some(Value::Struct(shapes)) = f.get("m_Shapes") {
-        let verts: Vec<BlendDelta> = array(shapes.get("vertices"))
-            .iter()
-            .filter_map(|v| if let Value::Struct(s) = v { Some(BlendDelta { index: s.int("index").unwrap_or(0) as u32, position: vec3(s.get("vertex")), normal: vec3(s.get("normal")), tangent: vec3(s.get("tangent")) }) } else { None })
-            .collect();
-        let frames: Vec<(usize, usize)> = array(shapes.get("shapes"))
-            .iter()
-            .filter_map(|v| if let Value::Struct(s) = v { Some((s.int("firstVertex").unwrap_or(0) as usize, s.int("vertexCount").unwrap_or(0) as usize)) } else { None })
-            .collect();
-        let weights = floats(shapes.get("fullWeights"));
-        for ch in array(shapes.get("channels")) {
-            let Value::Struct(c) = ch else { continue };
-            let (frame, n) = (c.int("frameIndex").unwrap_or(0) as usize, c.int("frameCount").unwrap_or(0) as usize);
-            let mut shape = BlendShape { name: c.string("name").unwrap_or("").to_owned(), frames: Vec::new() };
-            for i in frame..frame + n {
-                let (first, cnt) = *frames.get(i).context("blend shape frame")?;
-                let deltas = verts.get(first..first + cnt).context("blend shape vertices")?.to_vec();
-                shape.frames.push((weights.get(i).copied().unwrap_or(100.), deltas));
-            }
-            m.blend_shapes.push(shape);
-        }
+        m.blend_shapes = blend_shapes(shapes)?;
     }
     Ok(m)
+}
+
+/// Mesh.m_Shapes and Sprite.m_RD.m_BlendShapes share the serialized
+/// BlendShapeData record. Its vertex index comes *after* the three deltas.
+pub(crate) fn blend_shapes(shapes: &Fields) -> Result<Vec<BlendShape>> {
+    let mut out = Vec::new();
+    let verts: Vec<BlendDelta> = array(shapes.get("vertices"))
+        .iter()
+        .filter_map(|v| if let Value::Struct(s) = v { Some(BlendDelta { index: s.int("index").unwrap_or(0) as u32, position: vec3(s.get("vertex")), normal: vec3(s.get("normal")), tangent: vec3(s.get("tangent")) }) } else { None })
+        .collect();
+    let frames: Vec<(usize, usize)> = array(shapes.get("shapes"))
+        .iter()
+        .filter_map(|v| if let Value::Struct(s) = v { Some((s.int("firstVertex").unwrap_or(0) as usize, s.int("vertexCount").unwrap_or(0) as usize)) } else { None })
+        .collect();
+    let weights = floats(shapes.get("fullWeights"));
+    for ch in array(shapes.get("channels")) {
+        let Value::Struct(c) = ch else { continue };
+        let (frame, n) = (c.int("frameIndex").unwrap_or(0) as usize, c.int("frameCount").unwrap_or(0) as usize);
+        let mut shape = BlendShape { name: c.string("name").unwrap_or("").to_owned(), frames: Vec::new() };
+        for i in frame..frame + n {
+            let (first, cnt) = *frames.get(i).context("blend shape frame")?;
+            let deltas = verts.get(first..first + cnt).context("blend shape vertices")?.to_vec();
+            shape.frames.push((weights.get(i).copied().unwrap_or(100.), deltas));
+        }
+        out.push(shape);
+    }
+    Ok(out)
 }
 
 pub(crate) fn atlas_entry<'a>(atlas: &'a Fields, key: &Value) -> Option<&'a Fields> {

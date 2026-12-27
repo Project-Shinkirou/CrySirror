@@ -134,6 +134,8 @@ members = [
 ]
 exclude = [
     "vendor/sofar",
+    "vendor/cranelift-jit",
+    "vendor/icicle-jit",
 ]
 default-members = ["crates/crysirror-desktop"]
 
@@ -284,17 +286,15 @@ opt-level = 0
 debug-assertions = true
 overflow-checks = true
 
-# Release builds stay parallel and skip cross-crate LTO so local
-# `cargo check/test --release` validation finishes quickly on large crates.
-# Use `--profile dist` for shipping binaries that want ThinLTO + single CGU.
 [profile.release]
-lto = false
-codegen-units = 32
-
-[profile.dist]
-inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+# Local iteration without changing release binaries or CI.
+[profile.dev-release]
+inherits = "release"
+lto = false
+codegen-units = 32
 
 # The dev36 interpreter also checks host integer overflow in optimized builds.
 [profile.release.package.crysirror-clr]
@@ -303,3 +303,10 @@ overflow-checks = true
 # Pinned standalone SOFA/DSP dependency with the audited HDF5-v3 parser fix.
 [patch.crates-io]
 sofar = { path = "vendor/sofar" }
+# Cranelift JIT 0.129.2, wasmtime 403f9929d4e13ed87c76471d4f4bc8d381c876eb.
+# Build its exception lookup index only with the matching unwinder.
+cranelift-jit = { path = "vendor/cranelift-jit" }
+
+# Icicle 638508b. Encode all p-code fields explicitly for persistent JIT stencils.
+[patch."https://github.com/icicle-emu/icicle-emu"]
+icicle-jit = { path = "vendor/icicle-jit" }

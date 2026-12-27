@@ -10,49 +10,23 @@ use crate::{
     player_scene::StartupScene,
 };
 use anyhow::{Result, anyhow};
-use crysirror_core::{
-    path::{Mount, VfsPath},
-    service::ClientStorage,
-};
 use crysirror_dotnet::clr::{ResourceLimits, Runtime, RuntimeConfig, SharedRuntime};
-use crysirror_guest_x64::{Files, Machine, Out, Stat, Stop, il2cpp::Il2Cpp};
+use crysirror_guest_x64::{Machine, Out, Stop, il2cpp::Il2Cpp};
 use std::{rc::Rc, sync::Arc};
 
+mod burst;
 mod engine_calls;
+use crate::player_paths::guest_files;
 mod metadata;
 mod player_loop;
 #[cfg(test)]
+mod installed;
+#[cfg(test)]
 mod tests;
 
-pub(crate) use engine_calls::ActiveGuard;
+pub(crate) use engine_calls::{ActiveGuard, refresh_culling, yoga, run_registered_loop, expire_guest_temp, guest_memory, restored_fields, publish_restore, restore_targets};
 use engine_calls::GuestBridge;
 use player_loop::PlayerLoop;
-
-struct Assets(Arc<dyn ClientStorage>);
-impl Files for Assets {
-    fn read(&self, path: &str) -> Option<Arc<Vec<u8>>> {
-        let source = self
-            .0
-            .open_asset(&VfsPath::new(Mount::Asset, path).ok()?)
-            .ok()?;
-        crysirror_resource::io::read_all_checked(source.as_ref(), 512 << 20, &|| Ok(()))
-            .ok()
-            .map(Arc::new)
-    }
-    fn stat(&self, path: &str) -> Option<Stat> {
-        let meta = self.0.metadata(Mount::Asset, path).ok()??;
-        if meta.is_directory {
-            Some(Stat::Directory)
-        } else {
-            meta.size
-                .map(Stat::File)
-                .or_else(|| self.read(path).map(|d| Stat::File(d.len() as u64)))
-        }
-    }
-    fn list(&self, path: &str) -> Vec<String> {
-        self.0.list(Mount::Asset, path).unwrap_or_default()
-    }
-}
 
 pub(crate) fn selected() -> bool {
     std::env::var_os("CRYSIRROR_IL2CPP_GUEST").is_some_and(|v| v == "1")
@@ -66,13 +40,13 @@ pub(crate) struct PreparedGuest {
     pub(crate) build_scenes: Vec<String>,
     pub(crate) callbacks: Vec<Callback>,
     pub(crate) image: Vec<u8>,
+    pub(crate) samples: Vec<crate::native::trees::ScriptSample>,
     pub(crate) platform: i32,
 }
 
 /// Live IL2CPP guest bridge held by `Live` alongside Unity's `Session`.
 pub(crate) struct GuestLive {
     bridge: Rc<GuestBridge>,
-    player_loop: Option<Rc<PlayerLoop>>,
     connected_calls: usize,
     unbound_calls: usize,
     unconverted_calls: usize,
@@ -89,9 +63,15 @@ impl GuestLive {
     ) -> Result<(Session, SharedRuntime, Self)> {
         let guest_err = |e: Stop| anyhow!("GameAssembly.dll: {e}");
         let jit = !cfg!(target_os = "ios") && std::env::var_os("CRYSIRROR_NO_JIT").is_none();
-        let mut machine =
-            Machine::new(Box::new(Assets(prepared.setup.storage.clone())), jit)
-                .map_err(guest_err)?;
+        let mut machine = Machine::for_image(
+            Box::new(guest_files::Assets::new(
+                prepared.setup.storage.clone(),
+                &prepared.setup.data_dir,
+            )),
+            jit,
+            &prepared.image,
+        )
+        .map_err(guest_err)?;
         machine
             .load(&prepared.image, "GameAssembly.dll")
             .map_err(guest_err)?;
@@ -123,6 +103,9 @@ impl GuestLive {
             metadata.assembly_count, metadata.type_count, metadata.method_count
         );
 
+        crate::managed_gen::guest::derive(
+            &mut prepared.setup, &prepared.samples, &guest, &mut machine,
+        )?;
         player_bindings::install_platform(&mut vm, prepared.platform);
         crate::player_prefs::install(
             &mut vm,
@@ -153,7 +136,7 @@ impl GuestLive {
 
         let mut machine_opt = Some(machine);
         let mut metadata_opt = Some(metadata);
-        let mut built: Option<(Rc<GuestBridge>, Option<Rc<PlayerLoop>>, engine_calls::Coverage)> =
+        let mut built: Option<(Rc<GuestBridge>, engine_calls::Coverage)> =
             None;
 
         let session = Session::start_with_hook(
@@ -185,22 +168,36 @@ impl GuestLive {
                     coverage.unconverted.len()
                 );
                 install_host_overrides(&bridge, &data_dir, &unity_version).map_err(guest_err)?;
-                let player_loop = PlayerLoop::install(&bridge).map_err(guest_err)?;
+                burst::install(&bridge).map_err(guest_err)?;
                 GuestBridge::install_clr_fallback(vm);
                 let guard = ActiveGuard::enter(&bridge);
-                built = Some((bridge, player_loop, coverage));
+                if std::env::var_os("CRYSIRROR_IL2CPP_ICALL_REPORT").is_some() {
+                    for (kind, signatures) in [
+                        ("owner-not-found", &coverage.no_owner),
+                        ("signature-not-found", &coverage.no_signature),
+                        ("unbound", &coverage.unbound),
+                        ("unconverted", &coverage.unconverted),
+                    ] {
+                        for signature in signatures {
+                            eprintln!("unity il2cpp-icall {kind} {signature}");
+                            if bridge.has_direct_handler(signature) {
+                                eprintln!("unity il2cpp-direct {kind} {signature}");
+                            }
+                        }
+                    }
+                }
+                built = Some((bridge, coverage));
                 Ok(guard)
             },
         )?;
 
-        let (bridge, player_loop, coverage) =
+        let (bridge, coverage) =
             built.ok_or_else(|| anyhow!("IL2CPP guest hook did not initialize"))?;
         Ok((
             session,
             vm.into_shared(),
             Self {
                 bridge,
-                player_loop,
                 connected_calls: coverage.connected,
                 unbound_calls: coverage.unbound.len(),
                 unconverted_calls: coverage.unconverted.len(),
@@ -213,26 +210,9 @@ impl GuestLive {
         ActiveGuard::enter(&self.bridge)
     }
 
-    /// Runs any custom guest `PlayerLoop` managed delegates for one frame.
+    /// Managed delegates now run at their declared position inside Session::update.
     pub(crate) fn frame(&self, vm: &mut Runtime) -> Result<()> {
-        let Some(player_loop) = &self.player_loop else {
-            return Ok(());
-        };
-        let _active = ActiveGuard::enter(&self.bridge);
-        // Park `vm` so guest PlayerLoop delegates can invoke Unity engine calls.
-        let mut parked = Runtime::with_game_config(RuntimeConfig::default());
-        std::mem::swap(vm, &mut parked);
-        *self.bridge.runtime_slot.borrow_mut() = Some(parked);
-        let mut failed = Vec::new();
-        let res = player_loop.frame(&self.bridge, &mut failed);
-        if let Some(mut real) = self.bridge.runtime_slot.borrow_mut().take() {
-            std::mem::swap(vm, &mut real);
-        }
-        res.map_err(|e| anyhow!("GameAssembly.dll player loop: {e}"))?;
-        for msg in failed {
-            self.bridge.engine.warn(msg);
-        }
-        Ok(())
+        self.bridge.retire_managed(vm).map_err(|e| anyhow!("IL2CPP references: {e}"))
     }
 
     pub(crate) fn diagnostics(&self) -> serde_json::Value {
@@ -316,29 +296,6 @@ fn install_host_overrides(bridge: &Rc<GuestBridge>, data: &str, version: &str) -
                     let ptr = m.arg(arg_index)?;
                     if ptr != 0 {
                         Some(b.guest.string(&mut m, ptr)?)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(msg) = text {
-                    b.engine.warn(msg);
-                }
-                Ok(Out::Ret(0))
-            }),
-        )?;
-    }
-    for sig in [
-        "UnityEngine.DebugLogHandler::Internal_LogException",
-        "UnityEngine.DebugLogHandler::Internal_LogException(System.Exception,UnityEngine.Object)",
-    ] {
-        bridge.register_custom(
-            sig,
-            Rc::new(|b| {
-                let text = {
-                    let mut m = b.machine.borrow_mut();
-                    let exc = m.arg(0)?;
-                    if exc != 0 {
-                        Some(b.guest.exception_text(&mut m, exc)?)
                     } else {
                         None
                     }

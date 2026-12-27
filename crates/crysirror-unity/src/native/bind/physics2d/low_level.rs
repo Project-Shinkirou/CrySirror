@@ -11,6 +11,9 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use glam::Vec2;
 use std::collections::BTreeMap;
 
+mod dynamics;
+pub(crate) use dynamics::{Phase, run_phase, settings, watchers};
+
 const WORLD_TY: &str = "UnityEngine.LowLevelPhysics2D.PhysicsWorld";
 const BODY_TY: &str = "UnityEngine.LowLevelPhysics2D.PhysicsBody";
 const SHAPE_TY: &str = "UnityEngine.LowLevelPhysics2D.PhysicsShape";
@@ -26,7 +29,7 @@ struct World2 {
 #[derive(Clone, Debug)]
 struct Body2 {
     world: u32,
-    body_type: i32, // 0=Static, 1=Kinematic, 2=Dynamic
+    body_type: i32, // 0=Dynamic, 1=Kinematic, 2=Static
     position: Vec2,
     rotation: f32,
     linear_velocity: Vec2,
@@ -64,6 +67,7 @@ struct Joint2 {
 }
 
 pub(crate) struct Worlds {
+    dynamics: dynamics::State,
     next_world: u32,
     next_body: u32,
     next_shape: u32,
@@ -86,6 +90,7 @@ impl Default for Worlds {
             },
         );
         Self {
+            dynamics: Default::default(),
             next_world: 2,
             next_body: 1,
             next_shape: 1,
@@ -222,8 +227,18 @@ fn ray_hit_shape(body: &Body2, shape: &Shape2, origin: Vec2, dir: Vec2, max_dist
     }
 }
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+pub(super) fn install(
+    vm: &mut Runtime,
+    e: &Shared,
+    strings: Option<&crate::native::bind::binding_spans::Allocator>,
+) {
     if !e.since(6000, 0) {
+        return;
+    }
+
+    // In shipping modules PhysicsWorld and PhysicsBody are managed wrappers.
+    // Let their IL validate inputs and select the actual static injected ABI.
+    if dynamics::install(vm, e, strings) {
         return;
     }
 
@@ -312,7 +327,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                     if let Some(b) = s.bodies.get_mut(&bid)
                         && b.awake
                     {
-                        if b.body_type == 2 {
+                        if b.body_type == 0 {
                             // Dynamic body symplectic Euler step.
                             let inv_m = if b.mass > 1e-6 { 1.0 / b.mass } else { 0.0 };
                             b.linear_velocity += (w.gravity * b.gravity_scale + b.force * inv_m) * dt;
@@ -386,7 +401,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                     bid,
                     Body2 {
                         world: wid,
-                        body_type: 2,
+                        body_type: 0,
                         position: Vec2::ZERO,
                         rotation: 0.0,
                         linear_velocity: Vec2::ZERO,

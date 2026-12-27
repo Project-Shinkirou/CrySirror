@@ -80,6 +80,7 @@ pub(crate) struct Audio {
     providers: provider::Providers,
     capture: Option<output::capture::Capture>,
     pub voices: HashMap<i32, Voice>,
+    taps: HashMap<i32, output::Tap>,
     pub(crate) active_sources: HashSet<i32>,
     mixers: HashMap<i32, mixer::State>,
     pub listener_volume: f32,
@@ -108,6 +109,7 @@ impl Audio {
     pub(crate) fn forget_mixer(&mut self, id: i32) { self.mixers.remove(&id); }
     pub(crate) fn forget_clip(&mut self, id: i32) {
         self.runtime_clips.remove(&id);
+        self.taps.remove(&id);
         self.imported_frame_counts.remove(&id);
         if let Some(loading::State::Loading(job)) = self.imported.remove(&id) {
             job.cancel();
@@ -160,13 +162,17 @@ fn now(e: &Engine) -> R<f64> {
 
 /// Whether a source is audible now (looping clips play until stopped).
 pub(crate) fn is_playing(e: &Engine, id: i32) -> R<bool> {
+    playing(e, id, true)
+}
+
+fn playing(e: &Engine, id: i32, include_one_shots: bool) -> R<bool> {
     let Some(v) = e.audio()?.voices.get(&id).cloned() else {
         return Ok(false);
     };
     if v.paused_at.is_some() {
         return Ok(false);
     }
-    if v.outstanding_shots != 0 {
+    if include_one_shots && v.outstanding_shots != 0 {
         return Ok(true);
     }
     if !v.playing {
@@ -525,10 +531,19 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    let shot = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
+    // In 6000.7 the managed PlayOneShot wrapper raises oneShotPlayed only
+    // when its helper reports that a voice was actually added to the list.
+    let report_shot = vm.assemblies().any(|(module, asm)| {
+        asm.name == "UnityEngine.AudioModule"
+            && vm.find_method(module, AS, "PlayOneShotHelper", 3)
+                .and_then(|m| asm.method(m.token))
+                .is_ok_and(|m| !m.signature.has_this
+                    && m.signature.return_type == crysirror_dotnet::clr::metadata::TypeSig::Bool)
+    });
+    let shot = move |e: &Engine, vm: &mut Runtime, a: &[Value]| {
         let id = e.world()?.id(&a[0])?;
         let Some(clip) = e.world()?.try_id(&a[1]) else {
-            return Ok(None);
+            return Ok(if report_shot { boolean(false) } else { None });
         };
         let scale = f32_arg(&a[2])?;
         let route = mixer::route(e, vm, id)?;
@@ -542,7 +557,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         v.route = route;
         v.outstanding_shots = v.outstanding_shots.checked_add(1).ok_or_else(|| host("AudioSource one-shot count"))?;
         v.one_shots.push((clip, t, scale));
-        Ok(None)
+        Ok(if report_shot { boolean(true) } else { None })
     };
     on(vm, e, AS, &["PlayOneShotHelper"], 3, true, shot);
     on(vm, e, AS, &["PlayOneShotHelper"], 2, false, shot);

@@ -202,9 +202,12 @@ impl Managers {
             vfx: Mutex::new(vfx),
             captures: Mutex::default(),
             probes: Default::default(),
+            culling: Default::default(),
+            yoga: Default::default(),
             late_settings: Default::default(),
             marker_blocks: Default::default(),
             font_engine: Default::default(),
+            text_faces: Default::default(),
             services: Default::default(),
             device_settings: Default::default(),
             uir: Default::default(),
@@ -397,6 +400,8 @@ impl Session {
         let handle = e.world().map_err(anyhow::Error::from)?.new_scene(&name, &first, 0);
         e.world().map_err(anyhow::Error::from)?.active_scene = handle;
         bind::tasks::start(e, vm).context("install the main-thread synchronization context")?;
+        bind::physics2d::low_level::settings::load_project(e, vm, managers_index)
+            .context("load low-level 2D physics project settings")?;
         for c in callbacks.iter().filter(|c| c.phase != 0) {
             initialize(vm, c).with_context(|| format!("Unity startup phase {} {}!{}.{}::{}", c.phase, c.assembly, c.namespace, c.class, c.method))?;
         }
@@ -459,7 +464,8 @@ impl Session {
     pub fn present(&mut self, vm: &mut Runtime, host: &mut dyn crysirror_core::service::HostServices, client: crysirror_core::state::ClientId) -> Result<Option<Vec<u8>>> {
         let e = &*self.engine;
         bind::rendertexture::prune(e, vm)?;
-        let frame = super::render::frame(e, vm)?;
+        let mut frame = super::render::frame(e, vm)?;
+        super::render::alpha_pages::prepare(e, host, client, &mut frame.groups)?;
         let mut ops = Vec::new();
         let mut ids = Vec::new();
         for (i, (order, rect, color)) in frame.clears.iter().enumerate() {

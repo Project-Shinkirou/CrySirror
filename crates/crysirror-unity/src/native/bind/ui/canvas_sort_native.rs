@@ -14,7 +14,6 @@ use crate::{
 };
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey};
 
-const UI: &str = "UnityEngine.UIModule";
 const OWNER: &str = "UnityEngine.Canvas";
 const ORDER: &str = "m_SortingOrder";
 const OVERRIDE: &str = "m_OverrideSorting";
@@ -29,48 +28,30 @@ enum Op {
     SetOrder,
 }
 
-const ROWS: [([u32; 2], &str, Op); 5] = [
-    ([182, 218], "get_isRootCanvas_Injected", Op::IsRoot),
-    ([197, 235], "get_overrideSorting_Injected", Op::Override),
-    ([198, 236], "set_overrideSorting_Injected", Op::SetOverride),
-    ([199, 237], "get_sortingOrder_Injected", Op::Order),
-    ([200, 238], "set_sortingOrder_Injected", Op::SetOrder),
+const ROWS: [(&str, Op); 5] = [
+    ("get_isRootCanvas_Injected", Op::IsRoot),
+    ("get_overrideSorting_Injected", Op::Override),
+    ("set_overrideSorting_Injected", Op::SetOverride),
+    ("get_sortingOrder_Injected", Op::Order),
+    ("set_sortingOrder_Injected", Op::SetOrder),
 ];
 
 fn profile(vm: &Runtime, version: &str) -> Option<(TypeHandle, Vec<(MethodKey, Op)>)> {
-    let (ui_guid, core_guid, column) = match version {
-        "2023.2.22f1" => (
-            0x02e147e720ea7ca54611f4e9fa52009c,
-            0xc5c09f0e1d1bdf9f4c555dd4bccdd72c,
-            0,
-        ),
-        "6000.0.85f2" => (
-            0x86617efe660045864a59ea7506b36279,
-            0x87c5c6478850618f431bae44afc2c449,
-            0,
-        ),
-        "6000.7.0f1" => (
-            0xe1f82c2360b8ccad4b595319daa42801,
-            0x11e8b35fc869ae884484aa3113cf12a7,
-            1,
-        ),
-        _ => return None,
-    };
-    if !vm.assemblies().any(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && u128::from_le_bytes(a.module_version_id) == core_guid
-    }) {
-        return None;
-    }
-    let (asm, assembly) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == UI && u128::from_le_bytes(a.module_version_id) == ui_guid)?;
+    let (asm, _) = super::canvas_abi::modules(vm, version)?;
+    let assembly = vm.assembly(asm).ok()?;
     let owner = vm.find_type(asm, OWNER).ok()?;
     if owner.assembly != asm {
         return None;
     }
     let mut calls = Vec::with_capacity(ROWS.len());
-    for (row, name, op) in ROWS {
-        let method = assembly.method(0x0600_0000 + row[column]).ok()?;
+    for (name, op) in ROWS {
+        let arity = if matches!(op, Op::SetOverride | Op::SetOrder) {
+            2
+        } else {
+            1
+        };
+        let token = vm.find_method(asm, OWNER, name, arity).ok()?.token;
+        let method = assembly.method(token).ok()?;
         let (params, keys, ret): (&[TypeSig], &[&str], TypeSig) = match op {
             Op::IsRoot | Op::Override => (&[TypeSig::I], &["System.IntPtr"], TypeSig::Bool),
             Op::Order => (&[TypeSig::I], &["System.IntPtr"], TypeSig::I4),

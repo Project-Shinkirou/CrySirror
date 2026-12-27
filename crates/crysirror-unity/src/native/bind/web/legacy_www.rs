@@ -98,7 +98,7 @@ fn begin(e: &Engine, vm: &mut Runtime, this: &Value, url: &Value, post: Option<&
         return Err(host("too many active WWW requests"));
     }
     let download = s.allocate()?;
-    s.handlers.insert(download, Handler { bundle_crc: crc, ..Default::default() });
+    s.handlers.insert(download, Handler { auto_load: true, bundle_crc: crc, ..Default::default() });
     let upload = match post {
         Some(bytes) => {
             let id = s.allocate()?;

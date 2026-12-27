@@ -103,7 +103,7 @@ pub(super) fn apply(
                 3 => w.tr_mut(id)?.scale[*channel] = *value,
                 _ => unreachable!(),
             }
-            w.mark_changed(id);
+            w.mark_animated(id, 1 << (b.attribute - 1));
             continue;
         }
         if b.class_id == 95 {

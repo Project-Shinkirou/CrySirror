@@ -21,11 +21,11 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use std::collections::{HashMap, VecDeque};
 
 const AS: &str = "UnityEngine.AudioSource";
-const ARC: &str = "UnityEngine.Audio.AudioRandomContainer";
+pub(super) const ARC: &str = "UnityEngine.Audio.AudioRandomContainer";
 const ELEM: &str = "UnityEngine.Audio.AudioContainerElement";
 /// Unity 6000.x class IDs for AudioRandomContainer / AudioContainerElement.
-const CLASS_ARC: i32 = 1233149941;
-const CLASS_ELEM: i32 = 1995898324;
+pub(crate) const CLASS_ARC: i32 = 1233149941;
+pub(crate) const CLASS_ELEM: i32 = 1995898324;
 
 #[derive(Default)]
 struct SourceContainer {
@@ -110,14 +110,12 @@ fn resolve_elements(e: &Engine, vm: &mut Runtime, container_id: i32) -> R<Vec<(i
 fn select_next_clip(
     e: &Engine,
     vm: &mut Runtime,
-    source_val: &Value,
     source_id: i32,
     container_id: i32,
-    set_clip: &crysirror_dotnet::clr::runtime::HostCallback,
 ) -> R<bool> {
     let entries = resolve_elements(e, vm, container_id)?;
     if entries.is_empty() {
-        set_clip(vm, &[source_val.clone(), Value::Null])?;
+        props::set_object(e, source_id, "m_audioClip", &Value::Null)?;
         return Ok(false);
     }
     let (playback_mode, avoid_last, base_vol, vol_rand_on, vol_range, base_pitch, pitch_rand_on, pitch_range) =
@@ -199,8 +197,42 @@ fn select_next_clip(
         props::set_field(f, "m_Pitch", Field::Float(f64::from(pitch)));
     })?;
     let clip_val = e.world()?.wrapper_opt(Some(clip_id));
-    set_clip(vm, &[source_val.clone(), clip_val])?;
+    props::set_object(e, source_id, "m_audioClip", &clip_val)?;
     Ok(true)
+}
+
+pub(super) fn assigned(e: &Engine, id: i32) -> R<Option<i32>> {
+    Ok(containers(e)?.by_source.get(&id).map(|s| s.container_id))
+}
+
+pub(super) fn clear(e: &Engine, id: i32) -> R<()> {
+    containers(e)?.by_source.remove(&id);
+    Ok(())
+}
+
+pub(crate) fn forget(e: &Engine, id: i32, class: i32) -> R<()> {
+    let mut state = containers(e)?;
+    match class {
+        CLASS_ARC => {
+            state.by_source.retain(|_, s| s.container_id != id);
+            state.elements.remove(&id);
+        }
+        CLASS_ELEM => {
+            for list in state.elements.values_mut() { list.retain(|&item| item != id); }
+        }
+        _ => { state.by_source.remove(&id); }
+    }
+    Ok(())
+}
+
+pub(super) fn assign(e: &Engine, vm: &mut Runtime, id: i32, cid: i32) -> R<()> {
+    let prev = containers(e)?.by_source.insert(id, SourceContainer { container_id: cid, ..Default::default() });
+    if let Err(err) = select_next_clip(e, vm, id, cid) {
+        clear(e, id)?;
+        if let Some(prev) = prev { containers(e)?.by_source.insert(id, prev); }
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
@@ -288,7 +320,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
 
-    // AudioSource.resource / AudioSource.generatorObject with AudioRandomContainer support.
+    // Non-marshalled resource properties (older signatures and native hosts).
     if let (Some(get), Some(set)) = (
         crate::native::bind::generated_wrappers::shared(vm, e, AS, "get_clip", 0, false),
         crate::native::bind::generated_wrappers::shared(vm, e, AS, "set_clip", 1, false),
@@ -300,63 +332,77 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             }
             get(vm, a)
         });
-        let set_for_res = set.clone();
         on(vm, e, AS, &["set_resource", "set_generatorObject"], 1, false, move |e, vm, a| {
-            let source_id = e.world()?.id(&a[0])?;
-            let target = {
+            let id = e.world()?.id(&a[0])?;
+            let target = if a[1].is_null() {
+                None
+            } else {
                 let w = e.world()?;
-                w.try_id(&a[1])
-                    .map(|id| w.obj(id).map(|o| (id, o.class)))
-                    .transpose()?
+                let cid = w.id(&a[1])?;
+                Some((cid, w.obj(cid)?.class))
             };
             match target {
-                None => {
-                    containers(e)?.by_source.remove(&source_id);
-                    set_for_res(vm, a)
+                Some((cid, CLASS_ARC)) => assign(e, vm, id, cid)?,
+                None | Some((_, CLASS_AUDIO_CLIP)) => {
+                    clear(e, id)?;
+                    return set(vm, a);
                 }
-                Some((_, CLASS_AUDIO_CLIP)) => {
-                    containers(e)?.by_source.remove(&source_id);
-                    set_for_res(vm, a)
-                }
-                Some((cid, _)) => {
-                    containers(e)?.by_source.insert(
-                        source_id,
-                        SourceContainer {
-                            container_id: cid,
-                            ..Default::default()
-                        },
-                    );
-                    select_next_clip(e, vm, &a[0], source_id, cid, &set_for_res)?;
-                    Ok(None)
-                }
-            }
-        });
-        on(vm, e, AS, &["SkipToNextElementIfHasContainer"], 0, false, move |e, vm, a| {
-            let source_id = e.world()?.id(&a[0])?;
-            let cid = containers(e)?.by_source.get(&source_id).map(|s| s.container_id);
-            if let Some(cid) = cid {
-                select_next_clip(e, vm, &a[0], source_id, cid, &set)?;
+                _ => return Err(crate::native::host("unsupported AudioSource resource")),
             }
             Ok(None)
         });
     }
+    on(vm, e, AS, &["SkipToNextElementIfHasContainer"], 0, false, move |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        if let Some(cid) = assigned(e, id)? {
+            let active = active_voice(e, id)?.is_some();
+            select_next_clip(e, vm, id, cid)?;
+            if active { super::play(e, vm, id, 0.)?; }
+        }
+        Ok(None)
+    });
     on(vm, e, AS, &["get_isContainerPlaying"], 0, false, |e, _, a| {
         let source_id = e.world()?.id(&a[0])?;
-        let has_container = containers(e)?.by_source.contains_key(&source_id);
-        let playing = has_container
-            && e.audio()?
-                .voices
-                .get(&source_id)
-                .is_some_and(|v| v.playing);
-        Ok(boolean(playing))
+        Ok(boolean(active_voice(e, source_id)?.is_some()))
     });
     on(vm, e, AS, &["GetAudioRandomContainerRuntimeMeterValue"], 0, false, |e, _, a| {
-        let source_id = e.world()?.id(&a[0])?;
-        let playing = containers(e)?.by_source.contains_key(&source_id)
-            && e.audio()?
-                .voices
-                .get(&source_id)
-                .is_some_and(|v| v.playing);
-        Ok(Some(Value::F32(if playing { 0.5 } else { 0.0 })))
+        let id = e.world()?.id(&a[0])?;
+        Ok(Some(Value::F32(meter_db(e, id)?)))
     });
 }
+
+fn active_voice(e: &Engine, id: i32) -> R<Option<super::Voice>> {
+    if !containers(e)?.by_source.contains_key(&id) { return Ok(None); }
+    let Some(v) = e.audio()?.voices.get(&id).cloned() else { return Ok(None) };
+    let time = super::now(e)?;
+    let Some(clip) = v.clip else { return Ok(None) };
+    if !v.playing || v.paused_at.is_some() || time < v.started
+        || v.scheduled_end.is_some_and(|end| time >= end)
+        || (props::get_num(e, id, "Loop", 0.)? == 0.
+            && super::cursor(e, id, &v)? >= f64::from(super::clip_length(e, clip)?))
+    {
+        return Ok(None);
+    }
+    Ok(Some(v))
+}
+
+// Unity 6000.7 Linux AudioSource meter (0x1e5c4a0) reports -80 dB
+// without a live meter. Estimate the active level from the most recent
+// DSP buffer. Native attack/release smoothing is not established.
+fn meter_db(e: &Engine, id: i32) -> R<f32> {
+    const FLOOR: f32 = -80.;
+    let Some(v) = active_voice(e, id)? else { return Ok(FLOOR) };
+    let Some(clip) = v.clip else { return Ok(FLOOR) };
+    if props::get_num(e, id, "Mute", 0.)? != 0. { return Ok(FLOOR); }
+    let t = super::cursor(e, id, &v)?;
+    let gain = props::get_num(e, id, "m_Volume", 1.)? as f32 * super::mixer::levels(e, &v)?.0;
+    let n = super::remaining::dsp_buffer_size()? as usize;
+    let (_, frames) = super::output::tap_window(e, clip, t, n)
+        .map_err(|err| crate::native::host(format!("AudioSource meter: {err:#}")))?;
+    let peak = frames.iter().flatten().fold(0.0_f32, |p, x| p.max(x.abs()));
+    Ok((20. * (gain * peak).log10()).max(FLOOR))
+}
+
+#[cfg(test)]
+#[path = "random_container_tests.rs"]
+mod tests;

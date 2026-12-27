@@ -288,6 +288,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let m = e.layouts.mat4(vm, &a[1])?;
         let mut g = e.gfx()?;
         let name = g.property_name(a[0].as_i32()?);
+        g.shader_changes.property(a[0].as_i32()?);
         g.global_matrices.insert(name, m);
         Ok(None)
     });
@@ -334,6 +335,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             {
                 super::fix_array_length(&mut flat,old);
             }
+            g.shader_changes.property(a[0].as_i32()?);
             g.global_arrays.insert(name, flat);
             Ok(None)
         });

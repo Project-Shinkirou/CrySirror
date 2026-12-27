@@ -70,6 +70,22 @@ fn transform(w: &World, value: &Value) -> R<Option<i32>> {
     Ok(id)
 }
 
+/// Populate an existing TransformAccessArray passed by address from a native call.
+/// Only the array handle crosses this boundary, never a host pointer.
+pub(crate) fn populate_transforms(e: &Engine, vm: &mut Runtime, ptr: usize, ids: Vec<Option<i32>>) -> R<()> {
+    vm.check_guest_range(ptr, std::mem::size_of::<isize>())?;
+    let raw = vm.read_native(ptr, std::mem::size_of::<isize>())?;
+    let handle = isize::from_le_bytes(raw.try_into().map_err(|_| host("invalid TransformAccessArray"))?);
+    access(e, &Value::NativeInt(handle), |array| {
+        array.ensure_capacity(ids.len())?;
+        array.ids = ids;
+        Ok(())
+    })
+}
+pub(crate) fn executing_transform(e: &Engine, vm: &mut Runtime, value: &Value) -> R<i32> {
+    schedule::transform_id(e, vm, value)
+}
+
 /// The job struct type of a job reflection-data handle.
 pub(crate) fn reflection_type(e: &Engine, handle: isize) -> R<crysirror_dotnet::clr::TypeHandle> {
     schedule::reflection_type(e, handle)

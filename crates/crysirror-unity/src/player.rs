@@ -159,11 +159,13 @@ fn prepare(config: Config, storage: Arc<dyn ClientStorage>, cancel: Cancellation
             let image = read(&VfsPath::new(Mount::Asset, "GameAssembly.dll")?, 512 << 20)?;
             let mut tree_log = Vec::new();
             let started = std::time::Instant::now();
-            let registry = crate::native::trees::build(
+            let mut samples = Vec::new();
+            let registry = crate::native::trees::discover(
                 &*storage,
                 &config.data_dir,
                 &|| Ok(cancel.check()?),
                 &mut tree_log,
+                Some(&mut samples),
             )?;
             tree_log.push(format!(
                 "type tree discovery took {:.1} s",
@@ -200,6 +202,7 @@ fn prepare(config: Config, storage: Arc<dyn ClientStorage>, cancel: Cancellation
                     build_scenes,
                     callbacks,
                     image,
+                    samples,
                     platform: managers.platform,
                 },
                 display,

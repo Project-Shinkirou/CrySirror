@@ -6,7 +6,7 @@
 use crysirror_dotnet::clr::{
     Assembly, MethodHandle, Runtime, TypeHandle,
     metadata::{
-        AssemblyReference, FieldDef, FieldLayout, GenericParam, MethodDef, MethodSig, TypeDef,
+        AssemblyReference, ClassLayout, FieldDef, FieldLayout, GenericParam, MethodDef, MethodSig, TypeDef,
         TypeRef, TypeSig,
     },
 };
@@ -23,7 +23,14 @@ const ECMA_TOKEN: [u8; 8] = [0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89];
 /// Bidirectional lookup between CLR metadata handles and guest IL2CPP pointers.
 #[derive(Default)]
 pub(super) struct MetadataMap {
+    // Moved out at link time. No duplicate guest enumeration per icall,
+    // and no retained MethodInfo / parameter allocations after linking.
+    pub(super) value_sizes: HashMap<u64, usize>,
+    pub(super) link_methods: HashMap<u64, Vec<MethodInfo>>,
     pub(super) class_to_type: HashMap<u64, TypeHandle>,
+    // Closed classes are materialized lazily by IL2CPP, outside image_get_class.
+    inflated: std::cell::RefCell<HashMap<u64, TypeHandle>>,
+    inflated_classes: std::cell::RefCell<HashMap<TypeHandle,u64>>,
     pub(super) type_to_class: HashMap<TypeHandle, u64>,
     pub(super) method_to_guest: HashMap<(usize, u32), u64>,
     pub(super) name_to_class: HashMap<String, u64>,
@@ -47,6 +54,9 @@ impl MetadataMap {
         m: &mut Machine,
         ty: &TypeHandle,
     ) -> Res<Option<u64>> {
+        if let Some(&class) = self.inflated_classes.borrow().get(ty) {
+            return Ok(Some(class));
+        }
         if let Some(&class) = self.type_to_class.get(ty) {
             return Ok(Some(class));
         }
@@ -66,6 +76,16 @@ impl MetadataMap {
         m: &mut Machine,
         class: u64,
     ) -> Res<Option<TypeHandle>> {
+        self.resolve_class(vm,guest,m,class,0)
+    }
+
+    fn resolve_class(&self, vm: &mut Runtime, guest: &Il2Cpp, m: &mut Machine,
+        class: u64, depth: usize) -> Res<Option<TypeHandle>> {
+        if class == 0 { return Ok(None); }
+        if depth >= 64 {return crysirror_guest_x64::bad("recursive IL2CPP generic signature");}
+        if let Some(ty) = self.inflated.borrow().get(&class) {
+            return Ok(Some(ty.clone()));
+        }
         if let Some(ty) = self.class_to_type.get(&class) {
             return Ok(Some(ty.clone()));
         }
@@ -80,13 +100,42 @@ impl MetadataMap {
             return Ok(Some(vm.builtin(builtin)));
         }
         let normalized = full.replace('/', "+");
-        let ids: Vec<usize> = vm.assemblies().map(|(id, _)| id).collect();
-        for id in ids {
-            if let Ok(ty) = vm.find_type(id, &normalized) {
-                return Ok(Some(ty));
-            }
+        if normalized.ends_with("[]") {
+            let element = guest.class_element_class(m,class)?;
+            let Some(ty) = self.resolve_class(vm,guest,m,element,depth+1)? else {return Ok(None)};
+            return vm.sz_array_type(&ty).map(Some).map_err(|e| Stop::Error(e.to_string()));
         }
-        Ok(None)
+        let image = if m.has_export("il2cpp_class_get_image") {
+            let ptr = guest.class_image(m,class)?;
+            guest.images().iter().find(|(_,p)| *p == ptr)
+                .map(|(file,_)| file.strip_suffix(".dll").unwrap_or(file))
+        } else { None };
+        let found = vm.assemblies().find_map(|(id, asm)| {
+            if image.is_some_and(|s| !s.eq_ignore_ascii_case(&asm.name)) {return None;}
+            vm.find_type(id,&normalized).ok()
+        });
+        let mut ty = match found {
+            Some(ty) => ty,
+            None if image.is_some_and(is_bcl_image) && depth > 0 => vm.builtin(&normalized),
+            None => return Ok(None),
+        };
+        if normalized.contains('`')
+            && let Some(arguments) = guest.generic_arguments(m,class)?
+            && !arguments.is_empty()
+        {
+            let mut args = Vec::with_capacity(arguments.len());
+            for ptr in arguments {
+                let arg = guest.class_from_type(m,ptr)?;
+                let Some(t) = self.resolve_class(vm,guest,m,arg,depth+1)? else {
+                    return crysirror_guest_x64::bad(format!("unmapped generic argument of {full}: {}",guest.type_name(m,ptr)?));
+                };
+                args.push(t);
+            }
+            ty.generic_args = args.into();
+            self.inflated.borrow_mut().insert(class,ty.clone());
+            self.inflated_classes.borrow_mut().insert(ty.clone(),class);
+        }
+        Ok(Some(ty))
     }
 }
 
@@ -172,6 +221,10 @@ struct RefBuilder<'a> {
     assembly: &'a mut Assembly,
     asm_refs: HashMap<String, u32>,
     type_refs: HashMap<(u32, String, String), u32>,
+    // TypeRef tokens are image-local. Never share this cache between images.
+    signatures: HashMap<u64, TypeSig>,
+    class_aliases: HashMap<u64, u32>,
+    closed_parents: HashMap<u64,u32>,
 }
 
 impl<'a> RefBuilder<'a> {
@@ -180,6 +233,9 @@ impl<'a> RefBuilder<'a> {
             assembly,
             asm_refs: HashMap::new(),
             type_refs: HashMap::new(),
+            signatures: HashMap::new(),
+            class_aliases: HashMap::new(),
+            closed_parents: HashMap::new(),
         }
     }
 
@@ -268,7 +324,11 @@ impl<'a> RefBuilder<'a> {
             let scope = self.assembly_ref(asm_name, false);
             return Ok(Some(self.type_ref(scope, &rc.namespace, &rc.name)));
         }
-        // Class lives in a BCL image (mscorlib/System.*): emit a mscorlib TypeRef.
+        // Inflated classes have distinct pointers and are absent from
+        // image_get_class. Resolve the declaring image before picking a scope.
+        if let Some(&token) = self.class_aliases.get(&target) {
+            return Ok(Some(token));
+        }
         let ns = guest.class_namespace(m, target)?;
         let name = guest.class_name(m, target)?;
         if name.is_empty() {
@@ -286,15 +346,62 @@ impl<'a> RefBuilder<'a> {
                 guest,
                 m,
             )?
-            && outer_tok >> 24 == 1
         {
-            return Ok(Some(self.type_ref(outer_tok, "", &name)));
+            // class_from_name(image, ns, name) searches top-level types.
+            // An inflated nested class has a different guest pointer from
+            // its definition, but still belongs to the same declaring type.
+            let token = if outer_tok >> 24 == 1 {
+                Some(self.type_ref(outer_tok, "", &name))
+            } else {
+                raw_classes.iter().find_map(|row| {
+                    if row.image_idx != current_image || row.name != name {
+                        return None;
+                    }
+                    let owner = local_tokens.get(&row.declaring?)?;
+                    (*owner == outer_tok).then(|| local_tokens[&row.ptr])
+                })
+            };
+            if let Some(token) = token {
+                self.class_aliases.insert(target, token);
+            }
+            return Ok(token);
         }
-        Ok(Some(self.corlib_ref(&ns, &name)))
+        let image = guest.class_image(m, target)?;
+        let Some((filename, _)) = guest.images().iter().find(|(_, id)| *id == image) else {
+            return crysirror_guest_x64::bad(format!("IL2CPP: unknown image {image:#x} for {ns}.{name}"));
+        };
+        let stem = filename.strip_suffix(".dll").or_else(||filename.strip_suffix(".DLL")).unwrap_or(filename);
+        let token = if is_bcl_image(stem) {
+            self.corlib_ref(&ns, &name)
+        } else {
+            // The CLR metadata projection needs the open definition for
+            // inheritance. Never let a same-named class in a different
+            // assembly capture this reference.
+            let definition = guest.class_in(m, filename, &ns, &name)?;
+            if let Some(def) = definition.filter(|p| all_classes.contains_key(p)) {
+                let Some(token) = self.class_token(def, current_image, local_tokens,
+                    all_classes, raw_classes, image_names, guest, m)? else { return Ok(None) };
+                token
+            } else {
+                let scope = self.assembly_ref(stem, false);
+                self.type_ref(scope, &ns, &name)
+            }
+        };
+        self.class_aliases.insert(target, token);
+        Ok(Some(token))
     }
 }
 
 /// Converts an `Il2CppType*` into an ECMA-335 `TypeSig` within `current_image`.
+fn guest_array_element(guest:&Il2Cpp,m:&mut Machine,ty:u64)->Res<Option<u64>> {
+    if guest.type_kind(m,ty)? & 255 != 0x1d {return Ok(None);}
+    let array=guest.class_from_type(m,ty)?;
+    if array==0 {return Ok(None);}
+    let elem=guest.class_element_class(m,array)?;
+    if elem==0 {return Ok(None);}
+    Ok(Some(guest.class_type(m,elem)?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn il2cpp_type_to_sig(
     ty_ptr: u64,
@@ -310,6 +417,9 @@ fn il2cpp_type_to_sig(
 ) -> Res<TypeSig> {
     if ty_ptr == 0 || depth > 8 {
         return Ok(TypeSig::Object);
+    }
+    if depth == 0 && let Some(sig) = refs.signatures.get(&ty_ptr) {
+        return Ok(sig.clone());
     }
     let byref = guest.type_is_byref(m, ty_ptr)?;
     let kind = guest.type_kind(m, ty_ptr)?;
@@ -444,7 +554,9 @@ fn il2cpp_type_to_sig(
             }
         }
         0x15 => {
-            // GENERICINST: represent as the generic type's Class/ValueType or Object.
+            // A value-typed instantiation is stored inline. Losing its arguments
+            // would make the CLR allocate an open definition for a closed
+            // field (including ValueTuple, Nullable and nested containers).
             let class = guest.class_from_type(m, ty_ptr)?;
             if class == 0 {
                 TypeSig::Object
@@ -459,7 +571,17 @@ fn il2cpp_type_to_sig(
                     guest,
                     m,
                 )? {
-                    TypeSig::ValueType(tok)
+                    if let Some(arguments) = guest.generic_arguments(m, class)?
+                        && !arguments.is_empty()
+                    {
+                        let args = arguments.into_iter().map(|arg| il2cpp_type_to_sig(
+                            arg, depth + 1, current_image, local_tokens, all_classes,
+                            raw_classes, image_names, refs, guest, m,
+                        )).collect::<Res<Vec<_>>>()?;
+                        TypeSig::GenericInst { is_value_type: true, base: tok, args }
+                    } else {
+                        TypeSig::ValueType(tok)
+                    }
                 } else {
                     TypeSig::Object
                 }
@@ -471,11 +593,11 @@ fn il2cpp_type_to_sig(
         0x1e => TypeSig::MVar(0),
         _ => TypeSig::Object,
     };
-    Ok(if byref {
-        TypeSig::ByRef(Box::new(inner))
-    } else {
-        inner
-    })
+    let sig = if byref { TypeSig::ByRef(Box::new(inner)) } else { inner };
+    if depth == 0 {
+        refs.signatures.insert(ty_ptr, sig.clone());
+    }
+    Ok(sig)
 }
 
 /// Inspects every non-BCL image loaded in `guest`, synthesizes matching
@@ -592,7 +714,7 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
             } else if rc.is_enum {
                 Some(refs.corlib_ref("System", "Enum"))
             } else if let Some(parent) = rc.parent {
-                refs.class_token(
+                let base = refs.class_token(
                     parent,
                     image_idx,
                     &local_tokens,
@@ -601,7 +723,25 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
                     &image_names,
                     guest,
                     m,
-                )?
+                )?;
+                if let Some(&spec) = refs.closed_parents.get(&parent) {
+                    Some(spec)
+                } else if let Some(base) = base
+                    && !all_classes.contains_key(&parent)
+                    && guest.class_name(m, parent)?.contains('`')
+                    && let Some(arguments) = guest.generic_arguments(m, parent)?
+                    && !arguments.is_empty()
+                {
+                    let args = arguments.into_iter().map(|ptr| il2cpp_type_to_sig(
+                        ptr, 0, image_idx, &local_tokens, &all_classes, &raw_classes, &image_names, &mut refs, guest, m,
+                    )).collect::<Res<Vec<_>>>()?;
+                    let token = 0x1b00_0001 + refs.assembly.type_specs.len() as u32;
+                    refs.assembly.type_specs.push(TypeSig::GenericInst { is_value_type:false, base, args });
+                    refs.closed_parents.insert(parent, token);
+                    Some(token)
+                } else {
+                    base
+                }
             } else if rc.is_valuetype {
                 Some(refs.corlib_ref("System", "ValueType"))
             } else {
@@ -624,6 +764,22 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
                 }
             }
 
+            // A compiler-generated fixed buffer exposes just FixedElementField.
+            // Its remaining lanes (and any trailing struct padding) live in the
+            // class size, which cannot be inferred from the last field offset.
+            if rc.is_valuetype && !rc.is_enum && !rc.name.contains('`')
+                && m.has_export("il2cpp_class_value_size")
+            {
+                let (size, _) = guest.class_value_size(m, rc.ptr)?;
+                if size > 0 && size <= i32::MAX as u32 {
+                    refs.assembly.class_layouts.push(ClassLayout {
+                        parent: type_token,
+                        packing_size: 0,
+                        class_size: size,
+                    });
+                    map.value_sizes.insert(rc.ptr, size as usize);
+                }
+            }
             let explicit_layout = rc.flags & 0x18 == 0x10;
             let mut field_tokens = Vec::new();
             let mut saw_enum_value = false;
@@ -641,6 +797,27 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
                     guest,
                     m,
                 )?;
+                // List<T> fields serialize as a vector of T. A blanket Object
+                // erasure here loses renderer features and other nested data.
+                // Resolve T from the *inflated* storage, not a guessed layout
+                // or the first generic parameter of the enclosing script.
+                let sig = if sig == TypeSig::Object && f.flags & 0x10 == 0
+                    && guest.type_kind(m,f.ty)? & 255 == 0x15
+                    && let class=guest.class_from_type(m,f.ty)?
+                    && class!=0 && guest.class_full_name(m,class)?=="System.Collections.Generic.List`1"
+                    && let Some(items)=guest.fields(m,class)?.into_iter()
+                        .find(|d|d.name=="_items" && d.flags&0x10==0)
+                    && let Some(array)=guest_array_element(guest,m,items.ty)?
+                {
+                    let arg=il2cpp_type_to_sig(array,1,image_idx,&local_tokens,&all_classes,
+                        &raw_classes,&image_names,&mut refs,guest,m)?;
+                    if matches!(arg,TypeSig::Var(_)|TypeSig::MVar(_)|TypeSig::Object) {
+                        sig
+                    } else {
+                        TypeSig::GenericInst { is_value_type:false,
+                            base:refs.corlib_ref("System.Collections.Generic","List`1"),args:vec![arg] }
+                    }
+                } else {sig};
                 if rc.is_enum && f.flags & 0x10 == 0 && f.name == "value__" {
                     saw_enum_value = true;
                 }
@@ -755,11 +932,17 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
 
             // Emit GenericParam rows for generic TypeDefs (`Foo`N`) so the CLR
             // knows generic arity when resolving `TypeSig::Var(i)`.
-            let generic_arity = rc
-                .name
-                .rsplit_once('`')
-                .and_then(|(_, n)| n.parse::<u16>().ok())
-                .unwrap_or(0);
+            // Nested types (including iterator state machines) also declare
+            // the generic parameters inherited from each enclosing class.
+            let mut generic_arity = 0u16;
+            let mut owner = Some(rc);
+            for _ in 0..32 {
+                let Some(row) = owner else {break};
+                let arity = row.name.rsplit_once('`').and_then(|(_,n)| n.parse::<u16>().ok()).unwrap_or(0);
+                generic_arity = generic_arity.checked_add(arity)
+                    .ok_or_else(|| Stop::Error("IL2CPP type arity overflow".into()))?;
+                owner = row.declaring.and_then(|id| all_classes.get(&id)).map(|&idx| &raw_classes[idx]);
+            }
             for number in 0..generic_arity {
                 let gp_token = 0x2a00_0001 + refs.assembly.generic_params.len() as u32;
                 refs.assembly.generic_params.push(GenericParam {
@@ -809,5 +992,9 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
         }
     }
 
+    map.link_methods = raw_classes.into_iter()
+        .filter(|c| !c.methods.is_empty())
+        .map(|c| (c.ptr, c.methods))
+        .collect();
     Ok(map)
 }

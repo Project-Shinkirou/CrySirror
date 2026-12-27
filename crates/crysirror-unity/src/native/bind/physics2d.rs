@@ -821,10 +821,16 @@ mod forces;
 #[path = "physics2d/contact_normal.rs"]
 mod contact_normal;
 mod mesh;
+mod geometry;
 pub(crate) mod low_level;
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
-    low_level::install(vm, e);
+pub(super) fn install(
+    vm: &mut Runtime,
+    e: &Shared,
+    strings: Option<&crate::native::bind::binding_spans::Allocator>,
+) {
+    geometry::install(vm, e);
+    low_level::install(vm, e, strings);
     contact_normal::install(vm, e);
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
     // Static queries; the first argument of *_Injected scene variants is the scene.

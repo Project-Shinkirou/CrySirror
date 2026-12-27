@@ -800,21 +800,16 @@ impl Output {
 /// A decoder kept per clip for sample taps (GetOutputData/GetSpectrumData
 /// of clips without readable PCM). Reads seek only when the window moves
 /// backwards or jumps ahead.
-struct Tap {
+pub(super) struct Tap {
     decoder: Box<dyn crysirror_audio::decoder::AudioSource>,
     next: u64,
 }
 
-fn taps() -> Result<std::sync::MutexGuard<'static, HashMap<i32, Tap>>> {
-    static TAPS: std::sync::OnceLock<Mutex<HashMap<i32, Tap>>> = std::sync::OnceLock::new();
-    TAPS.get_or_init(Default::default).lock().map_err(|_| anyhow::anyhow!("audio tap lock"))
-}
-
 /// A decoder over a clip's imported or runtime samples (stereo frames).
 pub(crate) fn clip_decoder(e: &Engine, clip: i32) -> Result<Box<dyn crysirror_audio::decoder::AudioSource>> {
-    static SETUPS: std::sync::OnceLock<Mutex<HashMap<u32, Vec<u8>>>> = std::sync::OnceLock::new();
     let src = source(e, clip)?;
-    Ok(match convert(src, &*e.storage, SETUPS.get_or_init(Default::default), &Default::default())? {
+    let setups = e.audio()?.vorbis_setups.clone();
+    Ok(match convert(src, &*e.storage, &setups, &Default::default())? {
         Prepared::Encoded(stream) => crysirror_audio::decoder::open_memory(stream.bytes, None)?,
         Prepared::Pcm(pcm) => crysirror_audio::decoder::open_pcm(pcm),
     })
@@ -822,20 +817,30 @@ pub(crate) fn clip_decoder(e: &Engine, clip: i32) -> Result<Box<dyn crysirror_au
 
 /// `n` stereo frames of a clip ending at `seconds`, and the clip rate.
 pub(crate) fn tap_window(e: &Engine, clip: i32, seconds: f64, n: usize) -> Result<(u32, Vec<[f32; 2]>)> {
-    let mut map = taps()?;
-    if !map.contains_key(&clip) {
-        static SETUPS: std::sync::OnceLock<Mutex<HashMap<u32, Vec<u8>>>> = std::sync::OnceLock::new();
-        let src = source(e, clip)?;
-        let decoder: Box<dyn crysirror_audio::decoder::AudioSource> = match convert(src, &*e.storage, SETUPS.get_or_init(Default::default), &Default::default())? {
-            Prepared::Encoded(stream) => crysirror_audio::decoder::open_memory(stream.bytes, None)?,
-            Prepared::Pcm(pcm) => crysirror_audio::decoder::open_pcm(pcm),
-        };
-        if map.len() >= 8 {
-            map.clear();
+    // Mutable resident clips must reflect SetData immediately. Reading the
+    // current buffer also avoids allocating a second decoded clip for a meter.
+    let cached = {
+        let mut audio = e.audio()?;
+        if let Some(pcm) = audio.runtime_clips.get(&clip).filter(|p| matches!(p.channels, 1 | 2)) {
+            let rate = pcm.rate as u32;
+            let end = (seconds.max(0.) * f64::from(rate)) as usize;
+            let mut out = vec![[0.; 2]; n];
+            let width = pcm.channels as usize;
+            for (frame, sample) in out[n.saturating_sub(end)..].iter_mut().zip(
+                pcm.samples.chunks_exact(width).skip(end.saturating_sub(n))
+            ) {
+                *frame = [sample[0], sample[width - 1]];
+            }
+            return Ok((rate, out));
         }
-        map.insert(clip, Tap { decoder, next: 0 });
-    }
-    let tap = map.get_mut(&clip).context("audio tap")?;
+        audio.taps.remove(&clip)
+    };
+    // Instance IDs are local to a player. Never reuse a different session's
+    // decoder, and do not hold the audio lock during asset reads or seeks.
+    let mut tap = match cached {
+        Some(tap) => tap,
+        None => Tap { decoder: clip_decoder(e, clip)?, next: 0 },
+    };
     let rate = tap.decoder.sample_rate();
     let end = (seconds.max(0.0) * f64::from(rate)) as u64;
     let start = end.saturating_sub(n as u64);
@@ -843,7 +848,7 @@ pub(crate) fn tap_window(e: &Engine, clip: i32, seconds: f64, n: usize) -> Resul
         tap.decoder.seek(start.min(tap.decoder.frame_count().unwrap_or(u64::MAX)))?;
         tap.next = start;
     }
-    let mut skip = vec![[0.0f32; 2]; 4096];
+    let mut skip = vec![[0.0f32; 2]; (start.saturating_sub(tap.next)).min(4096) as usize];
     while tap.next < start {
         let want = ((start - tap.next) as usize).min(skip.len());
         let got = tap.decoder.read(&mut skip[..want])?;
@@ -863,6 +868,11 @@ pub(crate) fn tap_window(e: &Engine, clip: i32, seconds: f64, n: usize) -> Resul
         done += got;
     }
     tap.next += (done - lead) as u64;
+    let mut audio = e.audio()?;
+    if audio.taps.len() >= 8 && let Some(&key) = audio.taps.keys().next() {
+        audio.taps.remove(&key);
+    }
+    audio.taps.insert(clip, tap);
     Ok((rate, out))
 }
 

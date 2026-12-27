@@ -605,7 +605,7 @@ fn apply(e: &Engine, vm: &mut Runtime, id: isize, weight: f32) -> R<()> {
             if v.mask & 1 != 0 {
                 world.set_local_position(t, cur_pos.lerp(v.position, w))?;
             }
-            world.mark_changed(t);
+            world.mark_animated(t, v.mask);
         }
     }
     let bound = bindings(e, s.animator, |b| b.props.clone())?;
@@ -1365,7 +1365,7 @@ fn scene_writes(vm: &mut Runtime, e: &Shared, ns: &'static str) {
                     w.tr_mut(t)?.rotation = (pr.inverse() * q).normalize();
                 }
             }
-            w.mark_changed(t);
+            w.mark_animated(t, 1 << kind);
             Ok(None)
         });
     }

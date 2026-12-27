@@ -4,6 +4,8 @@
 //! samples, markers and recorders are accepted without a profiler attached;
 //! memory queries report the managed heap.
 pub(super) mod sampler55;
+#[cfg(test)]
+mod renderer_tests;
 use super::on;
 use crate::native::{Engine, R, Shared, host, math::bool_arg};
 use crysirror_dotnet::clr::{Runtime, Value, heap::RootedObject};

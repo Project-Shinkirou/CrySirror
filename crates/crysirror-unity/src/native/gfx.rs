@@ -44,6 +44,13 @@ impl MeshChannelSource {
     }
 }
 
+/// Procedural ranges are relative to each physical submesh, in indices.
+#[derive(Clone, Debug)]
+pub(crate) struct MeshLods {
+    pub count: usize,
+    pub ranges: Vec<Vec<[u32; 2]>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MeshData {
     pub revision: u64,
@@ -51,6 +58,8 @@ pub(crate) struct MeshData {
     pub script_access_disabled: bool,
     /// The original procedural constructor creates one implicit base LOD.
     pub verified_procedural_lod: bool,
+    pub lod_curve: [f32; 2],
+    pub lods: Option<Box<MeshLods>>,
     pub skin: Option<std::sync::Arc<MeshSkin>>,
     pub index_format: i32,
     pub index_starts: Vec<u32>,
@@ -69,6 +78,9 @@ pub(crate) struct MeshData {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MeshSkin {
+    pub weight_layout: Option<i32>,
+    /// Native variable influence table including absolute per-vertex offsets.
+    pub packed_weights: std::sync::Arc<[u32]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub bind_poses: Vec<[f32; 16]>,
@@ -76,6 +88,26 @@ pub(crate) struct MeshSkin {
 }
 
 impl MeshData {
+    pub(crate) fn lod_count(&self) -> usize {
+        self.lods.as_ref().map_or(1, |levels| levels.count)
+    }
+
+    pub(crate) fn lod_range(&self, sub: usize, level: usize) -> Option<[u32; 2]> {
+        let part = self.submeshes.get(sub)?;
+        if level >= self.lod_count() { return None; }
+        match self.lods.as_ref().and_then(|l| l.ranges.get(sub)) {
+            Some(row) => row.get(level).copied(),
+            None => Some([0, part.indices.len().try_into().ok()?]),
+        }
+    }
+
+    /// Never concatenate alternative detail levels into one draw. Even a
+    /// DontValidateIndices write must be checked before accessing the slice.
+    pub(crate) fn lod_indices(&self, sub: usize, level: usize) -> Option<&[u32]> {
+        let [start, count] = self.lod_range(sub, level)?;
+        self.submeshes[sub].indices.get(start as usize..start.checked_add(count)? as usize)
+    }
+
     pub(crate) fn index_start(&self, i: usize) -> u32 {
         self.index_starts.get(i).copied().unwrap_or_else(|| self.submeshes[..i].iter().map(|s|s.indices.len() as u32).sum())
     }
@@ -129,6 +161,7 @@ pub(crate) struct MaterialData {
     pub constant_buffers: HashMap<String, BufferRange>,
     pub shader: Option<i32>,
     pub floats: HashMap<String, f32>,
+    pub integers: HashMap<String, i32>,
     pub colors: HashMap<String, Vec4>,
     pub textures: HashMap<String, TexEnv>,
     pub matrices: HashMap<String, glam::Mat4>,
@@ -173,6 +206,8 @@ pub(crate) struct Pixels {
 
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasRendererState {
+    // Renderer-owned Mesh wrapper, distinct from the input of SetMesh.
+    pub mesh_view: Option<i32>,
     pub mesh: Option<std::sync::Arc<MeshData>>,
     pub materials: Vec<Option<i32>>,
     pub pop_materials: Vec<Option<i32>>,
@@ -195,6 +230,7 @@ impl Default for CanvasRendererState {
     fn default() -> Self {
         Self {
             mesh: None,
+            mesh_view: None,
             materials: Vec::new(),
             pop_materials: Vec::new(),
             texture: None,
@@ -213,6 +249,8 @@ impl Default for CanvasRendererState {
 
 #[derive(Default)]
 pub(crate) struct Gfx {
+    pub skin_buffers: HashMap<i32, super::render::static_world::skinned_buffers::History>,
+    pub track_skin_buffers: bool,
     pub terrain_data: HashMap<i32, super::bind::terrain::Data>,
     pub(crate) early_director: super::bind::playables::LegacyDirector,
     pub early_terrain: super::bind::terrain::early::State,
@@ -241,13 +279,18 @@ pub(crate) struct Gfx {
     /// Native bind pose arrays handed out by `Mesh.GetBindposes`.
     pub bind_pose_views: HashMap<i32, (u64, usize)>,
     // Only requested plugin buffer views occupy guest storage.
+    pub weight_views: HashMap<(i32, i32), (u64, usize)>,
     pub plugin_mesh_views: HashMap<(i32, Option<i32>), (u64, usize)>,
     pub plugin_events: Vec<(crysirror_dotnet::clr::heap::RootedObject, i32)>,
     pub mesh_buffers: HashMap<i32, super::bind::mesh::Buffers>,
     /// `Mesh.MeshData` storage by its guest handle.
     pub staged_meshes: HashMap<usize, super::bind::mesh::Staged>,
     pub meshes: HashMap<i32, std::sync::Arc<MeshData>>,
+    // CPU revision and the independently edited device mesh.
+    pub device_meshes: HashMap<i32, (u64, std::sync::Arc<MeshData>)>,
     pub materials: HashMap<i32, std::sync::Arc<MaterialData>>,
+    // Per instance, never inherited through shared MaterialData or cloning.
+    pub material_changes: HashMap<i32, super::bind::material::Changes>,
     pub textures: HashMap<i32, Pixels>,
     pub temporary_textures: HashMap<i32, crate::native::bind::rendertexture::Temporary>,
     pub retired_uploads: std::collections::BTreeSet<String>,
@@ -277,7 +320,9 @@ pub(crate) struct Gfx {
     pub sky_samples: Option<super::render::static_world::programs::sky::ambient::SkySamples>,
     pub texture_borders: HashMap<i32, [f32; 4]>,
     pub offscreen_depth: HashMap<i32, Vec<f32>>,
+    pub offscreen_stencil: HashMap<i32, Vec<u8>>,
     pub global_floats: HashMap<String, f32>,
+    pub global_integers: HashMap<String, i32>,
     pub global_vectors: HashMap<String, Vec4>,
     pub global_textures: HashMap<String, i32>,
     pub global_texgen: HashMap<String, i32>,
@@ -287,6 +332,8 @@ pub(crate) struct Gfx {
     pub material_constants: HashMap<(i32, String), BufferRange>,
     pub global_constants: HashMap<String, BufferRange>,
     pub temporary_render_texture_depth: i32,
+    /// Display id and client origin relative to that display in the virtual player.
+    pub main_window: (isize, [i32; 2]),
     pub display_modes: HashMap<isize, crate::native::bind::runtime::DisplayMode>,
     pub active_displays: std::collections::HashSet<isize>,
     pub global_matrices: HashMap<String, glam::Mat4>,
@@ -295,6 +342,7 @@ pub(crate) struct Gfx {
     pub(crate) legacy55_shader_projected_array: HashMap<String, usize>,
     pub(crate) legacy55_shader_extra_arrays: [HashMap<String, Vec<f32>>; 3],
     pub global_keywords: Vec<String>,
+    pub shader_changes: super::bind::material::GlobalChanges,
     /// `Shader.maximumChunksOverride`; 0 keeps every chunk loaded.
     pub shader_chunks_override: i32,
     pub keyword_names: super::bind::shader_keywords::Globals,
@@ -305,6 +353,7 @@ pub(crate) struct Gfx {
     pub next_revision: u64,
     /// Uploaded image paths by (texture id, revision).
     pub uploads: HashMap<i32, (u64, String)>,
+    pub alpha_pages: HashMap<i32, std::sync::Arc<super::render::alpha_pages::Page>>,
     pub white: Option<i32>,
     pub black: Option<i32>,
     pub default_ui_material: Option<i32>,
@@ -397,6 +446,7 @@ impl Gfx {
     /// Object.Destroy and AssetBundle.Unload(true) retire the same backing.
     pub(crate) fn forget_asset(&mut self, id: i32, class: i32) {
         if class == 21 {
+            self.material_changes.remove(&id);
             self.material_buffers.retain(|(owner,_),_| *owner != id);
             self.material_constants.retain(|(owner, _), _| *owner != id);
         }
@@ -438,6 +488,7 @@ impl Gfx {
         self.movies.remove(&id);
         self.texture_borders.remove(&id);
         self.offscreen_depth.remove(&id);
+        self.offscreen_stencil.remove(&id);
         if self.offscreen_mips.as_ref().is_some_and(|(tex, _)| *tex == id) {
             self.offscreen_mips = None;
         }
@@ -448,8 +499,12 @@ impl Gfx {
         self.texture_settings.remove(id);
         self.textures.remove(&id);
         self.temporary_textures.remove(&id);
+        self.global_textures.retain(|_, bound| *bound != id);
         if self.active_render_texture == Some(id) {
             self.set_active_render_texture(None);
+        }
+        if let Some(page) = self.alpha_pages.remove(&id) {
+            self.retired_uploads.insert(page.path.clone());
         }
         if let Some((_, path)) = self.uploads.remove(&id) {
             self.retired_uploads.insert(path);
@@ -457,6 +512,7 @@ impl Gfx {
     }
 
     pub(crate) fn forget_mesh(&mut self, id: i32) {
+        self.device_meshes.remove(&id);
         self.meshes.remove(&id);
         self.mesh_buffers.remove(&id);
     }
@@ -485,6 +541,12 @@ impl Gfx {
     }
     pub(crate) fn registered_property_name(&self, id: i32) -> Option<&str> {
         self.property_names.get(id as usize).map(String::as_str)
+    }
+    pub fn record_global_keyword(&mut self, name: &str) {
+        if self.shader_changes.enabled {
+            let index = self.keyword_names.create(name);
+            self.shader_changes.keywords.insert(index as i32);
+        }
     }
     pub fn property_name(&self, id: i32) -> String {
         self.property_names.get(id as usize).cloned().unwrap_or_default()
@@ -525,7 +587,7 @@ pub(crate) fn material_from_fields(f: &Fields, resolve: &mut dyn FnMut(crate::PP
     }
     for (k, v) in pairs("m_Ints") {
         if let managed::Value::Int(x) = v {
-            m.floats.insert(k, x as f32);
+            m.integers.insert(k, x as i32);
         }
     }
     for (k, v) in pairs("m_Colors") {

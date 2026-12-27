@@ -468,7 +468,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, AB, &[name], 2, false, move |e, vm, a| {
             let n = text(vm, &a[1])?;
             let ty = type_arg(vm, &a[2])?;
-            let found = entry_objects(e, vm, &a[0], &n, &ty, all)?;
+            let found = entry_objects(e, vm, &a[0], &n, &ty, all).map_err(|err| match err {
+                crysirror_dotnet::clr::Error::TypeLoad(reason) =>
+                    crysirror_dotnet::clr::Error::TypeLoad(format!("asset {n:?}: {reason}")),
+                other => other,
+            })?;
             let mut roots = Vec::new();
             for v in &found {
                 if let Value::Object(o) = v {

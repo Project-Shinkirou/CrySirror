@@ -96,7 +96,7 @@ pub(crate) fn draw_particles(
         &m,
         &mesh,
         i32::MIN,
-        0,
+        (0, 0),
         false,
         false,
         PassChoice::Forward,

@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 mod modern_self;
+mod data;
+mod arrays;
 
 const LP: &str = "UnityEngine.LightProbes";
 const SH: &str = "UnityEngine.Rendering.SphericalHarmonicsL2";
@@ -314,6 +316,7 @@ fn get_interpolated(e: &Engine, vm: &mut Runtime, position: &Value, renderer: &V
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_self::install(vm, e);
+    data::install(vm, e);
     // Pre-SphericalHarmonicsL2 versions pass all 27 coefficients in a
     // flat Single[] and select the probe set with an explicit receiver.
     on(vm, e, LP, &["get_coefficients"], 0, false, |e, vm, a| {
@@ -439,7 +442,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let items = pr.positions.iter().map(|p| e.layouts.make(vm, "UnityEngine.Vector3", &p.to_array())).collect::<R<Vec<_>>>()?;
         Ok(Some(Value::Object(vm.new_array(ty, items)?)))
     });
-    on(vm, e, LP, &["get_bakedProbes"], 0, false, |e, vm, a| {
+    on(vm, e, LP, &["get_bakedProbes", "GetSHCoefficientsSelf"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let pr = probes(e, id)?;
         let ty = e.managed_type(vm, SH)?;

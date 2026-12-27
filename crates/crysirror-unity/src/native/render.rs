@@ -6,6 +6,7 @@
 //! `Mask` regions applied on the CPU, then the last IMGUI Repaint on top.
 //! Textures are referenced by instance id;
 //! the player uploads changed pixels before submitting the batch.
+pub(crate) mod alpha_pages;
 mod canvas_geometry;
 mod sprites;
 pub(crate) use sprites::rgba_color;
@@ -239,7 +240,18 @@ impl Walk<'_> {
                 let go = w.owner(renderer).ok()?;
                 let tex = texture.and_then(|t| w.obj(t).ok().map(|o| o.name.clone())).unwrap_or_default();
                 let rt = w.transform_of(go).ok().and_then(|t| w.tr(t).ok()).map(|t| format!("{:?} pos={:?} scale={:?}", t.rect, t.position, t.scale)).unwrap_or_default();
-                Some(format!("{} tex={tex} color={:?} bounds={:?} rt={rt}", w.path(go), base.to_array(), bounds))
+                let source = texture.and_then(|t| match &w.obj(t).ok()?.kind {
+                    Kind::Asset(a) => a.fields.as_ref(),
+                    _ => None,
+                }).map(|f| (f.int("m_Width"), f.int("m_Height"), f.int("m_TextureFormat")));
+                let visible_triangles = part.indices.chunks_exact(3).filter(|tri| {
+                    let [a,b,c] = [0,1,2].map(|k| {
+                        let p = part.vertices[tri[k] as usize].position;
+                        Vec2::new(p[0], p[1])
+                    });
+                    (b-a).perp_dot(c-a) != 0.
+                }).count();
+                Some(format!("{} tex={tex} color={:?} bounds={:?} rt={rt} source={source:?} triangles={visible_triangles}/{} uv={:?}", w.path(go), base.to_array(), bounds, part.indices.len()/3, corners.first().map(|c|c.uv)))
             }).flatten();
             self.groups[group].parts.push(DrawPart { texture, part, label });
         }

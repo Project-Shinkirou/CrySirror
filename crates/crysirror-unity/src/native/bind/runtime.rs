@@ -204,6 +204,14 @@ fn key_code(name: &str) -> Option<i32> {
     })
 }
 
+pub(crate) fn record_exception(e: &Engine, detail: &str) -> R<()> {
+    if e.settings()?.capture_exceptions && let Err(err) = reports::capture(e, detail) {
+        e.warn(format!("CrashReport: {err}"));
+    }
+    e.warn(format!("Debug.LogException: {detail}"));
+    Ok(())
+}
+
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     reports::install(vm,e);
     const A: &str = "UnityEngine.Application";
@@ -360,16 +368,15 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     on(vm, e, S, &["get_currentResolution_Injected", "INTERNAL_get_currentResolution"], 1, true, |e, vm, a| {
-        let s = *e.screen.lock().map_err(|_| crate::native::host("screen"))?;
+        let current = e.gfx()?.main_window.0;
+        let s = display_mode(e, current)?.system;
         let v = e.layouts.make(vm, "UnityEngine.Resolution", &[s[0] as f32, s[1] as f32, 60.0, 1.0])?;
         put(vm, &a[0], v)?;
         Ok(None)
     });
     on(vm, e, S, &["get_resolutions"], 0, true, |e, vm, _| {
-        let s = *e.screen.lock().map_err(|_| crate::native::host("screen"))?;
-        let v = e.layouts.make(vm, "UnityEngine.Resolution", &[s[0] as f32, s[1] as f32, 60.0, 1.0])?;
-        let ty = e.layouts.get(vm, "UnityEngine.Resolution")?.ty;
-        Ok(Some(Value::Object(vm.new_array(ty, vec![v])?)))
+        let id = e.gfx()?.main_window.0;
+        resolutions(e, vm, id)
     });
     on(vm, e, S, &["get_sleepTimeout", "GetScreenOrientation", "get_orientation"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
     on(vm, e, S, &["set_sleepTimeout", "RequestOrientation", "set_orientation"], 1, true, |_, _, _| Ok(None));
@@ -437,8 +444,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         };
         let trace: String = stack.iter().take(12).map(|l| format!("\n  at {l}")).collect();
         let detail = format!("{ty}: {msg}{trace}");
-        if e.settings()?.capture_exceptions && let Err(err) = reports::capture(e,&detail) { e.warn(format!("CrashReport: {err}")); }
-        e.warn(format!("Debug.LogException: {detail}"));
+        record_exception(e, &detail)?;
         Ok(None)
     });
     const DBG: &str = "UnityEngine.Debug";
@@ -1051,16 +1057,33 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
 // A resize on the main surface changes the camera/UI canvas as well.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DisplayMode {
-    system: [u32; 2],
+    pub(super) system: [u32; 2],
     render: [u32; 2],
     origin: [i32; 2],
 }
 
-fn display_mode(e: &Engine, id: isize) -> R<DisplayMode> {
+pub(super) fn display_mode(e: &Engine, id: isize) -> R<DisplayMode> {
     let s = *e.screen.lock().map_err(|_| host("screen lock"))?;
     Ok(e.gfx()?.display_modes.get(&id).copied().unwrap_or(DisplayMode {
         system: s, render: s, origin: [0; 2],
     }))
+}
+
+pub(super) fn display_index(e: &Engine, handle: i64) -> R<isize> {
+    let id = handle.checked_sub(1)
+        .and_then(|n| isize::try_from(n).ok()).filter(|&i| i >= 0 && i < isize::MAX)
+        .ok_or_else(|| host("invalid display handle"))?;
+    if id != 0 && !e.gfx()?.active_displays.contains(&id) {
+        return Err(host("inactive display"));
+    }
+    Ok(id)
+}
+
+pub(super) fn resolutions(e: &Engine, vm: &mut Runtime, id: isize) -> R<Option<Value>> {
+    let [width, height] = display_mode(e, id)?.system;
+    let resolution = e.layouts.make(vm, "UnityEngine.Resolution", &[width as f32, height as f32, 60.0, 1.0])?;
+    let ty = e.layouts.get(vm, "UnityEngine.Resolution")?.ty;
+    Ok(Some(Value::Object(vm.new_array(ty, vec![resolution])?)))
 }
 
 fn display_calls(vm: &mut Runtime, e: &Shared) {

@@ -219,6 +219,12 @@ pub trait FontLibrary: Send + Sync {
     fn aliases(&self) -> Result<Vec<String>> {
         Err(crate::Error::Unsupported("scoped font enumeration"))
     }
+    /// Borrow the selected faces of this client's published outline fonts.
+    /// The visitor receives alias, encoded font and face index. Return false
+    /// to stop. No host filesystem paths or inactive bindings are exposed.
+    fn visit_outlines(&self, _visit: &mut dyn FnMut(&str, &[u8], u32) -> bool) -> Result<()> {
+        Err(crate::Error::Unsupported("scoped outline fonts"))
+    }
     fn begin(&self, spec: FontLoadSpec) -> Result<FontJob>;
     fn status(&self, job: FontJob) -> Result<FontLoadState>;
     fn resolve(&self, name: &str) -> Result<Option<FontInfo>>;

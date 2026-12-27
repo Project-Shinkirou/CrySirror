@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 
+fn has_load_option(e: &Engine, vm: &Runtime) -> bool {
+    let Ok(ty) = e.managed_type(vm, "UnityEngine.Networking.DownloadHandlerAssetBundle") else {
+        return false;
+    };
+    let Ok(asm) = vm.assembly(ty.assembly) else { return false };
+    asm.type_def(ty.token).is_ok_and(|def| def.methods.iter()
+        .filter_map(|t| asm.method(*t).ok())
+        .any(|method| method.name == "set_autoLoadAssetBundle" && method.signature.has_this))
+}
+
 fn make(e: &Engine, h: Handler) -> R<Option<Value>> {
     let mut s = state(e)?;
     let id = s.allocate()?;
@@ -24,20 +34,42 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         |e, _, _| make(e, Handler::default()),
     );
     const BUNDLE: &str = "UnityEngine.Networking.DownloadHandlerAssetBundle";
-    on(vm, e, BUNDLE, &["Create"], 3, true, |e, _, a| {
+    // Older players lack the option and publish before request completion.
+    let eager = !has_load_option(e, vm);
+    on(vm, e, BUNDLE, &["Create"], 3, true, move |e, _, a| {
         make(
             e,
             Handler {
                 bundle_crc: Some(a[2].as_i32()? as u32),
+                auto_load: eager,
                 ..Default::default()
             },
         )
     });
-    // Bundles are opened from the downloaded bytes when they are asked for.
-    on(vm, e, BUNDLE, &["get_autoLoadAssetBundle"], 0, false, |_, _, _| Ok(boolean(true)));
-    on(vm, e, BUNDLE, &["set_autoLoadAssetBundle"], 1, false, |_, _, _| Ok(None));
+    for (name, transfer) in [("get_autoLoadAssetBundle", false), ("get_isDownloadComplete", true)] {
+        on(vm, e, BUNDLE, &[name], 0, false, move |e, vm, a| {
+            let id = ptr(vm, &a[0])?;
+            let s = state(e)?;
+            let h = s.handlers.get(&id).ok_or_else(|| host("disposed asset bundle handler"))?;
+            Ok(boolean(if transfer { h.downloaded_bundle } else { h.auto_load }))
+        });
+    }
+    on(vm, e, BUNDLE, &["set_autoLoadAssetBundle"], 1, false, |e, vm, a| {
+        let id = ptr(vm, &a[0])?;
+        let auto = crate::native::math::bool_arg(&a[1])?;
+        state(e)?.handlers.get_mut(&id)
+            .ok_or_else(|| host("disposed asset bundle handler"))?.auto_load = auto;
+        Ok(None)
+    });
     on(vm, e, BUNDLE, &["get_assetBundle"], 0, false, |e, vm, a| {
         let id = ptr(vm, &a[0])?;
+        let deferred = state(e)?.handlers.get_mut(&id)
+            .ok_or_else(|| host("disposed asset bundle handler"))?.deferred.take();
+        if let Some(prepared) = deferred {
+            let wrapper = publish(e, vm, *prepared)?;
+            state(e)?.handlers.get_mut(&id)
+                .ok_or_else(|| host("disposed asset bundle handler"))?.bundle = wrapper;
+        }
         let s = state(e)?;
         let h = s
             .handlers
@@ -81,7 +113,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, RAW, &["Create"], 3, true, |e, vm, a| {
         let len = usize::try_from(a[2].as_i32()?).map_err(|_| host("negative upload length"))?;
-        let payload = if len == 0 { Vec::new() } else { vm.read_native(a[1].as_native_int()? as usize, len)? };
+        let payload = buffers::upload(e,vm,a[1].as_native_int()? as usize,len)?;
         make(e, Handler { bytes: payload.into(), upload: true, ..Default::default() })
     });
     // The bytes stay in native storage until the handler is released.
@@ -91,17 +123,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Some(h) => (h.bytes.clone(), h.image.take()),
             None => Default::default(),
         };
-        if let Some(at) = old {
-            vm.release_domain_storage(at)?;
-        }
         crate::native::math::put(vm, &a[1], Value::I32(i32::try_from(data.len()).map_err(|_| host("download size"))?))?;
         if data.is_empty() {
+            if let Some((_, buf))=old { buf.release(e,vm)?; }
             return Ok(Some(Value::NativeInt(0)));
         }
-        let at = vm.allocate_domain_storage(data.len(), 16)?;
-        vm.write_native(at, &data)?;
+        let image = match old {
+            Some((bytes,buf)) if Arc::ptr_eq(&bytes,&data) => buf,
+            other => {
+                if let Some((_,buf))=other {buf.release(e,vm)?;}
+                buffers::Buffer::copy(e,vm,&data)?
+            }
+        };
+        let at = image.address();
         if let Some(h) = state(e)?.handlers.get_mut(&id) {
-            h.image = Some(at);
+            h.image = Some((data,image));
+        } else {
+            image.release(e,vm)?;
+            return Err(host("disposed download handler"));
         }
         Ok(Some(Value::NativeInt(at as isize)))
     });
@@ -118,8 +157,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 s.prune_handlers();
                 image
             };
-            if let Some(at) = image {
-                vm.release_domain_storage(at)?;
+            if let Some((_,buf)) = image {
+                buf.release(e,vm)?;
             }
             Ok(None)
         });
@@ -383,7 +422,8 @@ pub(super) fn install_kinds(vm: &mut Runtime, e: &Shared) {
 
     // A cached AssetBundle download behaves as an uncached one (the hash
     // and name key the player's cache; the CRC is still checked).
-    on(vm, e, "UnityEngine.Networking.DownloadHandlerAssetBundle", &["CreateCached_Injected"], 5, true, |e, _, a| make(e, Handler { bundle_crc: Some(a[4].as_i32()? as u32), ..Default::default() }));
+    let eager = !has_load_option(e, vm);
+    on(vm, e, "UnityEngine.Networking.DownloadHandlerAssetBundle", &["CreateCached_Injected"], 5, true, move |e, _, a| make(e, Handler { auto_load: eager, bundle_crc: Some(a[4].as_i32()? as u32), ..Default::default() }));
 
     // MovieTexture (Ogg Theora) playback is unavailable.
     for (ty, name, arity, st) in [("UnityEngine.Networking.DownloadHandlerMovieTexture", "Create", 1, true), ("UnityEngine.Networking.DownloadHandlerMovieTexture", "get_movieTexture", 0, false), ("UnityEngine.Networking.WebRequestWWW", "InternalCreateMovieTextureUsingDH", 1, true)] {

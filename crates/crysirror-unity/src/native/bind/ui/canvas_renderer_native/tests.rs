@@ -2,7 +2,6 @@
 use super::*;
 use crate::native::{
     bind::core::{add_component, create_game_object},
-    bind::props,
     bind::ui::CLASS_CANVAS,
     gfx::{MeshData, SubMesh},
     render,
@@ -50,7 +49,7 @@ fn unity_mono_canvas_renderer_real_cil_draw_and_owned_negatives() -> anyhow::Res
         .find(|(_, a)| a.name == CORE)
         .context("real original CoreModule")?
         .0;
-    let engine = crate::native::session::empty_engine(version, [1280, 720]);
+    let engine = crate::native::session::empty_engine_for_target(version, [1280, 720], Some(24));
     assert!(!install(&mut vm, &engine));
     crate::native::session::mount_test_assets(&engine, &dir, "canvas-renderer-native")?;
     let file = engine.files()?.player_file("globalgamemanagers")?;
@@ -178,7 +177,60 @@ fn unity_mono_canvas_renderer_real_cil_draw_and_owned_negatives() -> anyhow::Res
         }],
         ..Default::default()
     });
-    update(&engine, rend, |state| state.mesh = Some(mesh))?;
+    let mut view = None;
+    if version.starts_with("6000.") {
+        assert!(vm.has_any_binding(OWNER, "GetMesh_Injected", 1, true));
+        let get = vm.find_method(ui, OWNER, "GetMesh", 0)?;
+        let set = vm.find_method(ui, OWNER, "SetMesh", 1)?;
+        let clear = vm.find_method(ui, OWNER, "Clear", 0)?;
+        let read = |vm: &mut Runtime, renderer: &Value| -> anyhow::Result<Value> {
+            Ok(vm
+                .invoke(get.clone(), std::slice::from_ref(renderer))?
+                .context("GetMesh")?)
+        };
+        assert_eq!(read(&mut vm, &canvas_obj)?, Value::Null);
+        let mt = vm.find_type(core, "UnityEngine.Mesh")?;
+        let src = Value::Object(vm.new_object(&mt)?);
+        let _src_root = vm.root(src.as_object()?)?;
+        let ctor = vm.find_method(core, "UnityEngine.Mesh", ".ctor", 0)?;
+        vm.invoke(ctor, std::slice::from_ref(&src))?;
+        let mid = engine.world()?.id(&src)?;
+        engine.gfx()?.store_mesh(mid, mesh.clone());
+        let submit = |vm: &mut Runtime| vm.invoke(set.clone(), &[canvas_obj.clone(), src.clone()]);
+        submit(&mut vm)?;
+        let first = read(&mut vm, &canvas_obj)?;
+        assert_ne!(first, src);
+        assert_eq!(read(&mut vm, &canvas_obj)?, first);
+        assert_eq!(read(&mut vm, &control)?, Value::Null);
+        let first_id = engine.world()?.id(&first)?;
+        let count = vm.find_method(core, "UnityEngine.Mesh", "get_vertexCount", 0)?;
+        let vertices =
+            |vm: &mut Runtime, mesh: &Value| vm.invoke(count.clone(), std::slice::from_ref(mesh));
+        assert_eq!(vertices(&mut vm, &first)?, Some(Value::I32(4)));
+        engine.gfx()?.store_mesh(mid, MeshData::default());
+        assert_eq!(vertices(&mut vm, &first)?, Some(Value::I32(4)));
+        assert_eq!(vertices(&mut vm, &src)?, Some(Value::I32(0)));
+        engine.gfx()?.store_mesh(mid, mesh.clone());
+        submit(&mut vm)?;
+        assert!(engine.world()?.obj(first_id).is_err());
+        assert!(!engine.gfx()?.meshes.contains_key(&first_id));
+        let second = read(&mut vm, &canvas_obj)?;
+        let second_id = engine.world()?.id(&second)?;
+        assert_ne!(first, second);
+        vm.invoke(clear, std::slice::from_ref(&canvas_obj))?;
+        assert_eq!(read(&mut vm, &canvas_obj)?, Value::Null);
+        assert!(engine.world()?.obj(second_id).is_err());
+        assert_eq!(vertices(&mut vm, &src)?, Some(Value::I32(4)));
+        submit(&mut vm)?;
+        let final_mesh = read(&mut vm, &canvas_obj)?;
+        let final_id = engine.world()?.id(&final_mesh)?;
+        view = Some(final_id);
+        engine.gfx()?.store_mesh(final_id, MeshData::default());
+        assert_eq!(vertices(&mut vm, &final_mesh)?, Some(Value::I32(0)));
+        // Mutating the readback wrapper must not change the submitted quad below.
+    } else {
+        update(&engine, rend, |state| state.mesh = Some(mesh))?;
+    }
     let draw = |vm: &mut Runtime| -> anyhow::Result<_> {
         let frame = render::frame(&engine, vm)?;
         let parts = frame
@@ -271,6 +323,10 @@ fn unity_mono_canvas_renderer_real_cil_draw_and_owned_negatives() -> anyhow::Res
     );
     check_packet(&draw(&mut vm)?, [0.0, 0.0, 160.0, 160.0]);
     crate::native::lifecycle::destroy_now(&engine, &mut vm, rend)?;
+    if let Some(view) = view {
+        assert!(engine.world()?.obj(view).is_err());
+        assert!(!engine.gfx()?.meshes.contains_key(&view));
+    }
     assert!(
         vm.invoke_preserving_exception(native_get, &[current, exact_byref])
             .is_err()

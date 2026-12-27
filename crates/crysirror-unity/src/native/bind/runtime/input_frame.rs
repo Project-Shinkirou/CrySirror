@@ -356,6 +356,10 @@ mod tests {
             "UnityEngine.dll",
             "UnityEngine.CoreModule.dll",
             "UnityEngine.InputModule.dll",
+            "Unity.Scripting.dll",
+            "UnityEngine.ManagedKernelModule.dll",
+            "UnityEngine.ScriptingModule.dll",
+            "UnityEngine.InputLegacyModule.dll",
         ] {
             let path = dir.join(name);
             if path.is_file() {

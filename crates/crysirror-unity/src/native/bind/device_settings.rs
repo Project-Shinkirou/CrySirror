@@ -39,9 +39,17 @@ pub(crate) struct DeviceSettings {
 const VERSION: &str = "2019.4.9f1";
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.unity_version != VERSION {
-        return;
+    match e.unity_version.as_str() {
+        VERSION => install_2019_4(vm, e),
+        "2019.1.15f1" | "2019.2.23f1" | "2019.3.17f1" => {}
+        _ => return,
     }
+    // The Win64 2019.1 release has MemorylessManager (setter RVA
+    // 0x93eff0) and Diagnostics, but no GraphicsDeviceDebugSettings.
+    install_common(vm, e);
+}
+
+fn install_2019_4(vm: &mut Runtime, e: &Shared) {
     const GDS: &str = "UnityEngine.Experimental.Rendering.GraphicsDeviceSettings";
     on(vm, e, GDS, &["get_graphicsJobsSyncPoint"], 0, true, |e, _, _| {
         Ok(Some(Value::I32(e.device_settings()?.jobs_sync)))
@@ -57,50 +65,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         e.device_settings()?.present_sync = a[0].as_i32()?;
         Ok(None)
     });
-
-    const DEBUG: &str = "UnityEngineInternal.GraphicsDeviceDebug";
-    on(vm, e, DEBUG, &["get_settings_Injected"], 1, true, |e, vm, a| {
-        let [start, upload] = e.device_settings()?.debug;
-        put_fields(
-            vm,
-            &a[0],
-            &[
-                ("sleepAtStartOfGraphicsJobs", Value::F32(start)),
-                ("sleepBeforeTextureUpload", Value::F32(upload)),
-            ],
-        )?;
-        Ok(None)
-    });
-    on(vm, e, DEBUG, &["set_settings_Injected"], 1, true, |e, vm, a| {
-        let value = deref(vm, &a[0])?;
-        let start = f32_arg(&member(vm, &value, "sleepAtStartOfGraphicsJobs")?)?;
-        let upload = f32_arg(&member(vm, &value, "sleepBeforeTextureUpload")?)?;
-        e.device_settings()?.debug = [start, upload];
-        Ok(None)
-    });
-
-    const MEMORYLESS: &str = "UnityEngineInternal.MemorylessManager";
-    on(
-        vm,
-        e,
-        MEMORYLESS,
-        &["GetFramebufferDepthMemorylessMode"],
-        0,
-        true,
-        |e, _, _| Ok(Some(Value::I32(e.device_settings()?.depth_memoryless))),
-    );
-    on(
-        vm,
-        e,
-        MEMORYLESS,
-        &["SetFramebufferDepthMemorylessMode"],
-        1,
-        true,
-        |e, _, a| {
-            e.device_settings()?.depth_memoryless = a[0].as_i32()?;
-            Ok(None)
-        },
-    );
 
     on(
         vm,
@@ -144,6 +108,52 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         0,
         true,
         |e, _, _| Ok(boolean(probes::update_realtime(e)?)),
+    );
+}
+
+fn install_common(vm: &mut Runtime, e: &Shared) {
+    const DEBUG: &str = "UnityEngineInternal.GraphicsDeviceDebug";
+    on(vm, e, DEBUG, &["get_settings_Injected"], 1, true, |e, vm, a| {
+        let [start, upload] = e.device_settings()?.debug;
+        put_fields(
+            vm,
+            &a[0],
+            &[
+                ("sleepAtStartOfGraphicsJobs", Value::F32(start)),
+                ("sleepBeforeTextureUpload", Value::F32(upload)),
+            ],
+        )?;
+        Ok(None)
+    });
+    on(vm, e, DEBUG, &["set_settings_Injected"], 1, true, |e, vm, a| {
+        let value = deref(vm, &a[0])?;
+        let start = f32_arg(&member(vm, &value, "sleepAtStartOfGraphicsJobs")?)?;
+        let upload = f32_arg(&member(vm, &value, "sleepBeforeTextureUpload")?)?;
+        e.device_settings()?.debug = [start, upload];
+        Ok(None)
+    });
+
+    const MEMORYLESS: &str = "UnityEngineInternal.MemorylessManager";
+    on(
+        vm,
+        e,
+        MEMORYLESS,
+        &["GetFramebufferDepthMemorylessMode"],
+        0,
+        true,
+        |e, _, _| Ok(Some(Value::I32(e.device_settings()?.depth_memoryless))),
+    );
+    on(
+        vm,
+        e,
+        MEMORYLESS,
+        &["SetFramebufferDepthMemorylessMode"],
+        1,
+        true,
+        |e, _, a| {
+            e.device_settings()?.depth_memoryless = a[0].as_i32()?;
+            Ok(None)
+        },
     );
 
     const UTILS: &str = "UnityEngine.Diagnostics.Utils";
@@ -237,5 +247,47 @@ fn installed_kks_2019_device_settings_diagnostics_and_coverage() -> anyhow::Resu
     assert!(err.to_string().contains("less than or equal to 50"), "{err}");
     vm.invoke_static(crash, REPORT, "set_logBufferSize", &[Value::I32(50)])?;
     assert_eq!(vm.invoke_static(crash, REPORT, "get_logBufferSize", &[])?, Some(Value::I32(50)));
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION for an original Win64 2019 Mono player"]
+fn original_2019_diagnostics_and_device_properties() -> anyhow::Result<()> {
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = crate::native::session::empty_engine_for_target(&version, [640,480], Some(19));
+    crate::native::bind::install(&mut vm, &e);
+    const MM: &str = "UnityEngineInternal.MemorylessManager";
+    for mode in [0,2,1,0] {
+        vm.invoke_static(core, MM, "set_depthMemorylessMode", &[Value::I32(mode)])?;
+        assert_eq!(vm.invoke_static(core, MM, "get_depthMemorylessMode", &[])?, Some(Value::I32(mode)));
+    }
+    if !version.starts_with("2019.1.") {
+        const DEBUG: &str = "UnityEngineInternal.GraphicsDeviceDebug";
+        let changed = super::physics::named(&e, &mut vm, "UnityEngineInternal.GraphicsDeviceDebugSettings", &[
+            ("sleepAtStartOfGraphicsJobs", Value::F32(0.75)),
+            ("sleepBeforeTextureUpload", Value::F32(2.5)),
+        ])?;
+        vm.invoke_static(core, DEBUG, "set_settings", &[changed])?;
+        let current = vm.invoke_static(core, DEBUG, "get_settings", &[])?.unwrap();
+        assert_eq!(member(&vm, &current, "sleepAtStartOfGraphicsJobs")?, Value::F32(0.75));
+        assert_eq!(member(&vm, &current, "sleepBeforeTextureUpload")?, Value::F32(2.5));
+    }
+    const UTILS: &str = "UnityEngine.Diagnostics.Utils";
+    for method in ["NativeWarning", "NativeError", "NativeAssert"] {
+        let arg = e.string(&mut vm, method)?.unwrap();
+        vm.invoke_static(core, UTILS, method, &[arg])?;
+    }
+    {
+        let log = e.log.lock().unwrap();
+        assert!(log.iter().any(|s| s == "Debug.Warning: NativeWarning"));
+        assert!(log.iter().any(|s| s == "Debug.Error: NativeError"));
+        assert!(!log.iter().any(|s| s.contains("NativeAssert")));
+    }
+    let err = vm.invoke_static(core, UTILS, "ForceCrash", &[Value::I32(2)]).unwrap_err();
+    assert!(err.to_string().contains("ForceCrash(Abort)"), "{err}");
     Ok(())
 }

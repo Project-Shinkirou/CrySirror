@@ -503,3 +503,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         legacy::install(vm, e);
     }
 }
+
+#[cfg(test)]
+mod script_tests;

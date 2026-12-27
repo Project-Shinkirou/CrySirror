@@ -4,6 +4,7 @@
 //! parameter tables that place material and engine values in constant
 //! buffers, textures and samplers. Programs are D3D11 DXBC containers
 //! (platform 4) from the compressed per-platform blob.
+pub(crate) mod texture_stacks;
 use crate::managed::{Fields, Value};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};

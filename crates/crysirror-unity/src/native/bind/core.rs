@@ -1248,6 +1248,14 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     generic_components(vm, e);
 }
 
+/// Both managed CastHelper and IL2CPP stack slots use this owner lookup.
+pub(crate) fn fast_component(e: &Engine, vm: &mut Runtime, receiver: &Value, requested: &Value) -> R<Value> {
+    let ty = type_arg(vm, requested)?;
+    let go = { let w = e.world()?; w.owner(w.id(receiver)?)? };
+    let found = find_component(e, vm, go, &ty)?;
+    Ok(e.world()?.wrapper_opt(found))
+}
+
 /// `GetComponent<T>()`/`TryGetComponent<T>(out T)` pass the result through an
 /// unmanaged `CastHelper<T>` address in 2017.4+; the closed generic methods
 /// are bound whole so no raw pointer into a managed local is formed.
@@ -1275,13 +1283,11 @@ fn generic_components(vm: &mut Runtime, e: &Shared) {
                !vm.type_name(&field.owner)?.starts_with("UnityEngine.CastHelper`1"){
                 return Err(host("invalid GetComponentFastPath result layout"))
             }
-            let ty=type_arg(vm,&a[1])?;
-            let go={let w=e.world()?;w.owner(w.id(&a[0])?)?};
-            let found=find_component(e,vm,go,&ty)?;
+            let found = fast_component(e, vm, &a[0], &a[1])?;
             let out=vm.instance_fields(&field.owner)?.into_iter()
                 .find(|f|vm.assembly(f.assembly).and_then(|m|m.field(f.token)).is_ok_and(|f|f.name=="t"))
                 .ok_or_else(||host("CastHelper.t missing"))?;
-            vm.write_byref(&ManagedByRef::StructField{parent:parent.clone(),field:out.into()},e.world()?.wrapper_opt(found))?;
+            vm.write_byref(&ManagedByRef::StructField{parent:parent.clone(),field:out.into()},found)?;
             Ok(None)
         });
     }
@@ -1430,7 +1436,7 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             return Ok(None);
         }
         w.tr_mut(tr)?.scale = s;
-        w.mark_changed(tr);
+        w.mark_scale_changed(tr);
         Ok(None)
     };
     modern_mono_transform::bind(vm, e, "set_localScale_Injected", &["UnityEngine.Vector3"], run);
@@ -1746,7 +1752,7 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             // Anchored position alone moves the rect in its parent's space.
             let old_rect = notify.then(|| w.rect(tr));
             if let Some(rect) = &mut w.tr_mut(tr)?.rect { set(rect, v); }
-            w.mark_changed(tr);
+            w.mark_position_changed(tr);
             drop(w);
             if let Some(old) = old_rect { super::ui::rect_changed(e, vm, tr, old)?; }
             Ok(None)

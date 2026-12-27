@@ -45,11 +45,45 @@ impl Allocator {
         self.write_optional_string(vm, out, Some(s))
     }
 
+    /// The managed caller takes ownership of both spans together. Roll
+    /// back the first allocation if publication of the second one fails.
+    pub(super) fn write_pair(
+        &self, vm: &mut Runtime, first: (&Value, &str), second: (&Value, &str),
+    ) -> R<()> {
+        let (Value::ByRef(a), Value::ByRef(b)) = (first.0, second.0) else {
+            return Err(host("expected two output spans"));
+        };
+        if a == b { return Err(host("aliased output spans")); }
+        let original = vm.read_byref(a)?;
+        self.write_string(vm, first.0, first.1)?;
+        if let Err(error) = self.write_string(vm, second.0, second.1) {
+            if !first.1.is_empty() {
+                let span = vm.read_byref(a)?;
+                let address = super::extras::get_field(vm, &span, "begin")?.as_native_int()?;
+                self.release(vm, address as usize)?;
+            }
+            vm.write_byref(a, original)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn write_optional_string(
         &self,
         vm: &mut Runtime,
         out: &Value,
         s: Option<&str>,
+    ) -> R<()> {
+        self.write_units(vm, out, s.is_some(), s.unwrap_or_default().encode_utf16())
+    }
+
+    /// TextCore edits UTF-16 code units and can transiently split a surrogate pair.
+    pub(super) fn write_units(
+        &self,
+        vm: &mut Runtime,
+        out: &Value,
+        non_null: bool,
+        units: impl Iterator<Item = u16>,
     ) -> R<()> {
         let Value::ByRef(r) = out else {
             return Err(host("expected a span output reference"));
@@ -68,13 +102,13 @@ impl Allocator {
                 return Err(host("bindings output still owns a live string"));
             }
         }
-        let bytes: Vec<_> = s.unwrap_or_default().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let bytes: Vec<_> = units.flat_map(u16::to_le_bytes).collect();
         let length =
             i32::try_from(bytes.len() / 2).map_err(|_| host("bindings string too large"))?;
         // The managed marshaller represents an empty, non-null string as
         // begin=1,length=0 and does not free that sentinel.
         let ptr = if length == 0 {
-            usize::from(s.is_some())
+            usize::from(non_null)
         } else {
             self.allocate(vm, bytes.len())?
         };

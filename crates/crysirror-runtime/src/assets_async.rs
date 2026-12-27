@@ -538,13 +538,9 @@ fn load_model(
         .rsplit_once('/')
         .map(|(d, _)| format!("{d}/"))
         .unwrap_or_default();
-    let model = crysirror_asset::pbr::load_pbr_with_decoder(
+    let model = crysirror_asset::pbr::load_pbr_with_shared_decoder(
         bytes,
-        |uri| {
-            source
-                .read(&format!("{dir}{uri}"), cancel)
-                .map(|b| b.to_vec())
-        },
+        |uri| source.read(&format!("{dir}{uri}"), cancel),
         |uri, data| {
             let dependency = |p: &str| {
                 source
@@ -872,6 +868,27 @@ impl Assets {
             _ => unreachable!(),
         }
     }
+    /// Begin an ordinary renderer-owned import before its first blocking draw.
+    /// Explicitly budgeted and nonblocking players already schedule on demand.
+    /// Never steal a level ticket or read an arbitrary path speculatively.
+    pub fn prefetch_generated_model(&mut self, client: ClientId, path: &str) -> bool {
+        if !path.starts_with("__crysirror/") || !path.ends_with(".glb") {
+            return false;
+        }
+        {
+            let state = self.prepared();
+            if state.nonblocking || state.budget.is_some()
+                || state.keys.contains_key(&(client, AssetKind::Level, path.to_owned()))
+            {
+                return false;
+            }
+        }
+        if !matches!(self.generated_for(client, path), Ok(Some(_))) {
+            return false;
+        }
+        self.request_inner(client, path, AssetKind::Model, false).is_ok()
+    }
+
     pub fn model_for(
         &mut self,
         client: ClientId,

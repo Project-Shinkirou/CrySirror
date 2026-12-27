@@ -9,7 +9,7 @@ pub enum Outcome {
     Threw { class: String, message: String },
 }
 
-/// A strong reference to a guest object.
+/// A GC handle in the guest. Weak handles can return a null target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Handle(u64);
 
@@ -186,6 +186,59 @@ impl Il2Cpp {
         }
         m.dealloc(text);
         Ok((found != 0).then_some(found))
+    }
+
+    /// A reflected MethodDef belongs to an open type. A component can inherit
+    /// the same definition through a closed generic base. Its MethodInfo carries
+    /// that base's RGCTX even for non-virtual callbacks such as Awake.
+    pub fn instance_method(
+        &self,
+        m: &mut Machine,
+        object: u64,
+        definition: u64,
+        method: u64,
+    ) -> Res<u64> {
+        if !m.has_export("il2cpp_class_get_type_token")
+            || !m.has_export("il2cpp_method_get_token")
+            || !m.has_export("il2cpp_class_get_image")
+        {
+            return Ok(method);
+        }
+        let token = export(m, "il2cpp_class_get_type_token", &[definition])? as u32;
+        if token == 0 {
+            return Ok(method);
+        }
+        let mut class = self.class_of(m, object)?;
+        for _ in 0..128 {
+            if class == 0 || class == definition {
+                return Ok(method);
+            }
+            if export(m, "il2cpp_class_get_type_token", &[class])? as u32 == token
+                && self.class_image(m, class)? == self.class_image(m, definition)?
+            {
+                let target = export(m, "il2cpp_method_get_token", &[method])? as u32;
+                if target == 0 {
+                    return Ok(method);
+                }
+                let cursor = m.alloc(8)?;
+                let result = (|| {
+                    m.w64(cursor, 0)?;
+                    loop {
+                        let candidate = export(m, "il2cpp_class_get_methods", &[class, cursor])?;
+                        if candidate == 0 {
+                            return bad(format!("closed guest class lacks method {target:#x}"));
+                        }
+                        if export(m, "il2cpp_method_get_token", &[candidate])? as u32 == target {
+                            return Ok(candidate);
+                        }
+                    }
+                })();
+                m.dealloc(cursor);
+                return result;
+            }
+            class = self.class_parent(m, class)?.unwrap_or_default();
+        }
+        bad("cyclic guest class hierarchy")
     }
 
     /// Resolves the virtual override of `method` for `object`.
@@ -394,13 +447,32 @@ impl Il2Cpp {
         name: &str,
         param_type_names: &[String],
     ) -> Res<Option<(bool, String)>> {
+        self.shape_with_methods(m, class, name, param_type_names, None)
+    }
+
+    /// Resolve against a snapshot taken from this exact guest class. If
+    /// unavailable (e.g. an inflated type), enumerate the class as usual.
+    pub fn shape_with_methods(
+        &self,
+        m: &mut Machine,
+        class: u64,
+        name: &str,
+        param_type_names: &[String],
+        snapshot: Option<&[MethodInfo]>,
+    ) -> Res<Option<(bool, String)>> {
         let arity = param_type_names.len();
         if m.has_export("il2cpp_class_get_methods")
             && m.has_export("il2cpp_method_get_name")
             && m.has_export("il2cpp_method_get_param_count")
             && m.has_export("il2cpp_method_get_param")
         {
-            let methods = self.methods(m, class)?;
+            let fresh;
+            let methods = if let Some(methods) = snapshot {
+                methods
+            } else {
+                fresh = self.methods(m, class)?;
+                &fresh
+            };
             let mut candidates: Vec<&MethodInfo> = methods
                 .iter()
                 .filter(|meth| meth.name == name && meth.param_count as usize == arity)
@@ -590,6 +662,46 @@ impl Il2Cpp {
         Ok((class != 0).then_some(class))
     }
 
+    /// Inflated generic parents are absent from the image class list.
+    /// Ask the player for their runtime argument types without relying on
+    /// version-specific Il2CppClass or Il2CppGenericClass offsets.
+    pub fn generic_arguments(&self, m: &mut Machine, class: u64) -> Res<Option<Vec<u64>>> {
+        if !m.has_export("il2cpp_class_is_inflated")
+            || export(m, "il2cpp_class_is_inflated", &[class])? & 0xff == 0
+        {
+            return Ok(None);
+        }
+        let obj = self.type_object(m, class)?;
+        if obj == 0 {
+            return bad("IL2CPP generic class lacks a reflection type");
+        }
+        let runtime_type = self.class_of(m, obj)?;
+        let Some(method) = self.method_in_hierarchy(m, runtime_type, "GetGenericArguments", 0)? else {
+            return bad("guest runtime lacks Type.GetGenericArguments");
+        };
+        let array = match self.invoke(m, method, obj, &[])? {
+            Outcome::Returned(array) if array != 0 => array,
+            Outcome::Returned(_) => return bad("GetGenericArguments returned null"),
+            Outcome::Threw {class,message} => return bad(format!("GetGenericArguments: {class}: {message}")),
+        };
+        let root = self.retain(m, array)?;
+        let result = (|| {
+            let (start, count, width) = self.array(m, array)?;
+            if width != 8 || count > 0xffff {return bad("invalid guest System.Type[]");}
+            let mut types = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let value = m.r64(start + i*8)?;
+                let Some(arg) = self.class_from_system_type(m,value)? else {
+                    return bad("null System.Type generic argument");
+                };
+                types.push(self.class_type(m,arg)?);
+            }
+            Ok(Some(types))
+        })();
+        self.release(m,root)?;
+        result
+    }
+
     pub fn class_element_class(&self, m: &mut Machine, class: u64) -> Res<u64> {
         export(m, "il2cpp_class_get_element_class", &[class])
     }
@@ -770,6 +882,66 @@ impl Il2Cpp {
         export(m, "il2cpp_array_new", &[element, length])
     }
 
+    /// Allocate a zero-based rectangular array. NewFull takes an array class
+    /// (unlike New), and two vectors of native-sized integers.
+    pub fn new_rect_array(&self, m: &mut Machine, element: u64, dims: &[usize]) -> Res<u64> {
+        let rank = dims.len();
+        if !(2..=32).contains(&rank)
+            || dims.iter().any(|&d| d > i32::MAX as usize)
+            || dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d))
+                .is_none_or(|n| n > i32::MAX as usize)
+        {
+            return Err(crate::Stop::Error("invalid rectangular array extent".into()));
+        }
+        let class = self.array_class(m, element, rank as u32)?;
+        if class == 0 {
+            return Err(crate::Stop::Error("guest rectangular class missing".into()));
+        }
+        let lengths = m.alloc(rank as u64 * 16)?;
+        let lower = lengths + rank as u64 * 8;
+        let result = (|| {
+            for (i, &d) in dims.iter().enumerate() {
+                m.w64(lengths + 8 * i as u64, d as u64)?;
+                m.w64(lower + 8 * i as u64, 0)?;
+            }
+            export(m, "il2cpp_array_new_full", &[class, lengths, lower])
+        })();
+        m.dealloc(lengths);
+        result
+    }
+
+    /// x64 Il2CppArrayBounds contains a size_t length, int32 lower bound
+    /// and padding. The position of the bounds pointer comes from the image.
+    pub fn rect_dims(&self, m: &mut Machine, array: u64, rank: usize, count: u64) -> Res<Vec<usize>> {
+        let class = self.class_of(m, array)?;
+        if !(2..=32).contains(&rank)
+            || export(m, "il2cpp_class_get_rank", &[class])? as u32 != rank as u32
+        {
+            return Err(crate::Stop::Error("wrong rectangular array rank".into()));
+        }
+        let offset = export(m, "il2cpp_offset_of_array_bounds_in_array_object_header", &[])? as u32;
+        let bounds = m.r64(array.checked_add(offset.into())
+            .ok_or_else(|| crate::Stop::Error("invalid array header".into()))?)?;
+        if bounds == 0 || bounds.checked_add(16 * rank as u64).is_none() {
+            return Err(crate::Stop::Error("invalid array bounds pointer".into()));
+        }
+        let mut dims = Vec::with_capacity(rank);
+        let mut product = 1u64;
+        for i in 0..rank as u64 {
+            let length = m.r64(bounds + 16 * i)?;
+            if length > i32::MAX as u64 || m.r32(bounds + 16 * i + 8)? != 0 {
+                return Err(crate::Stop::Error("unsupported array dimension or lower bound".into()));
+            }
+            product = product.checked_mul(length)
+                .ok_or_else(|| crate::Stop::Error("array dimension overflow".into()))?;
+            dims.push(length as usize);
+        }
+        if product != count {
+            return Err(crate::Stop::Error("rectangular array count mismatch".into()));
+        }
+        Ok(dims)
+    }
+
     /// Address of the first element, element count and element size.
     pub fn array(&self, m: &mut Machine, array: u64) -> Res<(u64, u64, u64)> {
         let class = self.class_of(m, array)?;
@@ -789,6 +961,12 @@ impl Il2Cpp {
     pub fn retain(&self, m: &mut Machine, object: u64) -> Res<Handle> {
         // 32 bits wide until Unity 2023, a pointer since.
         Ok(Handle(export(m, "il2cpp_gchandle_new", &[object, 0])?))
+    }
+
+    /// Non-resurrecting weak reference, used by native controls pointing back
+    /// to their managed owner. Release even if the target has been collected.
+    pub fn weak(&self, m: &mut Machine, object: u64) -> Res<Handle> {
+        Ok(Handle(export(m, "il2cpp_gchandle_new_weakref", &[object, 0])?))
     }
 
     pub fn target(&self, m: &mut Machine, handle: Handle) -> Res<u64> {
@@ -820,9 +998,12 @@ impl Il2Cpp {
         name: &str,
         message: &str,
     ) -> Res<u64> {
-        let image = if let Some(cls) = self.class(m, ns, name)?
-            && m.has_export("il2cpp_class_get_image")
-        {
+        let image = if ns != "System" && m.has_export("il2cpp_class_get_image") {
+            let Some(cls) = self.class(m, ns, name)? else {
+                // A stripped exception is not defined in corlib either.
+                // Let the caller choose the managed exception fallback.
+                return Ok(0);
+            };
             self.class_image(m, cls)?
         } else {
             export(m, "il2cpp_get_corlib", &[])?
@@ -852,10 +1033,43 @@ impl Il2Cpp {
     /// The text of an exception, with its stack trace when it has one.
     pub fn exception_text(&self, m: &mut Machine, exception: u64) -> Res<String> {
         let text = m.alloc(4096)?;
-        export(m, "il2cpp_format_exception", &[exception, text, 4096])?;
-        let out = m.cstr(text)?;
+        let result = (|| {
+            let mut out = String::new();
+            let mut current = exception;
+            let mut seen = Vec::new();
+            while current != 0 && seen.len() < 8 && !seen.contains(&current) {
+                seen.push(current);
+                export(m, "il2cpp_format_exception", &[current, text, 4096])?;
+                if current != exception {
+                    out.push_str("\n  caused by: ");
+                }
+                out.push_str(&m.cstr(text)?);
+                if m.has_export("il2cpp_format_stack_trace") {
+                    m.write(text, &[0])?;
+                    export(m, "il2cpp_format_stack_trace", &[current, text, 4096])?;
+                    let trace = m.cstr(text)?;
+                    if !trace.trim().is_empty() {
+                        out.push('\n');
+                        out.push_str(trace.trim_end());
+                    }
+                }
+                if !m.has_export("il2cpp_class_get_field_from_name")
+                    || !m.has_export("il2cpp_field_get_offset")
+                    || !m.has_export("il2cpp_object_get_class")
+                {
+                    break;
+                }
+                let class = export(m, "il2cpp_object_get_class", &[current])?;
+                let Some(offset) = self.field_offset_opt(m, class, "_innerException")? else {
+                    break;
+                };
+                current = m.r64(current.checked_add(offset)
+                    .ok_or_else(|| crate::Stop::Error("invalid exception field".into()))?)?;
+            }
+            Ok(out)
+        })();
         m.dealloc(text);
-        Ok(out)
+        result
     }
 
     pub fn new_string(&self, m: &mut Machine, text: &str) -> Res<u64> {

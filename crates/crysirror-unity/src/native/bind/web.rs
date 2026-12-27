@@ -2,9 +2,12 @@
 //! Standalone UnityWebRequest. Guest file URLs use player storage; HTTP jobs
 //! are admitted and polled by the owning client at the host frame boundary.
 mod bindings;
+pub(crate) mod buffers;
 mod bundle_cache5;
 mod cloud5;
 mod handlers;
+#[cfg(test)]
+mod bundle_tests;
 mod legacy_www;
 mod legacy_request;
 use super::{on, scenes::Operation};
@@ -102,8 +105,12 @@ struct Handler {
     upload: bool,
     released: bool,
     bundle_crc: Option<u32>,
+    // Transfer and Unity object publication have distinct lifetimes.
+    downloaded_bundle: bool,
+    auto_load: bool,
+    deferred: Option<Box<PreparedBundle>>,
     /// Native copy handed out by `InternalGetByteArray`.
-    image: Option<usize>,
+    image: Option<(Arc<[u8]>, buffers::Buffer)>,
     version: Option<[u8; 16]>,
     movie: Option<crysirror_dotnet::clr::heap::RootedObject>,
     bundle: Option<crysirror_dotnet::clr::heap::RootedObject>,
@@ -203,6 +210,20 @@ struct PreparedBundle {
     size: u64,
     path: VfsPath,
 }
+// Do not hold the request mutex during wrapper construction.
+fn publish(e: &Engine, vm: &mut Runtime, prepared: PreparedBundle)
+    -> R<Option<crysirror_dotnet::clr::heap::RootedObject>>
+{
+    match super::assets::publish_bundle(e, vm, &prepared.path, prepared.bundle) {
+        Ok(Some(obj)) => Ok(Some(vm.root(obj)?)),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            e.warn(format!("AssetBundle download: {err}"));
+            Ok(None)
+        }
+    }
+}
+
 fn prepare_bundle(
     source: Arc<dyn crysirror_core::service::AssetReader>,
     path: VfsPath,
@@ -344,7 +365,12 @@ pub(crate) fn poll(
             Phase::Configuring | Phase::Done | Phase::Publishing => continue,
             Phase::Queued => {
                 if let (Some(stamp), Some(crc)) = (version, bundle_crc)
-                    && cache.hit(r, stamp, crc, key)? { continue; }
+                    && cache.hit(r, stamp, crc, key)? {
+                    if let Some(h) = r.download.and_then(|id| handlers.get_mut(&id)) {
+                        h.downloaded_bundle = true;
+                    }
+                    continue;
+                }
                 match submit(
                     e,
                     r,
@@ -369,6 +395,23 @@ pub(crate) fn poll(
                 Ok(None) => continue,
                 Err(_) => Err(READ_ERROR),
                 Ok(Some(prepared)) => {
+                    if let Some(h) = r.download.and_then(|id| handlers.get_mut(&id)) {
+                        h.downloaded_bundle = true;
+                        if !h.auto_load {
+                            r.downloaded = prepared.size;
+                            if let Some((stamp, reader)) = r.pending_cache.take() {
+                                cache.insert(&r.url, stamp, reader, prepared.size);
+                            }
+                            h.deferred = Some(Box::new(prepared));
+                            h.done = true;
+                            r.error = OK;
+                            r.phase = Phase::Done;
+                            if let Some(op) = r.operation.take() {
+                                callbacks.push(op);
+                            }
+                            continue;
+                        }
+                    }
                     ready_bundles.push((key, prepared));
                     r.phase = Phase::Publishing;
                     continue;
@@ -377,6 +420,10 @@ pub(crate) fn poll(
             Phase::Http(job) => match job.poll() {
                 Ok(HttpRequestState::Pending) => continue,
                 Ok(HttpRequestState::Ready(data)) if bundle_crc.is_some() && data.status < 400 => {
+                    if let Some(h) = r.download.and_then(|id| handlers.get_mut(&id)) {
+                        h.downloaded_bundle = true;
+                    }
+                    r.downloaded = data.body.len() as u64;
                     r.status = i64::from(data.status);
                     r.response_headers = data.headers;
                     let path = VfsPath::new(
@@ -459,14 +506,7 @@ pub(crate) fn poll(
         // Wrapper construction can resolve types and allocate managed objects.
         // It must never run under the transport lock.
         let size = prepared.size;
-        let wrapper = match super::assets::publish_bundle(e, vm, &prepared.path, prepared.bundle) {
-            Ok(Some(obj)) => Some(vm.root(obj)?),
-            Ok(None) => None,
-            Err(err) => {
-                e.warn(format!("AssetBundle download: {err}"));
-                None
-            }
-        };
+        let wrapper = publish(e, vm, prepared)?;
         let mut store = state(e)?;
         let Requests {
             requests, handlers, cache, ..

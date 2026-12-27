@@ -37,6 +37,7 @@ macro_rules! owner {
 }
 
 mod resources;
+mod systems;
 mod noise_2019;
 pub(crate) mod spawner;
 
@@ -171,8 +172,14 @@ fn records<'a>(f: &'a Fields, k: &str) -> impl Iterator<Item = &'a Fields> {
     })
 }
 
+// VFXMapping was inlined before VFXExposedMapping added a coordinate space.
+fn mapping(row: &Fields) -> &Fields {
+    row.fields("mapping").unwrap_or(row)
+}
+
 fn defaults(infos: &Fields, name: &str, field: &str) -> Option<Field> {
     let index = records(infos, "m_ExposedExpressions")
+        .map(mapping)
         .find(|v| v.string("nameId") == Some(name))?
         .int("index")?;
     let group = infos.fields("m_PropertySheet")?.fields(field)?;
@@ -511,18 +518,6 @@ fn install_unsimulated_systems(vm: &mut Runtime, e: &Shared) {
         e.world()?.id(&a[0])?;
         Ok(boolean(false))
     });
-    for name in [
-        "GetSystemNames",
-        "GetParticleSystemNames",
-        "GetSpawnSystemNames",
-        "GetOutputEventNames",
-    ] {
-        on(vm, e, FX, &[name], 1, false, |e, vm, a| {
-            e.world()?.id(&a[0])?;
-            vm.list_assign(a[1].as_object()?, Vec::new())?;
-            Ok(None)
-        });
-    }
     on(vm, e, FX, &["GetParticleSystemInfo"], 1, false, |e, vm, a| {
         e.world()?.id(&a[0])?;
         match e.managed_type_if_loaded(vm, "UnityEngine.VFX.VFXParticleSystemInfo")? {
@@ -656,6 +651,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let fx = owner!(e, "VisualEffect");
     let attribute = owner!(e, "VFXEventAttribute");
     resources::install(vm, e);
+    systems::install(vm, e);
     spawner::install(vm, e);
     props::table(
         vm,

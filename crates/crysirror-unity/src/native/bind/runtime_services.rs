@@ -25,6 +25,7 @@ mod async_reads;
 mod memory_2019;
 mod network_address_2019;
 mod pages_2019;
+mod file_io;
 mod registered_net_2019;
 
 /// Per-session state: GC mode, incremental slice and async reads.
@@ -84,6 +85,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     memory_2019::install(vm, e);
     network_address_2019::install(vm, e);
     pages_2019::install(vm, e);
+    file_io::install(vm, e);
     registered_net_2019::install(vm, e);
     install_coverage(vm, e);
     // ---- Samplers ----

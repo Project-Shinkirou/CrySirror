@@ -21,6 +21,8 @@ use glam::{Mat4, Vec3, Vec4};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod direct;
+
 const BRG: &str = "UnityEngine.Rendering.BatchRendererGroup";
 const MATRICES: &str = "unity_ObjectToWorld";
 
@@ -64,14 +66,15 @@ pub(crate) struct Batch {
 
 struct V2Batch {
     buffer_handle: u32,
-    _buffer_offset: u32,
-    _window_size: u32,
-    _metadata: Vec<u8>,
+    buffer_offset: u32,
+    window_size: u32,
+    metadata: Vec<u8>,
 }
 
 struct Group {
     object: Arc<RootedObject>,
     is_v2: bool,
+    context: isize,
     batches: Vec<Batch>,
     next_mesh_id: u32,
     next_material_id: u32,
@@ -91,6 +94,7 @@ impl Group {
         Self {
             object,
             is_v2,
+            context: 0,
             batches: Vec::new(),
             next_mesh_id: 1,
             next_material_id: 1,
@@ -252,7 +256,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let mut g = e.gfx()?;
         g.brg.next = g.brg.next.checked_add(1).ok_or_else(|| host("BatchRendererGroup handles exhausted"))?;
         let id = g.brg.next;
-        g.brg.live.insert(id, Group::new(object, true));
+        let mut group = Group::new(object, true);
+        group.context = a[1].as_native_int()?;
+        g.brg.live.insert(id, group);
         Ok(Some(Value::NativeInt(id)))
     });
     on(vm, e, BRG, &["Destroy"], 1, true, |e, vm, a| {
@@ -272,7 +278,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(Some(Value::I32(256)))
     });
     on(vm, e, BRG, &["GetBufferTarget", "get_BufferTarget"], 0, true, |_, _, _| {
-        // BatchBufferTarget.ConstantBuffer = 1
+        // BatchBufferTarget.RawBuffer = 1
         Ok(Some(Value::I32(1)))
     });
     on(vm, e, BRG, &["OcclusionTestAABB", "OcclusionTestAABB_Injected"], 2, true, |_, _, _| {
@@ -391,12 +397,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, BRG, &["AddDrawCommandBatch", "AddDrawCommandBatch_Injected"], 5, false, |e, vm, a| {
         let h = handle(vm, &a[0])?;
         let ptr = a[1].as_native_int()? as usize;
-        let count = usize::try_from(a[2].as_i32()?).unwrap_or(0);
-        let metadata = if ptr != 0 && count > 0 {
-            vm.read_native(ptr, count * 8).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let metadata = direct::metadata(vm, ptr, a[2].as_i32()?)?;
         let buffer_handle = decode_u32_id(vm, &a[3])?;
         let buffer_offset = a[4].as_i32()? as u32;
         let window_size = a[5].as_i32()? as u32;
@@ -408,9 +409,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             bid,
             V2Batch {
                 buffer_handle,
-                _buffer_offset: buffer_offset,
-                _window_size: window_size,
-                _metadata: metadata,
+                buffer_offset,
+                window_size,
+                metadata,
             },
         );
         drop(g);
@@ -419,12 +420,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, BRG, &["AddDrawCommandBatch_Injected"], 6, false, |e, vm, a| {
         let h = handle(vm, &a[0])?;
         let ptr = a[1].as_native_int()? as usize;
-        let count = usize::try_from(a[2].as_i32()?).unwrap_or(0);
-        let metadata = if ptr != 0 && count > 0 {
-            vm.read_native(ptr, count * 8).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let metadata = direct::metadata(vm, ptr, a[2].as_i32()?)?;
         let buffer_handle = decode_u32_id(vm, &a[3])?;
         let buffer_offset = a[4].as_i32()? as u32;
         let window_size = a[5].as_i32()? as u32;
@@ -436,9 +432,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             bid,
             V2Batch {
                 buffer_handle,
-                _buffer_offset: buffer_offset,
-                _window_size: window_size,
-                _metadata: metadata,
+                buffer_offset,
+                window_size,
+                metadata,
             },
         );
         drop(g);
@@ -666,7 +662,11 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
         .filter(|(_, g)| !g.is_v2 && !g.batches.is_empty())
         .map(|(&k, g)| (k, g.object.clone()))
         .collect();
-    if groups.is_empty() {
+    let modern: Vec<_> = e.gfx()?.brg.live.iter()
+        .filter(|(_, g)| g.is_v2 && !g.v2_batches.is_empty()
+            && (g.enabled_view_types.is_empty() || g.enabled_view_types.contains(&1)))
+        .map(|(&k,g)| (k,g.object.clone(),g.context,g.global_bounds)).collect();
+    if groups.is_empty() && modern.is_empty() {
         return Ok(Vec::new());
     }
     let view = super::camera::view(e, camera)?;
@@ -681,6 +681,10 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
         .flat_map(f32::to_le_bytes)
         .collect();
     let mut out = Vec::new();
+    for (h, object, context, bounds) in modern {
+        if bounds.is_some_and(|b| !b.intersects(&planes)) { continue; }
+        out.extend(direct::collect(e, vm, camera, h, object.object(), context, &view, &plane_bytes)?);
+    }
     for (h, object) in groups {
         let counts: Vec<usize> = match e.gfx()?.brg.live.get(&h) {
             Some(g) => g.batches.iter().map(|b| b.count).collect(),

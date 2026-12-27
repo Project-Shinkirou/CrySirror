@@ -293,3 +293,47 @@ fn installed_shader_passes_translate() -> Result<()> {
     assert_eq!(failed, 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "UNITY_DATA player files and isolated UNITY_QA_STATE"]
+fn installed_shader_name_index_matches_full_decoding() -> Result<()> {
+    use crate::typetree::ShaderName;
+    use std::time::{Duration, Instant};
+    let data = PathBuf::from(std::env::var_os("UNITY_DATA").context("UNITY_DATA")?);
+    let qa = PathBuf::from(std::env::var_os("UNITY_QA_STATE").context("UNITY_QA_STATE")?);
+    let mut vfs = crysirror_runtime::vfs::DiskVfs::new(data.parent().context("game root")?, &qa)?;
+    let client = ClientId(1);
+    vfs.register(client, "unity", "shader-index")?;
+    let storage = vfs.storage(client)?;
+    let dir = data.file_name().unwrap().to_str().unwrap();
+    let registry = super::trees::build(&*storage, dir, &|| Ok(()), &mut Vec::new())?;
+    let mut files = Files::new(storage, dir, registry);
+    let (mut total, mut fast, mut slow) = (0, Duration::ZERO, Duration::ZERO);
+    for path in ["resources/unity_builtin_extra", "library/unity default resources", "globalgamemanagers.assets"] {
+        let Ok(file) = files.player_file(path) else { continue };
+        let data = &files.files[file].file;
+        let mut plans = std::collections::HashMap::new();
+        for info in data.objects.iter().filter(|o| o.class_id == 48) {
+            let src = Source { file, path_id: info.path_id };
+            let Some(tree) = files.tree(src) else { continue };
+            let bytes = data.bytes(info)?;
+            let start = Instant::now();
+            let layout = plans.entry(std::ptr::from_ref(tree)).or_insert_with(|| ShaderName::compile(tree));
+            let plan = layout.as_ref().context("unsupported shader name layout")?;
+            let got = plan.read(&bytes)?;
+            fast += start.elapsed();
+            let start = Instant::now();
+            let fields = files.decode(src)?;
+            let expected = super::bind::material::shader_field_name(&fields);
+            slow += start.elapsed();
+            assert_eq!(got, expected, "{path}: {}", info.path_id);
+            // Reader::align allows up to three absent trailing pad bytes.
+            // Require a failure after removing actual field data.
+            assert!(plan.read(&bytes[..bytes.len() - 4]).is_err());
+            total += 1;
+        }
+    }
+    eprintln!("shader names {total}, projection {fast:?}, full {slow:?}");
+    ensure!(total > 0, "no original shader objects with type trees");
+    Ok(())
+}

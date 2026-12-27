@@ -44,6 +44,7 @@ pub(crate) struct Operation {
     pub native_owner: Option<ObjectRef>,
     /// Completes at the start of the next frame.
     pub deferred: bool,
+    pub(super) window_move: Option<(isize, [i32; 2])>,
     pub skip_bundle_checks: bool,
     pub bundle_check_mask: i32,
     pub legacy_2017_bundle: Option<super::assets::request_2017::Pending>,
@@ -89,6 +90,20 @@ impl Engine {
             o.progress = 0.9;
         })
     }
+    pub(super) fn move_window(&self, vm: &mut Runtime, target: (isize, [i32; 2]), pointer: bool) -> R<Value> {
+        if pointer {
+            let id = modern_mono_operations::allocate_operation(self, vm, false, |id| {
+                self.with_op(id, |op| op.window_move = Some(target))?;
+                self.defer_op(id)
+            })?;
+            Ok(Value::NativeInt(id))
+        } else {
+            let op = Operation { window_move: Some(target), ..Default::default() };
+            let (obj, id) = self.new_operation(vm, "UnityEngine.AsyncOperation", op)?;
+            self.defer_op(id)?;
+            Ok(Value::Object(obj))
+        }
+    }
     /// Complete the operations deferred during the previous frame.
     pub(crate) fn complete_deferred(&self, vm: &mut Runtime) -> R<()> {
         let frame = self.clock()?.frame;
@@ -102,7 +117,17 @@ impl Engine {
             if super::assets::resources_async::discard_unclaimed(self, id)? {
                 continue;
             }
-            self.with_op(id, |o| o.deferred = false)?;
+            let (movement, unclaimed) = self.with_op(id, |o| {
+                o.deferred = false;
+                (o.window_move.take(), o.native_pending)
+            })?;
+            if let Some(target) = movement {
+                if unclaimed {
+                    self.ops.lock().map_err(|_| host("operation lock"))?.0.remove(&id);
+                    continue;
+                }
+                self.gfx()?.main_window = target;
+            }
             self.complete_op(vm, id)?;
         }
         Ok(())
