@@ -2,6 +2,7 @@
 //!
 //! This module uses explicit selector and operation dispatch only.
 
+use crate::native_vm::runtime::wait::CounterOwner;
 use anyhow::Result;
 
 use crate::native_vm::runtime::globals::HashMap;
@@ -292,17 +293,15 @@ enum StageTarget {
 }
 
 fn load_thumb_image_id(ctx: &mut CommandContext, idx: i64) -> Option<ImageHandle> {
-    let dir = crate::native_vm::original_save::save_dir(&ctx.project_dir);
-    for path in super::syscom::thumb_candidate_paths(&dir, idx) {
-        if let Some(path) = crate::native_vm::resource::resolve_game_file(&path)
-            .ok()
-            .flatten()
-            && let Ok(img_id) = ctx.images.load_file(&path, 0)
-        {
-            return Some(img_id);
+    // A slot can be overwritten while an older thumbnail is still on
+    // screen. Path-based immutable asset caching would resurrect it.
+    match super::syscom::read_thumbnail(ctx, idx) {
+        Ok(image) => image.map(|image| ctx.images.insert_image(image)),
+        Err(error) => {
+            log::error!("Siglus thumbnail {idx}: {error:#}");
+            None
         }
     }
-    None
 }
 
 fn insert_capture_image_id(
@@ -318,46 +317,104 @@ fn insert_capture_image_id(
     Ok(ctx.images.insert_image(cap))
 }
 
+/// Keep the choices separate from dialogue, backlog and typewriter state.
+/// Native saves store each item's origin and its local glyph records.
+fn layout_mwnd_choices(ctx: &CommandContext, m: &MwndState, choices: &mut [MwndSelectionChoice]) {
+    let mut row = MwndState {
+        vertical_writing: m.vertical_writing,
+        default_moji_size: m.default_moji_size,
+        default_moji_color: m.default_moji_color,
+        default_shadow_color: m.default_shadow_color,
+        default_fuchi_color: m.default_fuchi_color,
+        moji_size: m.moji_size,
+        moji_space: m.moji_space,
+        window_moji_cnt: m.window_moji_cnt,
+        ..Default::default()
+    };
+    let mut origin = (0i64, 0i64);
+    let gap = m.moji_space.unwrap_or((-1, 10)).1;
+    for choice in choices {
+        if choice.kind == 0 {
+            continue;
+        }
+        mwnd_clear_message_layout(&mut row);
+        row.moji_color = (choice.color >= 0).then_some(choice.color);
+        // A selection has one input wait for the whole list. Wrap at the
+        // window edge, but do not split an item into dialogue pages.
+        mwnd_append_text_run(ctx, &mut row, &choice.text, false);
+        choice.glyphs = std::mem::take(&mut row.glyphs);
+        let mut left = 0;
+        let mut right = 0;
+        let mut bottom = 0;
+        for g in &mut choice.glyphs {
+            g.appeared = true;
+            left = left.min(g.x);
+            right = right.max(g.x.saturating_add(g.size));
+            bottom = bottom.max(g.y.saturating_add(g.size));
+        }
+        // Vertical writing grows to the left. Save a top-left hit box
+        // and local glyph offsets without moving the first column.
+        for g in &mut choice.glyphs {
+            g.x = g.x.saturating_sub(left);
+        }
+        choice.pos = (origin.0.saturating_add(left), origin.1);
+        let size = if choice.glyphs.is_empty() {
+            let cell = mwnd_current_moji_size(&row);
+            (cell, cell)
+        } else {
+            (right.saturating_sub(left), bottom)
+        };
+        choice.size = size;
+        if m.vertical_writing {
+            origin.0 = origin.0.saturating_sub(size.0.saturating_add(gap).max(1));
+        } else {
+            origin.1 = origin.1.saturating_add(size.1.saturating_add(gap).max(1));
+        }
+    }
+}
+
 fn parse_mwnd_selection_args(
     script_args: &[Value],
     rhs: Option<&Value>,
 ) -> Vec<MwndSelectionChoice> {
-    fn push_choice(out: &mut Vec<MwndSelectionChoice>, v: &Value) {
-        match v.unwrap_named() {
-            Value::Str(s) => out.push(MwndSelectionChoice {
-                text: s.clone(),
-                kind: 0,
-                color: 0,
-                ..MwndSelectionChoice::default()
-            }),
-            Value::List(items) if !items.is_empty() => {
-                let text = items
-                    .first()
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if text.is_empty() {
-                    return;
-                }
-                let kind = items.get(1).and_then(Value::as_i64).unwrap_or(0);
-                let color = items.get(2).and_then(Value::as_i64).unwrap_or(0);
+    // The variadic compiler ABI flattens each string and its optional
+    // state/color pair. Explicit lists delimit those same fields.
+    let mut out = Vec::new();
+    let mut field = 0;
+    for arg in rhs.into_iter().chain(script_args).filter(|v| v.named_id().is_none()) {
+        match arg {
+            Value::Str(text) => {
                 out.push(MwndSelectionChoice {
-                    text,
-                    kind,
-                    color,
-                    ..MwndSelectionChoice::default()
+                    text: text.clone(),
+                    kind: 1,
+                    color: -1,
+                    ..Default::default()
                 });
+                field = 1;
+            }
+            Value::List(items) => {
+                if let Some(text) = items.first().and_then(Value::as_str) {
+                    out.push(MwndSelectionChoice {
+                        text: text.to_owned(),
+                        kind: items.get(1).and_then(Value::as_i64).unwrap_or(1),
+                        color: items.get(2).and_then(Value::as_i64).unwrap_or(-1),
+                        ..Default::default()
+                    });
+                }
+                field = 0;
+            }
+            Value::Int(n) => {
+                if let Some(item) = out.last_mut() {
+                    match field {
+                        1 => item.kind = *n,
+                        2 => item.color = *n,
+                        _ => {}
+                    }
+                    field += 1;
+                }
             }
             _ => {}
         }
-    }
-
-    let mut out = Vec::new();
-    if let Some(v) = rhs {
-        push_choice(&mut out, v);
-    }
-    for v in script_args {
-        push_choice(&mut out, v);
     }
     out
 }
@@ -1615,12 +1672,12 @@ const NESTED_OBJECT_SLOT_OFFSET: usize = 100_000;
 const EMBEDDED_OBJECT_SLOT_OFFSET: usize = 200_000;
 
 const INIDEF_OBJECT_CNT: usize = 256;
-const INIMAX_OBJECT_CNT: usize = 1024;
+pub(crate) const INIMAX_OBJECT_CNT: usize = 1024;
 const INIDEF_BTN_GROUP_CNT: usize = 4;
 const INIMAX_BTN_GROUP_CNT: usize = 256;
 const INIDEF_WORLD_CNT: usize = 1;
 const INIMAX_WORLD_CNT: usize = 256;
-const INIDEF_EFFECT_CNT: usize = 4;
+pub(super) const INIDEF_EFFECT_CNT: usize = 4;
 const INIMAX_EFFECT_CNT: usize = 256;
 const INIDEF_QUAKE_CNT: usize = 16;
 const INIMAX_QUAKE_CNT: usize = 256;
@@ -3038,12 +3095,14 @@ pub(crate) fn reinit_wipe_next_stage(ctx: &mut CommandContext, form_id: u32) {
     ctx.globals.stage_forms.insert(form_id, st);
 }
 
-fn msgbk_state_mut(ctx: &mut CommandContext) -> Option<&mut MsgBackState> {
+fn automatic_history(ctx: &mut CommandContext) -> Option<&mut MsgBackState> {
     let form_id = ctx.ids.form_global_msgbk;
-    if form_id == 0 {
+    // SET_MSG_BACK_OFF pauses automatic MWND recording, including voice,
+    // speaker and block boundaries. Explicit MSGBK.* edits remain available.
+    if form_id == 0 || ctx.globals.script.msg_back_off {
         return None;
     }
-    Some(ctx.globals.msgbk_forms.entry(form_id).or_default())
+    Some(ctx.msg_back_mut(form_id))
 }
 
 fn msgbk_scene_line(ctx: &CommandContext) -> (i64, i64) {
@@ -3061,7 +3120,7 @@ fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
         return;
     }
     let (scn_no, line_no) = msgbk_scene_line(ctx);
-    let Some(st) = msgbk_state_mut(ctx) else {
+    let Some(st) = automatic_history(ctx) else {
         return;
     };
     st.add_msg(s, s, scn_no, line_no);
@@ -3069,7 +3128,7 @@ fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
 
 fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
     let (scn_no, line_no) = msgbk_scene_line(ctx);
-    let Some(st) = msgbk_state_mut(ctx) else {
+    let Some(st) = automatic_history(ctx) else {
         return;
     };
     st.add_name(s, s, scn_no, line_no);
@@ -3077,7 +3136,7 @@ fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
 
 fn msgbk_add_koe(ctx: &mut CommandContext, koe_no: i64, chara_no: i64) {
     let (scn_no, line_no) = msgbk_scene_line(ctx);
-    let Some(st) = msgbk_state_mut(ctx) else {
+    let Some(st) = automatic_history(ctx) else {
         return;
     };
     st.add_koe(koe_no, chara_no, scn_no, line_no);
@@ -3085,7 +3144,7 @@ fn msgbk_add_koe(ctx: &mut CommandContext, koe_no: i64, chara_no: i64) {
 
 fn msgbk_add_new_line_indent(ctx: &mut CommandContext) {
     let (scn_no, line_no) = msgbk_scene_line(ctx);
-    let Some(st) = msgbk_state_mut(ctx) else {
+    let Some(st) = automatic_history(ctx) else {
         return;
     };
     st.add_new_line_indent(scn_no, line_no);
@@ -3093,14 +3152,14 @@ fn msgbk_add_new_line_indent(ctx: &mut CommandContext) {
 
 fn msgbk_add_new_line_no_indent(ctx: &mut CommandContext) {
     let (scn_no, line_no) = msgbk_scene_line(ctx);
-    let Some(st) = msgbk_state_mut(ctx) else {
+    let Some(st) = automatic_history(ctx) else {
         return;
     };
     st.add_new_line_no_indent(scn_no, line_no);
 }
 
 fn msgbk_next(ctx: &mut CommandContext) {
-    let Some(st) = msgbk_state_mut(ctx) else {
+    let Some(st) = automatic_history(ctx) else {
         return;
     };
     st.next();
@@ -3144,6 +3203,179 @@ fn ensure_group(
 mod mwnd_color_tests {
     use super::*;
     use crate::native_vm::runtime::tables::MwndTemplate;
+
+    #[test]
+    fn wrapped_choices_use_the_full_hit_box_and_keep_empty_reserved_rows() {
+        let ctx = CommandContext::new(".".into());
+        for vertical_writing in [false, true] {
+            let mut row = MwndState {
+                vertical_writing,
+                default_moji_size: 30,
+                moji_space: Some((0, 20)),
+                window_moji_cnt: Some((2, 1)),
+                ..Default::default()
+            };
+            let mut choices = [(1, "选择项目"), (0, "隐藏"), (3, ""), (1, "继续")]
+                .map(|(kind, text)| MwndSelectionChoice {
+                    kind,
+                    text: text.into(),
+                    ..Default::default()
+                });
+            layout_mwnd_choices(&ctx, &row, &mut choices);
+            let first = &choices[0];
+            assert_eq!(first.glyphs.len(), 4);
+            assert!(choices[1].glyphs.is_empty());
+            assert_eq!(choices[2].size, (30, 30));
+            if vertical_writing {
+                assert_eq!((first.pos, first.size), ((-50, 0), (80, 60)));
+                assert_eq!((first.glyphs[0].x, first.glyphs[2].x), (50, 0));
+                assert_eq!(choices[3].pos, (-150, 0));
+            } else {
+                assert_eq!((first.pos, first.size), ((0, 0), (60, 80)));
+                assert_eq!(choices[3].pos, (0, 150));
+            }
+            assert_eq!(mwnd_append_styled_text(&ctx, &mut row, "选择项目"), "项目");
+        }
+    }
+
+    #[test]
+    fn window_fades_follow_their_stage_slot_across_focus_changes() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![
+            MwndTemplate {
+                open_anime_type: 1,
+                close_anime_type: 1,
+                open_anime_time: 400,
+                close_anime_time: 200,
+                ..Default::default()
+            };
+            2
+        ];
+        let (form, stage, _) = current_mwnd_target(&ctx);
+        let first = (form, stage, 0);
+        let second = (form, stage, 1);
+        let run = |ctx: &mut CommandContext, index, op| {
+            ctx.globals.current_mwnd_no = Some(index);
+            assert!(dispatch_current_mwnd_global_op(ctx, op, &[]));
+            ctx.sync_mwnd_window_ui();
+        };
+        let alpha = |ctx: &CommandContext, key| {
+            let window = if ctx.ui.primary_mwnd_key == Some(key) {
+                &ctx.ui
+            } else {
+                &*ctx.ui.mwnd_instances[&key]
+            };
+            window
+                .current_mwnd_window_render_state(800, 600)
+                .map_or(0, |state| state.alpha)
+        };
+        run(&mut ctx, 0, constants::GLOBAL_OPEN_NOWAIT);
+        ctx.advance_script_clock(200);
+        run(&mut ctx, 1, constants::GLOBAL_OPEN_NOWAIT);
+        ctx.advance_script_clock(100);
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (215, 40));
+        ctx.globals.focused_stage_mwnd = Some(second);
+        ctx.sync_mwnd_window_ui();
+        assert_eq!(ctx.ui.primary_mwnd_key, Some(second));
+        assert!(!ctx.ui.mwnd_instances.contains_key(&second));
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (215, 40));
+        ctx.advance_script_clock(300);
+        run(&mut ctx, 0, constants::GLOBAL_CLOSE_NOWAIT);
+        ctx.advance_script_clock(100);
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (128, 255));
+        run(&mut ctx, 0, constants::GLOBAL_END_CLOSE);
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (0, 255));
+
+        run(&mut ctx, 1, constants::GLOBAL_CLOSE_NOWAIT);
+        run(&mut ctx, 0, constants::GLOBAL_OPEN_WAIT);
+        ctx.advance_script_clock(100);
+        ctx.globals.syscom.read_skip.onoff = true;
+        assert!(!ctx.wait_poll());
+        ctx.globals.syscom.read_skip.onoff = false;
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (255, 128));
+
+        run(&mut ctx, 1, constants::GLOBAL_OPEN_NOWAIT);
+        ctx.advance_script_clock(400);
+        let close_all = |ctx: &mut CommandContext, op| {
+            with_stage_state(ctx, form, |ctx, st| {
+                let windows = st.mwnd_lists.get_mut(&stage).unwrap();
+                windows[0].close_anime_time = 100;
+                windows[1].close_anime_time = 200;
+                assert!(dispatch_mwnd_list_op(ctx, st, form, stage, op, &[], None));
+            });
+            ctx.sync_mwnd_window_ui();
+        };
+        close_all(&mut ctx, constants::MWNDLIST_CLOSE_WAIT);
+        ctx.advance_script_clock(100);
+        assert!(ctx.wait_poll());
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (0, 128));
+        ctx.advance_script_clock(100);
+        assert!(!ctx.wait_poll());
+        assert_eq!((alpha(&ctx, first), alpha(&ctx, second)), (0, 0));
+        run(&mut ctx, 0, constants::GLOBAL_OPEN_NOWAIT);
+        ctx.advance_script_clock(400);
+        close_all(&mut ctx, constants::MWNDLIST_CLOSE_NOWAIT);
+        assert!(!ctx.wait_poll());
+        ctx.advance_script_clock(50);
+        assert_eq!(alpha(&ctx, first), 128);
+    }
+
+    #[test]
+    fn window_fades_and_waits_share_endpoints_and_pause_behind_history() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            open_anime_type: 1,
+            close_anime_type: 1,
+            open_anime_time: 400,
+            close_anime_time: 200,
+            ..Default::default()
+        }];
+        let run = |ctx: &mut CommandContext, op| {
+            assert!(dispatch_current_mwnd_global_op(ctx, op, &[]));
+        };
+        let alpha = |ctx: &CommandContext| {
+            ctx.ui
+                .current_mwnd_window_render_state(800, 600)
+                .map_or(0, |state| state.alpha)
+        };
+        run(&mut ctx, constants::GLOBAL_OPEN_WAIT);
+        assert!(ctx.wait_poll());
+        assert_eq!(alpha(&ctx), 0);
+        ctx.advance_script_clock(200);
+        assert_eq!(alpha(&ctx), 128);
+        ctx.globals.syscom.msg_back_open = true;
+        ctx.advance_script_clock(5000);
+        ctx.globals.syscom.msg_back_open = false;
+        assert!(ctx.wait_poll());
+        assert_eq!(alpha(&ctx), 128);
+        ctx.advance_script_clock(200);
+        assert!(!ctx.wait_poll());
+        assert_eq!(alpha(&ctx), 255);
+        run(&mut ctx, constants::GLOBAL_CLOSE_NOWAIT);
+        assert!(!ctx.wait_poll());
+        ctx.advance_script_clock(100);
+        assert_eq!(alpha(&ctx), 128);
+        run(&mut ctx, constants::GLOBAL_END_CLOSE);
+        assert_eq!(alpha(&ctx), 0);
+
+        ctx.globals.syscom.original_config.no_mwnd_anime_flag = true;
+        run(&mut ctx, constants::GLOBAL_OPEN_WAIT);
+        assert!(!ctx.wait_poll());
+        assert_eq!(alpha(&ctx), 255);
+        ctx.globals.script.mwnd_anime_on_flag = true;
+        run(&mut ctx, constants::GLOBAL_CLOSE_WAIT);
+        ctx.advance_script_clock(199);
+        assert!(ctx.wait_poll());
+        ctx.advance_script_clock(1);
+        assert!(!ctx.wait_poll());
+        assert_eq!(alpha(&ctx), 0);
+        ctx.globals.script.mwnd_anime_on_flag = false;
+        ctx.globals.syscom.original_config.no_mwnd_anime_flag = false;
+        ctx.globals.script.mwnd_anime_off_flag = true;
+        run(&mut ctx, constants::GLOBAL_OPEN_WAIT);
+        assert!(!ctx.wait_poll());
+        assert_eq!(alpha(&ctx), 255);
+    }
 
     #[test]
     fn message_glyphs_inherit_global_colors_when_window_colors_are_unset() {
@@ -7973,126 +8205,6 @@ fn dispatch_object_state_op(
         fa.args = script_args.iter().skip(2).cloned().collect();
     }
 
-    fn counter_arg(script_args: &[Value], idx: usize) -> i64 {
-        script_args.get(idx).and_then(as_i64).unwrap_or(0)
-    }
-
-    fn dispatch_frame_action_counter(
-        ctx: &mut CommandContext,
-        fa: &mut ObjectFrameActionState,
-        tail: &[i32],
-        script_args: &[Value],
-        rhs: Option<&Value>,
-        al_id: Option<i64>,
-        ret_form: Option<i64>,
-    ) -> bool {
-        if tail.is_empty() {
-            let set_v = rhs.and_then(as_i64).or_else(|| {
-                if al_id == Some(1) && script_args.len() == 1 {
-                    script_args.first().and_then(as_i64)
-                } else {
-                    None
-                }
-            });
-            if let Some(v) = set_v {
-                fa.counter.set_count(v);
-                push_ok(ctx, ret_form);
-            } else {
-                ctx.stack.push(Value::Int(fa.counter.get_count()));
-            }
-            return true;
-        }
-
-        match tail[0] {
-            crate::native_vm::runtime::constants::COUNTER_SET => {
-                fa.counter.set_count(counter_arg(script_args, 0));
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_GET => {
-                ctx.stack.push(Value::Int(fa.counter.get_count()));
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_RESET => {
-                fa.counter.reset();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_START => {
-                fa.counter.start();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_START_REAL => {
-                fa.counter.start_real();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_START_FRAME => {
-                fa.counter.start_frame(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_START_FRAME_REAL => {
-                fa.counter.start_frame_real(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_START_FRAME_LOOP => {
-                fa.counter.start_frame_loop(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_START_FRAME_LOOP_REAL => {
-                fa.counter.start_frame_loop_real(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_STOP => {
-                fa.counter.stop();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_RESUME => {
-                fa.counter.resume();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_CHECK_VALUE => {
-                let target = counter_arg(script_args, 0);
-                let ok = fa.counter.get_count() - target >= 0;
-                ctx.stack.push(Value::Int(if ok { 1 } else { 0 }));
-                true
-            }
-            crate::native_vm::runtime::constants::COUNTER_CHECK_ACTIVE => {
-                ctx.stack
-                    .push(Value::Int(if fa.counter.is_running() { 1 } else { 0 }));
-                true
-            }
-            // Direct waits on object-owned frame-action counters need a direct-counter
-            // wait handle; the existing wait queue is list-index based.  Do not fake it.
-            crate::native_vm::runtime::constants::COUNTER_WAIT
-            | crate::native_vm::runtime::constants::COUNTER_WAIT_KEY => false,
-            _ => false,
-        }
-    }
-
     fn dispatch_object_frame_action(
         ctx: &mut CommandContext,
         fa: &mut ObjectFrameActionState,
@@ -8101,7 +8213,7 @@ fn dispatch_object_state_op(
         tail: &[i32],
         script_args: &[Value],
         rhs: Option<&Value>,
-        al_id: Option<i64>,
+        owner: CounterOwner,
         ret_form: Option<i64>,
     ) -> bool {
         if tail.is_empty() {
@@ -8110,17 +8222,15 @@ fn dispatch_object_state_op(
         }
 
         match tail[0] {
-            crate::native_vm::runtime::constants::FRAMEACTION_COUNTER => {
-                dispatch_frame_action_counter(
-                    ctx,
-                    fa,
-                    &tail[1..],
-                    script_args,
-                    rhs,
-                    al_id,
-                    ret_form,
-                )
-            }
+            crate::native_vm::runtime::constants::FRAMEACTION_COUNTER => super::counter::dispatch_one(
+                &mut fa.counter,
+                owner,
+                &tail[1..],
+                script_args,
+                rhs.and_then(as_i64),
+                &mut ctx.wait,
+                &mut ctx.stack,
+            ),
             crate::native_vm::runtime::constants::FRAMEACTION_START => {
                 queue_finish(
                     ctx,
@@ -8211,7 +8321,12 @@ fn dispatch_object_state_op(
             tail,
             script_args,
             rhs,
-            al_id,
+            CounterOwner::Object {
+                stage_form_id: current_stage_form_id(ctx),
+                stage_idx,
+                runtime_slot: obj_runtime_slot,
+                channel: None,
+            },
             ret_form,
         ) {
             return true;
@@ -8234,7 +8349,12 @@ fn dispatch_object_state_op(
                 &tail[2..],
                 script_args,
                 rhs,
-                al_id,
+                CounterOwner::Object {
+                    stage_form_id: current_stage_form_id(ctx),
+                    stage_idx,
+                    runtime_slot: obj_runtime_slot,
+                    channel: Some(idx),
+                },
                 ret_form,
             ) {
                 return true;
@@ -10610,6 +10730,11 @@ fn dispatch_object_state_op(
         return true;
     }
     if ctx.ids.obj_resume_movie != 0 && op == ctx.ids.obj_resume_movie {
+        // A paused sprite keeps its image but can release the decoder.
+        // Reopen at the exact cursor without displaying the first frames.
+        if obj.movie.pause_flag && obj.movie.timer_ms > 0 {
+            obj.movie.seeked = true;
+        }
         obj.movie.pause_flag = false;
         // If a movie was created in ready-only mode, resume starts playback.
         obj.movie.playing = true;
@@ -12915,17 +13040,6 @@ fn dispatch_object_state_op(
     }
 }
 
-fn ensure_world_list(st: &mut StageFormState, stage_idx: i64, cnt: usize) {
-    let list = st.world_lists.entry(stage_idx).or_default();
-    if list.len() < cnt {
-        for i in list.len()..cnt {
-            list.push(WorldState::new(i as i32));
-        }
-    } else if list.len() > cnt {
-        list.truncate(cnt);
-    }
-}
-
 fn dispatch_world_list_op(
     ctx: &mut CommandContext,
     st: &mut StageFormState,
@@ -12938,6 +13052,10 @@ fn dispatch_world_list_op(
     let list = st.world_lists.entry(stage_idx).or_default();
 
     if ids.worldlist_create != 0 && op == ids.worldlist_create {
+        if list.len() >= crate::native_vm::original_save::MAX_SNAPSHOT_COUNT {
+            log::warn!("Siglus world list exceeds the save limit");
+            return false;
+        }
         let old = list.len() as i64;
         list.push(WorldState::new(list.len() as i32));
         ctx.stack.push(Value::Int(old));
@@ -12958,6 +13076,10 @@ fn dispatch_world_list_op(
     }
 
     if script_args.is_empty() && ret_form.unwrap_or(0) == 0 {
+        if list.len() >= crate::native_vm::original_save::MAX_SNAPSHOT_COUNT {
+            log::warn!("Siglus world list exceeds the save limit");
+            return false;
+        }
         let old = list.len() as i64;
         list.push(WorldState::new(list.len() as i32));
         ctx.stack.push(Value::Int(old));
@@ -12979,7 +13101,7 @@ fn dispatch_world_item_op(
     al_id: Option<i64>,
     ret_form: Option<i64>,
 ) -> bool {
-    ensure_world_list(st, stage_idx, idx + 1);
+    extend_stage_world_list_at_least(st, stage_idx, idx + 1);
     let list = st.world_lists.get_mut(&stage_idx).unwrap();
     let w = &mut list[idx];
     let ids = ctx.ids.clone();
@@ -12993,10 +13115,6 @@ fn dispatch_world_item_op(
     });
 
     let is_event_tail = !tail.is_empty() && (0..=4).contains(&tail[0]);
-
-    let mut handle_event = |ev: &mut IntEvent| {
-        world_handle_event(ctx, ev, set_v, is_event_tail, script_args, ret_form)
-    };
 
     if ids.world_init != 0 && op == ids.world_init {
         w.reinit();
@@ -13017,32 +13135,39 @@ fn dispatch_world_item_op(
         return true;
     }
 
-    if ids.world_camera_eye_x_eve != 0 && op == ids.world_camera_eye_x_eve {
-        return handle_event(&mut w.camera_eye_x);
-    }
-    if ids.world_camera_eye_y_eve != 0 && op == ids.world_camera_eye_y_eve {
-        return handle_event(&mut w.camera_eye_y);
-    }
-    if ids.world_camera_eye_z_eve != 0 && op == ids.world_camera_eye_z_eve {
-        return handle_event(&mut w.camera_eye_z);
-    }
-    if ids.world_camera_pint_x_eve != 0 && op == ids.world_camera_pint_x_eve {
-        return handle_event(&mut w.camera_pint_x);
-    }
-    if ids.world_camera_pint_y_eve != 0 && op == ids.world_camera_pint_y_eve {
-        return handle_event(&mut w.camera_pint_y);
-    }
-    if ids.world_camera_pint_z_eve != 0 && op == ids.world_camera_pint_z_eve {
-        return handle_event(&mut w.camera_pint_z);
-    }
-    if ids.world_camera_up_x_eve != 0 && op == ids.world_camera_up_x_eve {
-        return handle_event(&mut w.camera_up_x);
-    }
-    if ids.world_camera_up_y_eve != 0 && op == ids.world_camera_up_y_eve {
-        return handle_event(&mut w.camera_up_y);
-    }
-    if ids.world_camera_up_z_eve != 0 && op == ids.world_camera_up_z_eve {
-        return handle_event(&mut w.camera_up_z);
+    if let Some(ev) = w.camera_event_mut(&ids, op) {
+        if dispatch_int_event_arg_slot(ctx, ev, tail, script_args, rhs, al_id, ret_form).is_some() {
+            return true;
+        }
+        match tail
+            .first()
+            .and_then(|&subop| dispatch_int_event_subop(ev, subop, script_args, al_id))
+        {
+            Some(IntEventDispatchAction::Done) if tail[0] == int_event_op::CHECK => {
+                ctx.push(Value::Int(i64::from(ev.check_event())));
+            }
+            Some(IntEventDispatchAction::Done) => push_ok(ctx, ret_form),
+            Some(IntEventDispatchAction::Wait { key_skip }) => {
+                ctx.wait.wait_world_camera(
+                    current_stage_form_id(ctx),
+                    stage_idx,
+                    idx,
+                    op,
+                    key_skip,
+                );
+            }
+            // Preserve scalar access for bare events and extension opcodes
+            // outside the shared command set.
+            None => {
+                if let Some(value) = set_v {
+                    ev.set_value(value as i32);
+                    push_ok(ctx, ret_form);
+                } else {
+                    ctx.push(Value::Int(ev.get_value() as i64));
+                }
+            }
+        }
+        return true;
     }
 
     // ELM_WORLD_CAMERA_EYE_X is canonically opcode zero. Zero is a valid
@@ -13323,31 +13448,6 @@ fn dispatch_world_item_op(
     }
 
     push_ok(ctx, ret_form);
-    true
-}
-
-fn world_handle_event(
-    ctx: &mut CommandContext,
-    ev: &mut IntEvent,
-    set_v: Option<i64>,
-    is_event_tail: bool,
-    script_args: &[Value],
-    ret_form: Option<i64>,
-) -> bool {
-    if is_event_tail {
-        if let Some(v) = dispatch_int_event_like(ev, script_args, ret_form) {
-            ctx.stack.push(v);
-        } else {
-            push_ok(ctx, ret_form);
-        }
-        return true;
-    }
-    if let Some(v) = set_v {
-        ev.set_value(v as i32);
-        ctx.stack.push(Value::Int(0));
-    } else {
-        ctx.stack.push(Value::Int(ev.get_value() as i64));
-    }
     true
 }
 
@@ -13716,6 +13816,7 @@ fn resolve_mwnd_op_kind(ids: &constants::RuntimeConstants, op: i32) -> MwndOpKin
 fn dispatch_mwnd_list_op(
     ctx: &mut CommandContext,
     st: &mut StageFormState,
+    form_id: u32,
     stage_idx: i64,
     op: i32,
     script_args: &[Value],
@@ -13726,31 +13827,29 @@ fn dispatch_mwnd_list_op(
         MwndListOpKind::CloseAll
         | MwndListOpKind::CloseAllWait
         | MwndListOpKind::CloseAllNowait => {
-            let close_anim_time = st
-                .mwnd_lists
-                .get(&stage_idx)
-                .map(|list| list.iter().map(|m| m.close_anime_time).max().unwrap_or(0))
-                .unwrap_or(0);
+            let mut longest = 0;
             if let Some(list) = st.mwnd_lists.get_mut(&stage_idx) {
-                for mwnd in list {
+                for (index, mwnd) in list.iter_mut().enumerate() {
                     mwnd_commit_read_flags(ctx, mwnd);
+                    if mwnd.open {
+                        let time = syscom::mwnd_animation_duration(ctx, mwnd.close_anime_time);
+                        longest = longest.max(time);
+                        ctx.ui
+                            .window_mut((form_id, stage_idx, index))
+                            .begin_mwnd_close(mwnd.close_anime_type, time);
+                    }
                 }
             }
             st.close_all_mwnd(stage_idx);
-            if matches!(ctx.globals.focused_stage_mwnd, Some((form_id, sidx, _))
-                if form_id == current_stage_form_id(ctx) && sidx == stage_idx)
+            if matches!(ctx.globals.focused_stage_mwnd, Some((form, stage, _))
+                if form == form_id && stage == stage_idx)
             {
                 ctx.globals.focused_stage_mwnd = None;
             }
             msgbk_next(ctx);
-            let anim_time = match k {
-                MwndListOpKind::CloseAllNowait => 0,
-                _ => close_anim_time,
-            };
-            ctx.ui.begin_mwnd_close(0, anim_time);
-            if matches!(k, MwndListOpKind::CloseAll | MwndListOpKind::CloseAllWait) && anim_time > 0
-            {
-                ctx.wait.wait_mwnd_animation(anim_time.max(0) as u64);
+            if !matches!(k, MwndListOpKind::CloseAllNowait) && longest > 0 {
+                ctx.wait
+                    .wait_mwnd_animation(longest as u64, form_id, stage_idx, None);
             }
             if let Some(rf) = ret_form
                 && rf != 0
@@ -13765,6 +13864,10 @@ fn dispatch_mwnd_list_op(
 
 fn global_mwnd_op_from_global_op(op: i32) -> Option<i32> {
     match op {
+        constants::GLOBAL_SEL => Some(constants::MWND_SEL),
+        constants::GLOBAL_SEL_CANCEL => Some(constants::MWND_SEL_CANCEL),
+        constants::GLOBAL_SELMSG => Some(constants::MWND_SELMSG),
+        constants::GLOBAL_SELMSG_CANCEL => Some(constants::MWND_SELMSG_CANCEL),
         constants::GLOBAL_OPEN => Some(constants::MWND_OPEN),
         constants::GLOBAL_OPEN_WAIT => Some(constants::MWND_OPEN_WAIT),
         constants::GLOBAL_OPEN_NOWAIT => Some(constants::MWND_OPEN_NOWAIT),
@@ -13813,10 +13916,21 @@ pub fn dispatch_current_mwnd_global_op(
         return false;
     };
     let form_id = current_stage_form_id(ctx);
-    let stage_idx = ctx.globals.current_mwnd_stage_idx;
-    let mwnd_idx = ctx.globals.current_mwnd_no.unwrap_or(0);
+    let (stage_idx, mwnd_idx) = match mwnd_op {
+        constants::MWND_SEL | constants::MWND_SEL_CANCEL => (
+            ctx.globals.current_sel_mwnd_stage_idx,
+            ctx.globals.current_sel_mwnd_no.unwrap_or(0),
+        ),
+        _ => (ctx.globals.current_mwnd_stage_idx, ctx.globals.current_mwnd_no.unwrap_or(0)),
+    };
     let (al_id, ret_form) = prop_access::current_vm_meta(ctx);
-    let rhs_owned = if al_id == Some(1) {
+    // Global selection arguments already include the first choice. The
+    // assignment overload of a direct MWND chain passes a separate RHS.
+    let rhs_owned = if al_id == Some(1) && !matches!(
+        mwnd_op,
+        constants::MWND_SEL | constants::MWND_SEL_CANCEL
+            | constants::MWND_SELMSG | constants::MWND_SELMSG_CANCEL
+    ) {
         script_args.first().cloned()
     } else {
         None
@@ -13847,7 +13961,7 @@ fn current_mwnd_target(ctx: &CommandContext) -> (u32, i64, usize) {
     )
 }
 
-fn is_mwnd_kinsoku_moji(ch: char) -> bool {
+pub(in crate::native_vm::runtime) fn is_mwnd_kinsoku_moji(ch: char) -> bool {
     matches!(
         ch,
         '。' | '、'
@@ -14465,6 +14579,10 @@ fn mwnd_text_tokens(
 /// vertical writing. Returns the unconsumed suffix from the first token that
 /// cannot fit.
 fn mwnd_append_styled_text(ctx: &CommandContext, m: &mut MwndState, text: &str) -> String {
+    mwnd_append_text_run(ctx, m, text, true)
+}
+
+fn mwnd_append_text_run(ctx: &CommandContext, m: &mut MwndState, text: &str, paginate: bool) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -14527,7 +14645,7 @@ fn mwnd_append_styled_text(ctx: &CommandContext, m: &mut MwndState, text: &str) 
         } else {
             m.cursor_pos.1 >= max_h
         };
-        if overflow {
+        if paginate && overflow {
             return text[token.byte_start..].to_string();
         }
 
@@ -14798,7 +14916,7 @@ fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
             m.open,
             m,
         );
-        ctx.ui.begin_mwnd_open(m.open_anime_type, m.open_anime_time);
+        ctx.ui.begin_mwnd_open(m.open_anime_type, syscom::mwnd_animation_duration(ctx, m.open_anime_time));
     } else {
         ctx.ui.show_message_bg(true);
     }
@@ -14897,6 +15015,7 @@ fn apply_mwnd_novel_clear(ctx: &mut CommandContext, m: &mut MwndState) {
     mwnd_new_line_indent_state(m);
     m.msg_text.push('\n');
     m.multi_msg = false;
+    ctx.globals.script.auto_mode_moji_cnt = 0;
     ctx.globals.script.multi_msg_mode = false;
     ctx.globals.script.cur_koe_no = -1;
     ctx.globals.script.cur_chr_no = -1;
@@ -14961,6 +15080,7 @@ pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i6
     let text = super::global::expand_name_flags(ctx, text);
     let text = text.as_str();
     let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
+    ctx.ui.select_mwnd((form_id, stage_idx, mwnd_idx));
     ctx.globals.last_mwnd_stage_idx = stage_idx;
     ctx.globals.last_mwnd_no = Some(mwnd_idx);
     ctx.globals.last_mwnd_element = ctx.globals.current_mwnd_element.clone();
@@ -14982,7 +15102,7 @@ pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i6
                 syscom::append_current_save_message(ctx, accepted);
                 m.msg_text.push_str(accepted);
                 start_mwnd_auto_message(ctx, m);
-                ctx.ui.append_message(accepted);
+                ctx.append_printed_message(accepted);
                 msgbk_add_text(ctx, accepted);
                 let read_scene_no = ctx.current_scene_no.unwrap_or(-1);
                 ctx.set_current_read_flag_for_skip(read_scene_no, rf_flag_no);
@@ -14998,6 +15118,7 @@ pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i6
 pub fn cd_name_current_mwnd(ctx: &mut CommandContext, name: &str) -> bool {
     ctx.prepare_text_font();
     let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
+    ctx.ui.select_mwnd((form_id, stage_idx, mwnd_idx));
     ctx.globals.last_mwnd_stage_idx = stage_idx;
     ctx.globals.last_mwnd_no = Some(mwnd_idx);
     ctx.globals.last_mwnd_element = ctx.globals.current_mwnd_element.clone();
@@ -15231,6 +15352,16 @@ fn dispatch_mwnd_item_op(
     let list = st.mwnd_lists.get_mut(&stage_idx).unwrap();
     let m = &mut list[mwnd_idx];
 
+    let key = (form_id, stage_idx, mwnd_idx);
+    if matches!(k,
+        MwndOpKind::MsgBlock | MwndOpKind::Print | MwndOpKind::AddMsg
+        | MwndOpKind::NewLineNoIndent | MwndOpKind::NewLineIndent
+        | MwndOpKind::WaitMsg | MwndOpKind::Pp | MwndOpKind::R
+        | MwndOpKind::PageWait | MwndOpKind::SetName | MwndOpKind::NovelClear
+        | MwndOpKind::Sel | MwndOpKind::SelCancel | MwndOpKind::SelMsg | MwndOpKind::SelMsgCancel
+    ) {
+        ctx.ui.select_mwnd(key);
+    }
     match k {
         MwndOpKind::MsgBlock => {
             start_mwnd_msg_block_if_needed(ctx, stage_idx, m);
@@ -15254,11 +15385,12 @@ fn dispatch_mwnd_item_op(
                 m,
             );
             m.text_dirty = false;
-            let anime_time = m.open_anime_time;
-            ctx.ui.show_message_bg(true);
-            ctx.ui.begin_mwnd_open(m.open_anime_type, anime_time);
+            let anime_time = syscom::mwnd_animation_duration(ctx, m.open_anime_time);
+            // Begin at the currently displayed fraction, including when
+            // reversing a close. show_message_bg would snap to the endpoint.
+            ctx.ui.window_mut(key).begin_mwnd_open(m.open_anime_type, anime_time);
             if matches!(k, MwndOpKind::OpenWait) && anime_time > 0 {
-                ctx.wait.wait_mwnd_animation(anime_time.max(0) as u64);
+                ctx.wait.wait_mwnd_animation(anime_time as u64, form_id, stage_idx, Some(mwnd_idx));
             }
             push_ok(ctx, ret_form);
             true
@@ -15294,24 +15426,25 @@ fn dispatch_mwnd_item_op(
             // key-icon, multi-message,
             // selection, clear-ready and message-block state. Those are cleared
             // by the corresponding message operations, not by CLOSE.
-            ctx.ui.show_message_bg(false);
             if ctx.globals.focused_stage_mwnd
-                == Some((current_stage_form_id(ctx), stage_idx, mwnd_idx))
+                == Some(key)
             {
                 ctx.globals.focused_stage_mwnd = None;
             }
-            let anime_time = m.close_anime_time;
-            ctx.ui.begin_mwnd_close(m.close_anime_type, anime_time);
+            let anime_time = syscom::mwnd_animation_duration(ctx, m.close_anime_time);
+            ctx.ui.window_mut(key).begin_mwnd_close(m.close_anime_type, anime_time);
             if matches!(k, MwndOpKind::CloseWait) && anime_time > 0 {
-                ctx.wait.wait_mwnd_animation(anime_time.max(0) as u64);
+                ctx.wait.wait_mwnd_animation(anime_time as u64, form_id, stage_idx, Some(mwnd_idx));
             }
             push_ok(ctx, ret_form);
             true
         }
         MwndOpKind::EndClose => {
-            // C++ ELM_MWND_END_CLOSE calls C_elm_mwnd::end_close(), which only
-            // terminates the close animation. It must not change
-            // m_window_appear/open or clear message-window state.
+            // END_CLOSE finishes a pending CLOSE_NOWAIT without changing
+            // the logical window or cancelling an opening animation.
+            if !m.open {
+                ctx.ui.end_mwnd_close(key);
+            }
             push_ok(ctx, ret_form);
             true
         }
@@ -15363,7 +15496,7 @@ fn dispatch_mwnd_item_op(
                     syscom::append_current_save_message(ctx, accepted);
                     m.msg_text.push_str(accepted);
                     start_mwnd_auto_message(ctx, m);
-                    ctx.ui.append_message(accepted);
+                    ctx.append_printed_message(accepted);
                     msgbk_add_text(ctx, accepted);
                     m.text_dirty = true;
                     wait_after_mwnd_print_if_needed(ctx, m);
@@ -15387,7 +15520,7 @@ fn dispatch_mwnd_item_op(
                     syscom::append_current_save_message(ctx, accepted);
                     m.msg_text.push_str(accepted);
                     start_mwnd_auto_message(ctx, m);
-                    ctx.ui.append_message(accepted);
+                    ctx.append_printed_message(accepted);
                     msgbk_add_text(ctx, accepted);
                     m.text_dirty = true;
                     wait_after_mwnd_print_if_needed(ctx, m);
@@ -15511,10 +15644,16 @@ fn dispatch_mwnd_item_op(
         }
         MwndOpKind::Sel | MwndOpKind::SelCancel | MwndOpKind::SelMsg | MwndOpKind::SelMsgCancel => {
             ctx.request_read_flag_no_for_mwnd(form_id, stage_idx, mwnd_idx);
+            ctx.prepare_text_font();
             let mut choices = parse_mwnd_selection_args(script_args, rhs);
             for choice in &mut choices {
                 choice.text = super::global::expand_name_flags(ctx, &choice.text);
             }
+            if choices.is_empty() {
+                log::error!("MWND selection has no choices");
+                return false;
+            }
+            layout_mwnd_choices(ctx, m, &mut choices);
             let cancel_enable = matches!(k, MwndOpKind::SelCancel | MwndOpKind::SelMsgCancel);
             let close_mwnd = matches!(k, MwndOpKind::Sel | MwndOpKind::SelCancel);
 
@@ -15529,21 +15668,20 @@ fn dispatch_mwnd_item_op(
                 m.open,
                 m,
             );
-            ctx.ui.begin_mwnd_open(m.open_anime_type, m.open_anime_time);
+            ctx.ui.begin_mwnd_open(m.open_anime_type, syscom::mwnd_animation_duration(ctx, m.open_anime_time));
 
-            let disp_item_count = choices.len();
+            let disp_item_count = choices.iter().filter(|item| item.kind != 0).count();
+            let cursor = choices.iter().position(MwndSelectionChoice::enabled).unwrap_or(0);
             m.selection = Some(MwndSelectionState {
                 choices,
                 disp_item_count,
-                cursor: 0,
+                cursor,
                 cancel_enable,
                 close_mwnd,
                 result: 0,
             });
-            ctx.globals.focused_stage_mwnd =
-                Some((current_stage_form_id(ctx), stage_idx, mwnd_idx));
-            // The return value is pushed by the runtime input bridge on decide/cancel.
-            ctx.wait.wait_key();
+            ctx.globals.focused_stage_mwnd = Some((form_id, stage_idx, mwnd_idx));
+            ctx.wait.wait_mwnd_selection();
             true
         }
         MwndOpKind::Ruby => {
@@ -16292,7 +16430,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
                 if child == stage_object {
                     dispatch_object_list_op(ctx, st, stage, op as i32, script_args, ret_form)
                 } else if child == crate::native_vm::runtime::forms::codes::STAGE_ELM_MWND {
-                    dispatch_mwnd_list_op(ctx, st, stage, op as i32, script_args, ret_form)
+                    dispatch_mwnd_list_op(ctx, st, form_id, stage, op as i32, script_args, ret_form)
                 } else if child == crate::native_vm::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP {
                     dispatch_group_list_op(ctx, st, stage, op as i32, script_args, ret_form)
                 } else if child == crate::native_vm::runtime::forms::codes::STAGE_ELM_BTNSELITEM {
@@ -16318,7 +16456,13 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             tail,
         } => {
             let stage_elm_object = ctx.ids.stage_elm_object;
-            let stage_elm_world = ctx.ids.stage_elm_world;
+            let stage_world = match ctx.ids.stage_elm_world {
+                0 => crate::native_vm::runtime::forms::codes::STAGE_ELM_WORLD,
+                id => id,
+            };
+            if child == stage_world {
+                super::checked_index(idx)?;
+            }
 
             let handled = with_stage_state(ctx, form_id, |ctx, st| {
                 let stage_object = if stage_elm_object != 0 {
@@ -16326,12 +16470,6 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
                 } else {
                     crate::native_vm::runtime::forms::codes::STAGE_ELM_OBJECT
                 };
-                let stage_world = if stage_elm_world != 0 {
-                    stage_elm_world
-                } else {
-                    crate::native_vm::runtime::forms::codes::STAGE_ELM_WORLD
-                };
-
                 if child == stage_object {
                     let prev_chain = ctx.globals.current_object_chain.replace(vec![
                         form_id as i32,

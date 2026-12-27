@@ -145,10 +145,12 @@ pub(super) fn correct(rgb: [u8; 3], absolute: bool, plates: &[[i16; 4]; 9]) -> [
         }
     };
     for i in 0..6 {
-        let distance = (hue - i * 60).abs();
-        let opacity = (45 - distance).clamp(0, 30) * 255 / 30;
-        // Achromatic pixels have no hue. Only the tonal plates below apply.
-        if range != 0 && opacity > 0 {
+        let arc = (hue - i * 60).abs();
+        // Neutral pixels have no hue. Weight chromatic plates by the
+        // available chroma, with red straddling the 360-degree seam.
+        let distance = arc.min(360 - arc);
+        let opacity = (45 - distance).clamp(0, 30) * range / 30;
+        if opacity > 0 {
             apply(i as usize, opacity);
         }
     }
@@ -180,7 +182,7 @@ pub(super) fn gradient(c: &mut Cursor<'_>) -> Result<Option<Adjustment>> {
         return Ok(None);
     }
     let reverse = c.u8()? != 0;
-    c.skip(1)?;
+    let dither = c.u8()? != 0;
     if version == 3 && c.key()? != *b"Gcls" {
         return Ok(None);
     }
@@ -233,7 +235,7 @@ pub(super) fn gradient(c: &mut Cursor<'_>) -> Result<Option<Adjustment>> {
     if reverse {
         table.reverse();
     }
-    Ok(Some(Adjustment::Gradient(table)))
+    Ok(Some(Adjustment::Gradient(table, dither)))
 }
 
 #[cfg(test)]

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Local, read-only MSXML DOM dispatch. Native WIN32OLE hands member names to
+//! Local MSXML DOM dispatch. Native WIN32OLE hands member names to
 //! IDispatch. This subset keeps each parse immutable so old node and list
 //! handles survive document reload without borrowing the parser or TJS heap.
+mod edit;
+mod structure;
+mod xpath;
 use super::*;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 const MAX_SOURCE: usize = 4 << 20;
 const MAX_NODES: usize = 32768;
 pub(super) const METHODS: &[&str] = &[
+    "createElement", "createTextNode", "createCDATASection", "createComment",
+    "appendChild", "insertBefore", "replaceChild", "removeChild",
+    "getProperty", "setProperty",
     "loadXML",
     "load",
     "selectSingleNode",
@@ -75,6 +81,8 @@ impl DomState {
 }
 #[derive(Default)]
 struct Doc {
+    declarations: String,
+    namespaces: BTreeMap<String,String>,
     tree: Option<Arc<Tree>>,
     failure: Option<Failure>,
     preserve: bool,
@@ -99,10 +107,13 @@ impl Failure {
     }
 }
 struct Tree {
+    fragment: bool,
+    preserve: bool,
     source: String,
     nodes: Vec<Node>,
 }
 struct Node {
+    namespace: Option<Arc<str>>,
     name: String,
     ty: i64,
     value: String,
@@ -114,13 +125,16 @@ struct Node {
 }
 impl Tree {
     fn parse(source: String, preserve: bool) -> std::result::Result<Self, Failure> {
-        if source.len() > MAX_SOURCE {
+        Self::parse_parts(source,preserve,&[])
+    }
+    fn parse_parts(source:String,preserve:bool,markers:&[usize])->std::result::Result<Self,Failure>{
+        if source.len() > MAX_SOURCE + markers.len()*7 {
             return Err(Failure::message("XML input too large"));
         }
         let doc = roxmltree::Document::parse_with_options(
             &source,
             roxmltree::ParsingOptions {
-                nodes_limit: MAX_NODES as u32,
+                nodes_limit: (MAX_NODES+markers.len()) as u32,
                 allow_dtd: false,
                 entity_resolver: None,
             },
@@ -131,9 +145,9 @@ impl Tree {
             column: e.pos().col.into(),
         })?;
         let mut nodes = Vec::new();
-        Self::visit(&source, &mut nodes, doc.root(), None, 0, preserve, preserve)?;
+        Self::visit(&source, &mut nodes, doc.root(), None, 0, preserve, preserve,markers)?;
         drop(doc);
-        Ok(Self { source, nodes })
+        Ok(Self { source, nodes, preserve, fragment:false })
     }
     fn visit(
         source: &str,
@@ -143,6 +157,7 @@ impl Tree {
         depth: usize,
         preserve: bool,
         default_space: bool,
+        markers: &[usize],
     ) -> std::result::Result<usize, Failure> {
         if depth > 128 || nodes.len() >= MAX_NODES {
             return Err(Failure::message("XML tree limit"));
@@ -169,8 +184,12 @@ impl Tree {
         } else {
             (3, "#text", n.text().unwrap_or_default())
         };
+        if n.tag_name().namespace().is_some_and(|uri|uri.len()>1024) {
+            return Err(Failure::message("XML namespace limit"));
+        }
         let id = nodes.len();
         nodes.push(Node {
+            namespace: n.tag_name().namespace().map(Arc::from),
             name: name.into(),
             ty,
             value: value.into(),
@@ -182,10 +201,11 @@ impl Tree {
         });
         for a in n.attributes() {
             let i = nodes.len();
-            if i >= MAX_NODES {
+            if i >= MAX_NODES || a.namespace().is_some_and(|uri|uri.len()>1024) {
                 return Err(Failure::message("XML attribute limit"));
             }
             nodes.push(Node {
+                namespace: a.namespace().map(Arc::from),
                 name: source[a.range_qname()].into(),
                 ty: 2,
                 value: a.value().into(),
@@ -203,6 +223,7 @@ impl Tree {
             _ => preserve,
         };
         for child in n.children() {
+            if child.is_comment() && markers.binary_search(&child.range().start).is_ok(){continue}
             if !preserve
                 && child.is_text()
                 && child
@@ -220,6 +241,7 @@ impl Tree {
                 depth + 1,
                 preserve,
                 default_space,
+                markers,
             )?;
             nodes[id].children.push(next);
         }
@@ -245,7 +267,7 @@ impl Tree {
             .find(|n| n.name == key)
             .map(|n| n.value.as_str())
     }
-    fn query(&self, id: usize, op: &str, query: &str) -> Result<Vec<usize>> {
+    fn query(&self, id: usize, op: &str, query: &str, namespaces: Option<&BTreeMap<String,String>>) -> Result<Vec<usize>> {
         if query.is_empty() || query.len() > 2048 {
             return Err(error("invalid XML selector"));
         }
@@ -257,102 +279,7 @@ impl Tree {
                 })
                 .collect());
         }
-        let mut scope = vec![if query.starts_with('/') { 0 } else { id }];
-        let mut path = query
-            .strip_prefix('.')
-            .filter(|s| s.starts_with('/') || s.is_empty())
-            .unwrap_or(query);
-        let mut budget = 1_000_000usize;
-        while !path.is_empty() {
-            let descendants = path.starts_with("//");
-            path = if descendants {
-                &path[2..]
-            } else {
-                path.strip_prefix('/').unwrap_or(path)
-            };
-            let (step, rest) = path.split_at(path.find('/').unwrap_or(path.len()));
-            path = rest;
-            let (token, pred) = step
-                .split_once('[')
-                .map_or((step, None), |(s, p)| (s, Some(p)));
-            let mut index = None;
-            let mut attribute = None;
-            if let Some(p) = pred {
-                let p = p
-                    .strip_suffix(']')
-                    .ok_or_else(|| error("invalid XML predicate"))?
-                    .trim();
-                if let Some(a) = p.strip_prefix('@') {
-                    let (key, value) = a
-                        .split_once('=')
-                        .ok_or_else(|| error("expected attribute equality"))?;
-                    let value = value.trim();
-                    let quote = value
-                        .chars()
-                        .next()
-                        .filter(|c| matches!(*c, '\'' | '"'))
-                        .ok_or_else(|| error("expected quoted attribute"))?;
-                    attribute = Some((
-                        key.trim(),
-                        value[1..]
-                            .strip_suffix(quote)
-                            .ok_or_else(|| error("invalid attribute literal"))?,
-                    ));
-                } else {
-                    index = Some(
-                        p.parse::<usize>()
-                            .map_err(|_| error("unsupported XML predicate"))?,
-                    );
-                }
-            }
-            let attr = token.starts_with('@');
-            let tag = token.strip_prefix('@').unwrap_or(token);
-            if tag.is_empty()
-                || tag == ".."
-                || (tag != "text()"
-                    && tag != "*"
-                    && tag.contains(['(', ')', '*', '|', ' ', ']', '@']))
-            {
-                return Err(error("unsupported XML path step"));
-            }
-            let mut out = std::collections::BTreeSet::new();
-            for parent in scope {
-                let end = if descendants {
-                    self.nodes[parent].end
-                } else {
-                    parent + 1
-                };
-                for base in parent..end {
-                    let mut matched = 0;
-                    budget = budget
-                        .checked_sub(1)
-                        .ok_or_else(|| error("XML query budget"))?;
-                    let n = &self.nodes[base];
-                    for &i in if attr { &n.attrs } else { &n.children } {
-                        let child = &self.nodes[i];
-                        budget = budget
-                            .checked_sub(1 + child.attrs.len())
-                            .ok_or_else(|| error("XML query budget"))?;
-                        let fits = if tag == "text()" {
-                            matches!(child.ty, 3 | 4)
-                        } else {
-                            child.ty == if attr { 2 } else { 1 }
-                                && (tag == "*" || child.name == tag)
-                        };
-                        if !fits || attribute.is_some_and(|(k, v)| self.attribute(i, k) != Some(v))
-                        {
-                            continue;
-                        }
-                        matched += 1;
-                        if index.is_none_or(|p| p == matched) {
-                            out.insert(i);
-                        }
-                    }
-                }
-            }
-            scope = out.into_iter().collect();
-        }
-        Ok(scope)
+        xpath::select(self,id,query,namespaces)
     }
 }
 
@@ -368,7 +295,10 @@ fn node(rt: &mut Rt, tree: Arc<Tree>, id: Option<usize>) -> Result<V> {
         "selectSingleNode",
         "selectNodes",
         "getElementsByTagName",
+        "cloneNode", "appendChild", "insertBefore", "replaceChild", "removeChild",
         "getAttribute",
+        "setAttribute",
+        "removeAttribute",
         "hasChildNodes",
     ] {
         rt.register_object_native(h, op, move |rt: &mut Rt, t, a: Vec<V>| {
@@ -413,7 +343,13 @@ fn node(rt: &mut Rt, tree: Arc<Tree>, id: Option<usize>) -> Result<V> {
                     .ok_or_else(|| error("released XML node"))?;
                 member(rt, tree, id, &prop.to_ascii_lowercase(), &[])
             },
-            crate::natives::read_only,
+            move |rt, t, value| {
+                if !matches!(prop, "nodeValue" | "text") {
+                    return crate::natives::read_only(rt, t, value);
+                }
+                let h = this_of(rt, t, prop)?;
+                edit::value(rt, h, prop, &value.to_tjs_string()?)
+            },
         );
     }
     Ok(V::Object(h))
@@ -467,6 +403,8 @@ fn list(rt: &mut Rt, tree: Arc<Tree>, ids: Vec<usize>) -> Result<V> {
 fn member(rt: &mut Rt, tree: Arc<Tree>, id: usize, op: &str, a: &[V]) -> Result<V> {
     let n = &tree.nodes[id];
     Ok(match op {
+        "clonenode" => structure::copy(rt, &tree, id, a.first().is_some_and(V::is_truthy))?,
+        "appendchild" | "insertbefore" | "replacechild" | "removechild" => structure::modify(rt, &tree, id, op, a)?,
         "nodename" | "tagname" => V::String(n.name.clone()),
         "nodetype" => V::Integer(n.ty),
         "nodevalue" if matches!(n.ty, 1 | 9) => V::Null,
@@ -474,6 +412,12 @@ fn member(rt: &mut Rt, tree: Arc<Tree>, id: usize, op: &str, a: &[V]) -> Result<
         "text" => V::String(tree.text(id)),
         "xml" => V::String(tree.source[n.span.clone()].into()),
         "haschildnodes" => V::Integer((!n.children.is_empty()).into()),
+        "setattribute" | "removeattribute" => {
+            let key = arg(a, 0)?.to_tjs_string()?;
+            let value = if op == "setattribute" { Some(arg(a, 1)?.to_tjs_string()?) } else { None };
+            edit::attribute(rt, &tree, id, &key, value.as_deref())?;
+            V::Void
+        }
         "getattribute" => tree
             .attribute(id, &arg(a, 0)?.to_tjs_string()?)
             .map_or(V::Null, |s| V::String(s.into())),
@@ -501,7 +445,8 @@ fn member(rt: &mut Rt, tree: Arc<Tree>, id: usize, op: &str, a: &[V]) -> Result<
             n.children.iter().copied().find(|&i| tree.nodes[i].ty == 1),
         )?,
         "selectsinglenode" | "selectnodes" | "getelementsbytagname" => {
-            let ids = tree.query(id, op, &arg(a, 0)?.to_tjs_string()?)?;
+            let namespaces=rt.host().ole_dom.docs.values().find(|d|d.tree.as_ref().is_some_and(|t|Arc::ptr_eq(t,&tree))).map(|d|&d.namespaces);
+            let ids = tree.query(id, op, &arg(a, 0)?.to_tjs_string()?,namespaces)?;
             if op == "selectsinglenode" {
                 node(rt, tree, ids.first().copied())?
             } else {
@@ -528,6 +473,24 @@ pub(super) fn dispatch(rt: &mut Rt, h: H, op: &str, set: bool, a: &[V]) -> Resul
         return Ok(V::Void);
     }
     match op {
+        "getproperty" | "setproperty" => {
+            let key=arg(a,0)?.to_tjs_string()?.to_ascii_lowercase();
+            match (op,key.as_str()) {
+                ("getproperty","selectionlanguage")=>Ok(V::String("XPath".into())),
+                ("getproperty","selectionnamespaces")=>Ok(V::String(doc.declarations.clone())),
+                ("setproperty","selectionlanguage") if arg(a,1)?.to_tjs_string()?.eq_ignore_ascii_case("xpath")=>Ok(V::Void),
+                ("setproperty","selectionnamespaces")=>{
+                    let declarations=arg(a,1)?.to_tjs_string()?;
+                    doc.namespaces=xpath::declarations(&declarations)?;
+                    doc.declarations=declarations;
+                    Ok(V::Void)
+                }
+                _=>Err(error("unsupported MSXML property")),
+            }
+        }
+        "createelement" | "createtextnode" | "createcdatasection" | "createcomment" => {
+            structure::create(rt, op, &arg(a,0)?.to_tjs_string()?)
+        }
         "load" | "loadxml" => {
             let preserve = doc.preserve;
             let input = arg(a, 0)?.to_tjs_string()?;
@@ -590,20 +553,11 @@ pub(super) fn dispatch(rt: &mut Rt, h: H, op: &str, set: bool, a: &[V]) -> Resul
         }
         _ => {
             let tree = doc.tree.clone().unwrap_or_else(|| {
-                Arc::new(Tree {
-                    source: String::new(),
-                    nodes: vec![Node {
-                        name: "#document".into(),
-                        ty: 9,
-                        value: String::new(),
-                        span: 0..0,
-                        parent: None,
-                        children: vec![],
-                        attrs: vec![],
-                        end: 1,
-                    }],
-                })
+                Arc::new(Tree::empty(doc.preserve))
             });
+            if matches!(op,"appendchild"|"insertbefore") && doc.tree.is_none() {
+                doc.tree=Some(tree.clone());
+            }
             member(rt, tree, 0, op, a)
         }
     }

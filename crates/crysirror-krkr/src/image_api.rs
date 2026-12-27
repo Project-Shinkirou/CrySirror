@@ -11,6 +11,8 @@
 // for hit coverage, saves and pair effects, then retain its completed generation.
 // Never acknowledge an undecoded image as an opaque hit or a successful read.
 mod encoder;
+mod recording;
+pub(crate) use recording::{load_record, save_record};
 use crate::natives::*;
 use crysirror_core::{
     image_processing::{ImageInput, ImageProcessState},
@@ -199,6 +201,7 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
         ImageProcessState::Failed(e) => anyhow::bail!("native image processing failed: {e}"),
         ImageProcessState::Ready(image) => {
             commit_result(rt,host,client,id,image,flip,publish_surface)?;
+            crate::draw_plugin::finish_draw(rt, id)?;
             Ok(true)
         }
     }
@@ -247,8 +250,11 @@ pub(crate) struct LayerImageSave{
     job:Option<crysirror_core::image_processing::ImageJob>,
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
-enum SaveFormat{Bmp(crysirror_image::bmp_encode::BmpDepth),Png,Jpeg(u8),Gif,Tiff,WebP(Option<crysirror_image::WebpLossyOptions>),Draw(crysirror_image::raster_save::Format,crysirror_image::raster_save::Transform)}
-enum LayerImageDestination { File(String), Bookmark, ColorRegions(u32) }
+enum SaveFormat{Bmp(crysirror_image::bmp_encode::BmpDepth),Png,Jpeg(u8),Gif,Tiff,WebP(crysirror_image::webp_encode::Options),Draw(crysirror_image::raster_save::Format,crysirror_image::raster_save::Transform)}
+enum LayerImageDestination {
+    File(String), Bookmark, ColorRegions(u32),
+    Record(Box<recording::Transfer>),
+}
 
 /// krkr2 dec49af9 layerExDraw/LayerExDraw.cpp. Both operations consume the
 /// completed image generation, including layers with no resident CPU pixels.
@@ -327,14 +333,54 @@ pub(crate) fn save_layer_image(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Varian
 /// Legacy bookmarks append the saved variables after a BMP. PackinOne
 /// bookmarks use their own JPEG or PNG boundary. TLG files written into
 /// savedata (layerExSave) carry nothing after the image.
+pub(crate) type LoadKey = Option<crysirror_image::effects::ImageEffect>;
+
+pub(crate) fn load_key(value: u32) -> Result<LoadKey> {
+    use crysirror_image::effects::ImageEffect::*;
+    let [tag, r, g, b] = value.to_be_bytes();
+    Ok(match (value, tag) {
+        (0x1fff_ffff, _) => None,
+        (0x01ff_ffff, _) => Some(ColorKey { rgb: None }),
+        (_, 0) => Some(ColorKey { rgb: Some([r, g, b]) }),
+        (_, 3) => Some(PaletteKey { index: b }),
+        (_, 4) => Some(AlphaMatte { rgb: [r, g, b] }),
+        _ => return Err(unsupported("Layer.loadImages key", "known color key selector")),
+    })
+}
+
+/// A keyed load produces a separate client resource. Never modify a cached
+/// image or publish the source before the key has been applied.
+pub(crate) fn keyed_image(rt: &mut Rt, layer: ObjectHandle, input: ImageInput, [w,h]: [u32;2],
+    effect: crysirror_image::effects::ImageEffect) -> Result<Variant> {
+    let effect = serde_json::to_value(effect).map_err(|e| TjsError::runtime(e.to_string()))?;
+    crysirror_image::rgba_len(w,h).map_err(|e| TjsError::runtime(e.to_string()))?;
+    queue_chain(rt, layer, input, vec![effect])?;
+    let (w,h) = (i64::from(w),i64::from(h));
+    rt.host_mut().reset_surface(layer, w, h, [255,255,255,0])?;
+    let target = rt.host_mut().layer_mut(layer)?;
+    (target.width,target.height) = (w,h);
+    Ok(Variant::Null)
+}
+
+pub(crate) fn keyed_bytes(rt: &mut Rt, layer: ObjectHandle, name: &str, bytes: Vec<u8>, key: LoadKey) -> Result<Variant> {
+    let Some(effect) = key else {
+        return crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes);
+    };
+    let size = crysirror_image::encoded_dimensions_hint(&bytes)
+        .ok_or_else(|| TjsError::runtime("keyed image dimensions unavailable"))?;
+    let name = name.rsplit('/').next().unwrap_or(name).to_owned();
+    keyed_image(rt, layer, ImageInput::Encoded { name, bytes: bytes.into(), size }, size, effect)
+}
+
 pub(crate) fn load_save_thumbnail(
     rt: &mut Rt,
     layer: ObjectHandle,
     name: &str,
     mut bytes: Vec<u8>,
+    key: LoadKey,
 ) -> Result<Variant> {
     if crysirror_image::tlg_size(&bytes).is_some() || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")) {
-        return crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes);
+        return keyed_bytes(rt, layer, name, bytes, key);
     }
     let end = if bytes.starts_with(b"BM") {
         let field = |at: usize| {
@@ -349,7 +395,7 @@ pub(crate) fn load_save_thumbnail(
     };
     let end = end.ok_or_else(|| TjsError::runtime(format!("no valid BMP, JPEG or PNG thumbnail in `{name}`")))?;
     bytes.truncate(end);
-    crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes)
+    keyed_bytes(rt, layer, name, bytes, key)
 }
 
 pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg: bool, quality: u8) -> Result<Variant> {
@@ -375,6 +421,9 @@ pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg:
 }
 fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Result<bool>{
     let Some(mut save)=rt.host_mut().image_save.take() else{return Ok(true)};
+    if matches!(&save.destination, LayerImageDestination::Record(_)) {
+        return recording::poll(rt, host, client, save);
+    }
     if let Some(task)=save.encoding.as_mut(){
         let Some(bytes)=task.try_take()? else{
             rt.host_mut().image_save=Some(save);
@@ -385,7 +434,7 @@ fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Res
                 let job=rt.host().storage().map_err(|e|anyhow::anyhow!("{e}"))?.begin_write(&name,bytes.into()).map_err(|e|anyhow::anyhow!("{e}"))?;
                 rt.host_mut().writes.push_back(job);
             }
-            LayerImageDestination::ColorRegions(_) => unreachable!(),
+            LayerImageDestination::ColorRegions(_) | LayerImageDestination::Record(_) => unreachable!(),
             LayerImageDestination::Bookmark => rt.set_resume_value(Variant::Octet(bytes)),
         }
         return Ok(true)
@@ -428,8 +477,7 @@ fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Res
                 let bytes=match format{
                     SaveFormat::Bmp(depth)=>crysirror_image::bmp_encode::encode_bmp(width,height,&image.rgba(),depth)?,
                     SaveFormat::Draw(format,transform)=>crysirror_image::raster_save::encode(surface(),format,transform)?,
-                    SaveFormat::WebP(Some(options))=>crysirror_image::encode_webp_lossy(width,height,&image.rgba(),options)?,
-                    SaveFormat::WebP(None)=>crysirror_image::encode_webp_lossless(&surface())?,
+                    SaveFormat::WebP(options)=>crysirror_image::webp_encode::encode(&surface(),options)?,
                     SaveFormat::Gif=>crysirror_image::encode_gif(&surface())?,
                     SaveFormat::Tiff=>crysirror_image::encode_tiff(&surface())?,
                     SaveFormat::Png=>crysirror_image::encode_png(&surface())?,
@@ -612,29 +660,59 @@ pub(crate) fn prepare_hit_image(
     Ok(false)
 }
 
-/// A real layerExRaster facade. Only full clip boxes and shared source resources
-/// are admitted; raw pointer buffers are never exposed to TJS or plugins.
+/// Preserve aliasing by selecting the single-input worker for self-copy.
 pub fn install_raster(rt: &mut Rt) {
-    if let Some(class) = rt.global_member("Layer").object_handle() {
-        if !matches!(rt.object_member(class, "copyRaster"), Variant::Closure(_)) {
-            rt.register_object_native(class,"copyRaster",|rt:&mut Rt,t,a:Vec<Variant>|{
-    if a.len()<5{return Err(TjsError::bad_param_count())}
-    let h=this_of(rt,t,"Layer.copyRaster")?;
-    let source=object_arg(&a[0]).map(|v|rt.bound_this(v).unwrap_or(v)).ok_or_else(||TjsError::runtime("copyRaster source must be a Layer"))?;
-    if h==source{return Err(unsupported("self copyRaster","native overlapping in-place row-copy profile"))}
-    let d=rt.host().layer(h)?;let s=rt.host().layer(source)?;
-    if !d.has_image||!s.has_image{return Err(TjsError::runtime("Not drawable layer type"))}
-    if [d.image_width,d.image_height]!=[s.image_width,s.image_height]{return Ok(Variant::Void)}
-    let input=ImageInput::Raster{destination:Box::new(input(rt,h)?),source:Box::new(input(rt,source)?)};
-    let amplitude=i32::try_from(a[1].to_integer()?).map_err(|_|TjsError::runtime("row-copy amplitude overflow"))?;
-    let lines=i32::try_from(a[2].to_integer()?).map_err(|_|TjsError::runtime("row-copy line count overflow"))?;
-    let cycle=i32::try_from(a[3].to_integer()?).map_err(|_|TjsError::runtime("row-copy cycle overflow"))?;
-    let time=a[4].to_integer()?;
-    queue(rt,h,input,json!({"kind":"sine_row_copy","spec":{"amplitude":amplitude,"lines":lines,"cycle":cycle,"time":time}}))
-   });
-        }
+    let Some(class) = rt.global_member("Layer").object_handle() else { return };
+    if !matches!(rt.object_member(class, "copyRaster"), Variant::Closure(_)) {
+        rt.register_object_native(class, "copyRaster", copy_raster);
     }
 }
+
+fn copy_raster(rt: &mut Rt, t: Option<ObjectHandle>, args: Vec<Variant>) -> Result<Variant> {
+    if args.len() < 5 {
+        return Err(TjsError::bad_param_count());
+    }
+    let h = this_of(rt, t, "Layer.copyRaster")?;
+    let source = object_arg(&args[0])
+        .map(|v| rt.bound_this(v).unwrap_or(v))
+        .ok_or_else(|| TjsError::runtime("copyRaster source must be a Layer"))?;
+    let d = rt.host().layer(h)?;
+    let s = rt.host().layer(source)?;
+    if !d.has_image || !s.has_image {
+        return Err(TjsError::runtime("Not drawable layer type"));
+    }
+    if [d.image_width, d.image_height] != [s.image_width, s.image_height] {
+        return Ok(Variant::Void);
+    }
+    let Some(clip) = clip_rect(d, [0, 0, d.image_width, d.image_height]) else {
+        return Ok(Variant::Void);
+    };
+    let param = |i: usize| {
+        i32::try_from(args[i].to_integer()?)
+            .map_err(|_| TjsError::runtime("copyRaster parameter overflow"))
+    };
+    let spec = crysirror_image::row_copy::SineRowCopy {
+        amplitude: param(1)?,
+        lines: param(2)?,
+        cycle: param(3)?,
+        time: args[4].to_integer()?,
+    };
+    if spec.lines == 0 || spec.cycle == 0 {
+        return Ok(Variant::Void);
+    }
+    let destination = input(rt, h)?;
+    let (kind, pixels) = if h == source {
+        ("sine_row_copy_in_place", destination)
+    } else {
+        let pair = ImageInput::Raster {
+            destination: Box::new(destination),
+            source: Box::new(input(rt, source)?),
+        };
+        ("sine_row_copy", pair)
+    };
+    queue(rt, h, pixels, json!({"kind":kind, "clip":clip, "spec":spec}))
+}
+
 pub(crate) fn input(rt: &Rt, h: ObjectHandle) -> Result<ImageInput> {
     let l = rt.host().layer(h)?;
     if let Some(input) = &l.image_source {

@@ -203,7 +203,7 @@ fn open(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant
 }
 
 fn swf(asset:&str)->bool {
-    cfg!(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon")))) && asset.to_ascii_lowercase().ends_with(".swf")
+    cfg!(all(feature="flash",not(target_arch="wasm32"))) && asset.to_ascii_lowercase().ends_with(".swf")
 }
 
 fn prepare(rt: &mut Rt, t: Option<ObjectHandle>, _: Vec<Variant>) -> Result<Variant> {
@@ -606,7 +606,7 @@ pub fn drive(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyh
                 let gain = (member_int(rt, h, "volume") as f32 / 100_000.).clamp(0., 1.);
                 let mode = member_int(rt, h, "mode");
                 rt.host_mut().log.push(format!("VideoOverlay play {asset} media={media} mode={mode}"));
-                #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+                #[cfg(all(feature="flash",not(target_arch="wasm32")))]
                 if swf(&asset) {
                     let path=crysirror_core::path::VfsPath::new(crysirror_core::path::Mount::Asset,&asset)?;
                     let session=crysirror_flash::InlineSwf::start(host.storage(client)?,path,true)?;
@@ -638,7 +638,7 @@ pub fn drive(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyh
                 present(rt, h)?;
             }
             Request::Pause(id) | Request::Resume(id) => {
-                #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+                #[cfg(all(feature="flash",not(target_arch="wasm32")))]
                 if rt.host_mut().flash.transport(ObjectHandle(id), None, Some(matches!(request, Request::Resume(_))))? { continue; }
                 let Some(media) = rt.host().videos.overlays.get(&id).map(|o| o.media) else {
                     continue;
@@ -656,7 +656,7 @@ pub fn drive(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyh
                 }
             }
             Request::Seek(id, frame) => {
-                #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+                #[cfg(all(feature="flash",not(target_arch="wasm32")))]
                 if rt.host_mut().flash.transport(ObjectHandle(id), Some(frame), None)? { continue; }
                 let Some(media) = rt.host().videos.overlays.get(&id).map(|o| o.media) else {
                     continue;
@@ -672,7 +672,7 @@ pub fn drive(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyh
                 host.media_request(client, MediaRequest::Seek { id: media, position_ms })?;
             }
             Request::Stop(id) => {
-                #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+                #[cfg(all(feature="flash",not(target_arch="wasm32")))]
                 if rt.host().flash.is_overlay(ObjectHandle(id)) {
                     let state=rt.host_mut();
                     state.flash.invalidate(ObjectHandle(id),&mut state.retired_images);
@@ -714,7 +714,7 @@ pub fn observe(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> an
         .collect();
     for (id, media) in playing {
         let h = ObjectHandle(id);
-        #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+        #[cfg(all(feature="flash",not(target_arch="wasm32")))]
         if rt.host().flash.is_overlay(h) {
             let visible=rt.object_member(h,"visible").is_truthy() && member_int(rt,h,"mode")!=1;
             let input=visible.then_some(rt.host().input);

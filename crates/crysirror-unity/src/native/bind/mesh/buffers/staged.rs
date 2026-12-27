@@ -6,6 +6,8 @@
 use super::*;
 use crysirror_dotnet::clr::Error;
 
+#[path = "lod_data.rs"]
+mod lod_data;
 const DATA: &str = "UnityEngine.Mesh+MeshData";
 const ARRAY: &str = "UnityEngine.Mesh+MeshDataArray";
 /// `MeshUpdateFlags`.
@@ -65,6 +67,8 @@ pub(crate) struct Staged {
     index_format: i32,
     indices: Block,
     submeshes: Vec<Descriptor>,
+    lods: Option<Box<crate::native::gfx::MeshLods>>,
+    lod_curve: [f32; 2],
 }
 
 fn managed(ty: &str, message: impl Into<String>) -> Error {
@@ -184,7 +188,7 @@ fn snapshot(e: &Engine, vm: &mut Runtime, id: i32) -> R<Staged> {
     let indices = Block::holding(vm, &plugin::index_image(e, id, &m)?)?;
     let stored = e.gfx()?.mesh_buffers.get(&id).map(|b| b.descriptors.clone()).unwrap_or_default();
     let submeshes = (0..m.submeshes.len()).map(|i| stored.get(&(i as i32)).copied().unwrap_or_else(|| derived(&m, i))).collect();
-    Ok(Staged { read_only: true, vertices, layout: attrs, streams, index_format: m.index_format, indices, submeshes })
+    Ok(Staged { read_only: true, vertices, layout: attrs, streams, index_format: m.index_format, indices, submeshes, lods: m.lods.clone(), lod_curve: m.lod_curve })
 }
 
 fn set_vertex_params(e: &Engine, vm: &mut Runtime, this: &Value, count: &Value, attrs: Vec<Attr>) -> R<()> {
@@ -264,6 +268,8 @@ fn apply(e: &Engine, vm: &mut Runtime, id: i32, handle: usize, flags: i32) -> R<
     set_layout(e, id, s.vertices, s.layout.clone())?;
     update(e, id, |m| {
         m.index_format = s.index_format;
+        m.lods = s.lods;
+        m.lod_curve = s.lod_curve;
         m.index_starts = s.submeshes.iter().map(|d| d.index_start as u32).collect();
         m.submeshes = parts;
         m.legacy_strips.clear();
@@ -274,10 +280,14 @@ fn apply(e: &Engine, vm: &mut Runtime, id: i32, handle: usize, flags: i32) -> R<
         m.uv = channels.uv;
         if let Some(from) = channels.skin {
             let skin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
+            skin.weight_layout = from.weight_layout;
+            skin.packed_weights = from.packed_weights.clone();
             skin.weights = from.weights.clone();
             skin.joints = from.joints.clone();
         } else if let Some(skin) = &mut m.skin {
             let skin = std::sync::Arc::make_mut(skin);
+            skin.weight_layout = None;
+            skin.packed_weights = Default::default();
             skin.weights.clear();
             skin.joints.clear();
         }
@@ -291,23 +301,31 @@ fn apply(e: &Engine, vm: &mut Runtime, id: i32, handle: usize, flags: i32) -> R<
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    lod_data::install(vm, e);
     // ---- MeshDataArray ----
     // Snapshots are copies already.
-    on(vm, e, ARRAY, &["AcquireReadOnlyMeshData", "AcquireMeshDataCopy"], 2, true, |e, vm, a| {
+    for (single, many, read_only) in [
+        ("AcquireReadOnlyMeshData","AcquireReadOnlyMeshDatas",true),
+        ("AcquireMeshDataCopy","AcquireMeshDatasCopy",false),
+    ] {
+    on(vm, e, ARRAY, &[single], 2, true, move |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let value = snapshot(e, vm, id)?;
+        let mut value = snapshot(e, vm, id)?;
+        value.read_only = read_only;
         publish(e, vm, address(&a[1])?, 0, value)?;
         Ok(None)
     });
-    on(vm, e, ARRAY, &["AcquireReadOnlyMeshDatas", "AcquireMeshDatasCopy"], 3, true, |e, vm, a| {
+    on(vm, e, ARRAY, &[many], 3, true, move |e, vm, a| {
         let meshes = vm.array_values(&a[0])?;
         for (i, item) in meshes.iter().take(a[2].as_i32()?.max(0) as usize).enumerate() {
             let id = e.world()?.id(item)?;
-            let value = snapshot(e, vm, id)?;
+            let mut value = snapshot(e, vm, id)?;
+            value.read_only = read_only;
             publish(e, vm, address(&a[1])?, i, value)?;
         }
         Ok(None)
     });
+    }
     on(vm, e, ARRAY, &["CreateNewMeshDatas"], 2, true, |e, vm, a| {
         for i in 0..a[1].as_i32()?.max(0) as usize {
             publish(e, vm, address(&a[0])?, i, Staged::default())?;
@@ -391,9 +409,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             managed("System.IndexOutOfRangeException", format!("submesh {i} is out of range (0-{})", s.submeshes.len()))
         })
     };
-    let copy_indices = move |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
+    let copy_indices = move |e: &Engine, vm: &mut Runtime, a: &[Value], level: i32| -> R<Option<Value>> {
         let s = staged(e, &a[0], |s| Ok(s.clone()))?;
-        let d = submesh(&s, a[1].as_i32()?)?;
+        let d = lod_data::selected(&s, a[1].as_i32()?, level)?;
         let base = if bool_arg(&a[2])? { d.base_vertex as u32 } else { 0 };
         let width = match a[3].as_i32()? {
             2 => 2,
@@ -410,23 +428,18 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         }
         Ok(None)
     };
-    on(vm, e, DATA, &["CopyIndicesIntoPtr"], 5, true, copy_indices);
+    on(vm, e, DATA, &["CopyIndicesIntoPtr"], 5, true, move |e,vm,a|copy_indices(e,vm,a,-1));
     // From 6000.2 a LOD follows the submesh.
     on(vm, e, DATA, &["CopyIndicesIntoPtr"], 6, true, move |e, vm, a| {
-        if a[2].as_i32()? > 0 {
-            return Err(host("mesh index ranges of a LOD above zero"));
-        }
         let mut args = a.to_vec();
-        args.remove(2);
-        copy_indices(e, vm, &args)
+        let level = args.remove(2).as_i32()?;
+        copy_indices(e, vm, &args, level)
     });
     for arity in [2, 3] {
         on(vm, e, DATA, &["GetIndexCount"], arity, true, move |e, _, a| {
             let i = a[1].as_i32()?;
-            if a.len() == 3 && a[2].as_i32()? > 0 {
-                return Err(host("mesh index ranges of a LOD above zero"));
-            }
-            staged(e, &a[0], |s| Ok(Some(Value::I32(submesh(s, i)?.index_count))))
+            let level = if a.len()==3 { a[2].as_i32()? } else { -1 };
+            staged(e, &a[0], |s| Ok(Some(Value::I32(lod_data::selected(s, i, level)?.index_count))))
         });
     }
     on(vm, e, DATA, &["GetSubMesh_Injected"], 3, true, move |e, vm, a| {
@@ -463,6 +476,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             f @ (0 | 1) => f,
             f => return Err(host(format!("invalid IndexFormat {f}"))),
         };
+        s.lods = None;
         let indices = Block::zeroed(vm, count * index_width(s.index_format))?;
         let old = std::mem::replace(&mut s.indices, indices);
         store(e, &a[0], s)?;
@@ -473,6 +487,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let mut s = writable(e, &a[0])?;
         let count = usize::try_from(a[1].as_i32()?).ok().filter(|n| *n <= crate::MAX_OBJECTS).ok_or_else(|| managed("System.ArgumentException", "submesh count out of range"))?;
         s.submeshes.resize(count, Descriptor::default());
+        if let Some(table) = &mut s.lods { table.ranges.truncate(count); }
         store(e, &a[0], s)?;
         Ok(None)
     });

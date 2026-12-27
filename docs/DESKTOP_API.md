@@ -41,7 +41,11 @@ creates no window/audio device but capture still requires the renderer.
 In a headless input track, a `text` event delivers a committed string to
 the focused engine text field or the native adapter’s active text capture
 session. Focus the field on an earlier frame. The track supplies no OS IME
-composition events.
+composition events. The `down` and `pressed` arrays also accept `g`, `k`, `o`,
+`p`, `u`, `x`, `y`, `minus` and `plus`. These keys use the extended keyboard
+sample. A press lasts one frame. Leave a released frame between separate
+taps. A supplied `down` array replaces both sets of held keys.
+
 Without a subcommand the executable attempts to play the game beside itself.
 
 ### Games on an SMB share

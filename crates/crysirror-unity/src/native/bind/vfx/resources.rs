@@ -257,6 +257,7 @@ fn metadata(vm: &mut Runtime, e: &Shared) {
                     }
                 }
                 records(info, "m_ExposedExpressions")
+                    .map(super::mapping)
                     .map(|row| {
                         let name = row
                             .string("nameId")

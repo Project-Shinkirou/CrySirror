@@ -18,8 +18,8 @@
 //!   bottom row first. Hinting flags are ignored (outlines are unhinted).
 //! - Generation runs synchronously: `isProcessingDone` is true and
 //!   `generationProgress` 1; cancellation has nothing to stop.
-//! - OpenType records (2021.3) are in `font_engine/open_type.rs`. The game
-//!   has no operating system fonts, so family lookups find none.
+//! - OpenType records (2021.3) are in `font_engine/open_type.rs`. System
+//!   lookups use only the client's published outline catalogue.
 use super::extras::{get_field, put_fields};
 use super::on;
 use super::text::make_struct;
@@ -30,7 +30,9 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use crysirror_text::font_face::{FontFace, GlyphRaster, PackHeuristic, PairAdjustment, Rect, pack_rect};
 use std::sync::Arc;
 
+pub(crate) mod asset;
 mod open_type;
+pub(super) mod system;
 
 const OWNER: &str = "UnityEngine.TextCore.LowLevel.FontEngine";
 const DEFAULT_POINT_SIZE: u32 = 90;
@@ -346,7 +348,7 @@ fn set_pairs(e: &Engine, vm: &mut Runtime, pairs: Vec<(u16, u16, PairAdjustment)
     Ok(Some(Value::I32(SUCCESS)))
 }
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+pub(crate) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&super::mesh::ArrayCapsule>) {
     on(vm, e, OWNER, &["InitializeFontEngine_Internal"], 0, true, |_, _, _| Ok(Some(Value::I32(SUCCESS))));
     on(vm, e, OWNER, &["DestroyFontEngine_Internal"], 0, true, |e, _, _| {
         *state(e)? = FontEngineState::default();
@@ -361,8 +363,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     for (name, extra) in [("LoadFontFace_Internal", 0), ("LoadFontFace_With_Size_Internal", 1), ("LoadFontFace_With_Size_And_FaceIndex_Internal", 2)] {
         on(vm, e, OWNER, &[name], 1 + extra, true, move |e, vm, a| {
             let path = crate::native::text(vm, &a[0])?;
-            let Some(bytes) = file_bytes(e, &path)? else { return Ok(Some(Value::I32(INVALID_FILE_PATH))) };
             let (size, index) = size_and_index(a)?;
+            if system::is_path(&path) {
+                return Ok(Some(Value::I32(system::load_path(e, &path, size, index)?)));
+            }
+            let Some(bytes) = file_bytes(e, &path)? else { return Ok(Some(Value::I32(INVALID_FILE_PATH))) };
             Ok(Some(Value::I32(load(e, bytes, size, index)?)))
         });
     }
@@ -382,6 +387,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     open_type::install(vm, e);
+    asset::install(vm, e);
+    system::install_face_queries(vm, e, arrays);
     on(vm, e, OWNER, &["SetFaceSize_Internal"], 1, true, |e, _, a| {
         let size = a[0].as_i32()?;
         let mut s = state(e)?;
@@ -393,10 +400,23 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let m = f.metrics();
         let family = e.string(vm, &m.family)?.unwrap_or(Value::Null);
         let style = e.string(vm, &m.style)?.unwrap_or(Value::Null);
+        // Unity 6 exposes a Single here. Older TextCore players return Int32.
+        let Value::Struct(info) = crate::native::math::deref(vm, &a[0])? else {
+            return Err(host("expected FaceInfo output"));
+        };
+        let point_field = vm.instance_fields(&info.ty)?.into_iter().find(|field| {
+            vm.assembly(field.assembly).and_then(|asm| asm.field(field.token)).is_ok_and(|f| f.name == "m_PointSize")
+        }).ok_or_else(|| host("missing FaceInfo.m_PointSize"))?;
+        let point_type = vm.field_type(&point_field)?;
+        let point = match vm.type_name(&point_type)?.as_str() {
+            "System.Int32" => Value::I32(m.point_size as i32),
+            "System.Single" => Value::F32(m.point_size as f32),
+            _ => return Err(host("unsupported FaceInfo.m_PointSize type")),
+        };
         put_fields(vm, &a[0], &[
             ("m_FamilyName", family),
             ("m_StyleName", style),
-            ("m_PointSize", Value::I32(m.point_size as i32)),
+            ("m_PointSize", point),
             ("m_Scale", Value::F32(1.0)),
             ("m_LineHeight", Value::F32(m.line_height)),
             ("m_AscentLine", Value::F32(m.ascent)),
@@ -740,4 +760,41 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[2], Value::I32(values.len() as i32))?;
         Ok(Some(Value::I32(SUCCESS)))
     });
+}
+
+#[test]
+#[ignore = "requires installed UnityEngine TextCore modules and a local TrueType font"]
+fn original_font_face_names_and_metrics() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::{env,fs,path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in ["mscorlib", "netstandard", "UnityEngine.ScriptingModule","UnityEngine.CoreModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() {vm.load_assembly(&fs::read(file)?)?;}
+    }
+    let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.TextCoreFontEngineModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&version,[800,600],Some(24));
+    bind::install(&mut vm,&e);
+    let get = vm.find_method(asm, OWNER,"GetFaceInfo",0)?;
+    let font = fs::read(env::var("UNITY_TEST_FONT")?)?;
+    let mut previous = 0.;
+    for point in [18,36] {
+        assert_eq!(load(&e,font.clone(),Some(point),0)?,0);
+        let v = vm.invoke(get.clone(),&[])?.unwrap();
+        let field = |name| bind::extras::get_field(&vm,&v,name);
+        let name = field("m_FamilyName")?;
+        assert!(!vm.string_value(&name)?.is_empty());
+        let size = field("m_PointSize")?;
+        if version.starts_with("6000.") {
+            assert_eq!(size, Value::F32(point as f32));
+        } else {
+            assert!(matches!(size, Value::I32(v) if v==point) || matches!(size, Value::F32(v) if v==point as f32));
+        }
+        let Value::F32(height) = field("m_LineHeight")? else {panic!()};
+        assert!(height > previous);
+        previous = height;
+    }
+    Ok(())
 }

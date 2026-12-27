@@ -16,6 +16,9 @@ use std::{
 };
 
 mod events;
+mod geometry;
+pub use geometry::{measure_pose, point_bounds, point_in_quad};
+mod outline;
 pub use events::MotionEvent;
 
 const MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -60,7 +63,40 @@ impl MotionModel {
         ensure!(plain.len() <= MAX_BYTES, "normalized motion exceeds limit");
         let mut budget = 2_000_000usize;
         check_tree(&psb.root, 0, &mut budget)?;
-        let events=Arc::new(events::Events::index(&psb.root)?);
+        // Motion texture and mesh references share a flat index space.
+        // Rebase v4 extra references before indexing or compacting either pool.
+        fn rebase(v: &mut PsbValue, base: u32, count: usize) -> Result<()> {
+            match v {
+                PsbValue::ExtraResource(n) => {
+                    ensure!((*n as usize) < count, "invalid motion extra resource");
+                    *v = PsbValue::Resource(
+                        base.checked_add(*n).context("motion resource overflow")?,
+                    );
+                }
+                PsbValue::Resource(n) => ensure!(*n < base, "invalid motion resource"),
+                PsbValue::List(items) => {
+                    for child in items {
+                        rebase(child, base, count)?;
+                    }
+                }
+                PsbValue::Object(items) => {
+                    for (_, child) in items {
+                        rebase(child, base, count)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        if psb.version >= 4 {
+            rebase(
+                &mut psb.root,
+                psb.resources.len().try_into()?,
+                psb.extra_resources.len(),
+            )?;
+            psb.resources.append(&mut psb.extra_resources);
+        }
+        let events = Arc::new(events::Events::index(&psb.root)?);
         let (textures, consumed) = texture_resources(&psb, &plain)?;
         let plain = retain_resources(&mut psb, plain, &consumed)?;
         normalize(&mut psb.root)?;
@@ -159,6 +195,53 @@ impl MotionModel {
         opacity: f32,
         previous: Option<&EmoteStaticScene>,
     ) -> Result<(PuppetFrame, EmoteStaticScene)> {
+        self.step_colored(
+            object,
+            animation,
+            tick,
+            variables,
+            affine,
+            size,
+            opacity,
+            previous,
+            [128; 3],
+            &BTreeMap::new(),
+            None,
+        )
+    }
+    /// Resolve a read-only layer query before the first published step.
+    /// Does not build a puppet frame or advance any live controller.
+    pub fn pose(
+        &self,
+        object: &str,
+        animation: &str,
+        tick: f64,
+        variables: &BTreeMap<String, f32>,
+        edits: &BTreeMap<String, eluna::emote::EmoteLayerEdit>,
+        previous: Option<&EmoteStaticScene>,
+    ) -> Result<EmoteStaticScene> {
+        ensure!((tick as f32).is_finite() && tick >= 0., "invalid motion pose time");
+        let mut schema = self.schema.clone();
+        schema.base_object = object.to_owned();
+        Ok(schema.build_edited_pose(
+            &self.psb, &self.bytes, animation, tick as f32, variables, edits, previous,
+        )?)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn step_colored(
+        &self,
+        object: &str,
+        animation: &str,
+        tick: f64,
+        variables: &BTreeMap<String, f32>,
+        affine: [f32; 6],
+        size: [f32; 2],
+        opacity: f32,
+        previous: Option<&EmoteStaticScene>,
+        rgb: [u8; 3],
+        edits: &BTreeMap<String, eluna::emote::EmoteLayerEdit>,
+        history: Option<&MotionHistory>,
+    ) -> Result<(PuppetFrame, EmoteStaticScene)> {
         self.timing(object, animation)?;
         ensure!(
             tick.is_finite()
@@ -168,25 +251,7 @@ impl MotionModel {
                 && opacity.is_finite(),
             "invalid motion sample"
         );
-        let mut schema = self.schema.clone();
-        schema.base_object = object.to_owned();
-        let scene = match previous {
-            Some(previous) => schema.build_motion_scene_at_with_resources_variables_and_previous_scene(
-                &self.psb,
-                &self.bytes,
-                animation,
-                tick as f32,
-                variables,
-                previous,
-            )?,
-            None => schema.build_motion_scene_at_with_resources_and_variables(
-                &self.psb,
-                &self.bytes,
-                animation,
-                tick as f32,
-                variables,
-            )?,
-        };
+        let scene = self.pose(object,animation,tick,variables,edits,previous)?;
         ensure!(
             scene.sprites.len() <= MAX_PARTS,
             "motion part limit exceeded"
@@ -203,6 +268,8 @@ impl MotionModel {
             .map(|s| (s.draw_frame_info.native_draw_key.as_slice(), &s.draw_frame_info))
             .collect();
         let mut parts = Vec::new();
+        let mut uses_history = false;
+        let mut vertices_left = MAX_VERTICES;
         let mut masks = Vec::new();
         let mut keys = HashMap::new();
         if std::env::var_os("CRYSIRROR_MOTION_TRACE_PARTS").is_some() {
@@ -215,18 +282,108 @@ impl MotionModel {
             }
         }
         for sprite in scene.sprites.iter().filter(|s| s.visible && s.opacity > 0.) {
-            ensure!(
-                !sprite.feedback_history,
-                "motion framebuffer feedback is unsupported"
-            );
-            ensure!(
-                matches!(sprite.blend_mode & 0xFF0F, 0..=5),
-                "unsupported motion blend {}",
-                sprite.blend_mode
-            );
-            let slot = *slots
-                .get(&sprite.texture_resource_index)
-                .context("motion texture missing")?;
+            if sprite.feedback_history && history.is_none() {
+                // Stateless callers that supply only a pose can still seed a trail.
+                let Some(old) = previous.filter(|old| old.base_object == scene.base_object) else {
+                    continue;
+                };
+                let old_infos = old
+                    .layer_states
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.draw_frame_info.native_draw_key.as_slice(),
+                            &s.draw_frame_info,
+                        )
+                    })
+                    .collect();
+                let prefix = parts.len() as u64;
+                let tag = |key: &[u64]| [vec![u64::MAX, prefix], key.to_vec()].concat();
+                let tint = sprite
+                    .corner_colors
+                    .map(|v| super::corner_color(v, sprite.blend_mode, sprite.opacity));
+                let [a, b, c, d, tx, ty] = sprite.world_transform;
+                let rect = [sprite.left(), sprite.top(), sprite.right(), sprite.bottom()];
+                for prior in old
+                    .sprites
+                    .iter()
+                    .filter(|s| s.visible && !s.feedback_history && s.opacity > 0.)
+                {
+                    let Some(&slot) = slots.get(&prior.texture_resource_index) else {
+                        continue;
+                    };
+                    ensure!(parts.len() < MAX_PARTS, "motion feedback part limit");
+                    if let Some(mesh) = prior.mesh {
+                        ensure!(
+                            (u64::from(mesh.division_x) + 1) * (u64::from(mesh.division_y) + 1)
+                                <= MAX_VERTICES as u64,
+                            "feedback mesh limit"
+                        );
+                    }
+                    let mut part = super::sprite_part(prior, slot)?;
+                    part.visible = prior.blend_mode & 15 != 6
+                        && !matches!(
+                            prior.draw_frame_info.pass,
+                            EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
+                        );
+                    part.id = format!("feedback/{prefix}/{}", part.id);
+                    if let Some(clip) = prior.draw_frame_info.clip_rect {
+                        crysirror_puppet::clip_part_rect(&mut part, clip)?;
+                    }
+                    crysirror_puppet::clip_part_rect(&mut part, rect)?;
+                    for (xy, color) in part.positions.iter_mut().zip(&mut part.colors) {
+                        let u = (xy[0] - rect[0]) / sprite.width;
+                        let v = (xy[1] - rect[1]) / sprite.height;
+                        let x = if sprite.scale_x < 0. {
+                            rect[2] - u * sprite.width
+                        } else {
+                            xy[0]
+                        };
+                        let y = if sprite.scale_y < 0. {
+                            rect[3] - v * sprite.height
+                        } else {
+                            xy[1]
+                        };
+                        *xy = [a * x + c * y + tx, b * x + d * y + ty];
+                        if part.visible {
+                            let gain = super::bilerp(&tint, u, v);
+                            for ch in 0..3 {
+                                color[ch] = (color[ch] * gain[ch]).min(2.);
+                            }
+                            color[3] *= gain[3] * opacity.clamp(0., 1.);
+                        }
+                    }
+                    if let Some(clip) = sprite.draw_frame_info.clip_rect {
+                        crysirror_puppet::clip_part_rect(&mut part, clip)?;
+                    }
+                    if sprite.blend_mode & 0xff0f != 0 {
+                        part.blend = super::frame_blend(sprite.blend_mode, sprite.blend_parameter)?;
+                    }
+                    let (mut groups, empty) = super::stencil_groups(old, &old_infos, prior);
+                    for (_, keys) in &mut groups {
+                        for key in keys {
+                            *key = tag(key);
+                        }
+                    }
+                    let (parent, hidden) = super::stencil_groups(&scene, &infos, sprite);
+                    groups.extend(parent);
+                    masks.push((groups, empty || hidden));
+                    keys.insert(tag(&prior.draw_frame_info.native_draw_key), parts.len());
+                    vertices_left = vertices_left
+                        .checked_sub(part.positions.len())
+                        .context("motion feedback vertex limit")?;
+                    parts.push(part);
+                }
+                continue;
+            }
+            let slot = if sprite.feedback_history {
+                uses_history = true;
+                self.textures.len() as u32
+            } else {
+                *slots
+                    .get(&sprite.texture_resource_index)
+                    .context("motion texture missing")?
+            };
             if let Some(mesh) = sprite.mesh {
                 ensure!(
                     (u64::from(mesh.division_x) + 1) * (u64::from(mesh.division_y) + 1)
@@ -238,13 +395,19 @@ impl MotionModel {
             masks.push((groups,empty_inside));
             keys.insert(sprite.draw_frame_info.native_draw_key.clone(), parts.len());
             let mut part = super::sprite_part(sprite, slot)?;
+            if sprite.feedback_history {
+                history
+                    .context("missing motion history")?
+                    .project(sprite, &mut part)?;
+            }
             if let Some(rect) = sprite.draw_frame_info.clip_rect {
                 crysirror_puppet::clip_part_rect(&mut part, rect)?;
             }
-            part.visible = !matches!(
-                sprite.draw_frame_info.pass,
-                EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
-            );
+            part.visible = sprite.blend_mode & 15 != 6
+                && !matches!(
+                    sprite.draw_frame_info.pass,
+                    EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
+                );
             if std::env::var_os("CRYSIRROR_MOTION_TRACE_PARTS").is_some() {
                 let xs = part.positions.iter().map(|p| p[0]);
                 let ys = part.positions.iter().map(|p| p[1]);
@@ -255,11 +418,18 @@ impl MotionModel {
                     xs.fold(f32::NEG_INFINITY, f32::max), ys.fold(f32::NEG_INFINITY, f32::max),
                 );
             }
+            if part.visible && rgb != [128; 3] && matches!(sprite.blend_mode, 0x10 | 0x118) {
+                super::modulate_player_rgb(&mut part.colors, rgb);
+            }
             for color in &mut part.colors {
                 color[3] *= opacity.clamp(0., 1.);
             }
+            vertices_left = vertices_left
+                .checked_sub(part.positions.len())
+                .context("motion vertex limit")?;
             parts.push(part);
         }
+        ensure!(parts.len()<=MAX_PARTS,"motion total part limit exceeded");
         let empty=masks.iter().any(|(_,zero)|*zero).then(||super::append_empty_stencil(&mut parts));
         let mut stacks=Vec::with_capacity(parts.len());
         for (i,(groups,zero)) in masks.into_iter().enumerate(){
@@ -291,6 +461,7 @@ impl MotionModel {
                 .textures
                 .iter()
                 .map(|t| format!("motion-texture-{}", t.resource))
+                .chain(uses_history.then(|| "motion-feedback".to_owned()))
                 .collect(),
         };
         Ok((frame.into_canvas(size, affine)?.with_mask_stacks(stacks)?, scene))
@@ -584,8 +755,9 @@ fn texture_resources(psb: &PsbFile, plain: &[u8]) -> Result<(Vec<MotionTexture>,
             // Vec-to-Arc copy of a texture that can reach 64 MiB).
             let mut rgba: Arc<[u8]> = std::iter::repeat_n(0u8, width as usize * height as usize * 4).collect();
             let out = Arc::get_mut(&mut rgba).context("motion texture buffer is shared")?;
-            decode_pixels_into(raw, palette, width, height, icon.field_str("compress"), out)?;
-            if bgra && palette.is_none() {
+            let codec = icon.field_str("compress");
+            decode_pixels_into(raw, palette, width, height, codec, out)?;
+            if bgra && palette.is_none() && !encoded_texture(codec) {
                 for p in out.chunks_exact_mut(4) {
                     p.swap(0, 2);
                 }
@@ -610,6 +782,13 @@ fn texture_resources(psb: &PsbFile, plain: &[u8]) -> Result<(Vec<MotionTexture>,
         }
     }
     Ok((textures.into_values().collect(), consumed))
+}
+fn encoded_texture(codec: Option<&str>) -> bool {
+    codec.is_some_and(|c| {
+        ["png", "jpg", "jpeg", "webp", "bmp"]
+            .iter()
+            .any(|v| c.eq_ignore_ascii_case(v))
+    })
 }
 /// Bounded RL decoder; malformed runs cannot allocate beyond declared image size.
 pub fn decode_pixels(
@@ -656,12 +835,34 @@ pub fn decode_pixels_into(
     } else {
         out
     };
-    match compression {
+    match compression.filter(|v| !v.eq_ignore_ascii_case("raw") && !v.eq_ignore_ascii_case("none"))
+    {
+        Some(codec) if encoded_texture(Some(codec)) => {
+            ensure!(
+                palette.is_none()
+                    && crysirror_image::encoded_dimensions_hint(raw) == Some([width, height]),
+                "motion encoded texture dimensions"
+            );
+            let surface = crysirror_image::decode_standard(raw)?;
+            ensure!(
+                [surface.width, surface.height] == [width, height]
+                    && surface.rgba.len() == expected,
+                "motion decoded texture dimensions"
+            );
+            data.copy_from_slice(&surface.rgba);
+        }
+        Some(codec)
+            if ["zlib", "deflate", "lz4"]
+                .iter()
+                .any(|c| codec.eq_ignore_ascii_case(c)) =>
+        {
+            eluna::psb::expand_texture(codec, raw, data)?;
+        }
         None | Some("") => {
             ensure!(raw.len() == expected, "motion raw texture size mismatch");
             data.copy_from_slice(raw)
         }
-        Some("RL") => {
+        Some(codec) if codec.eq_ignore_ascii_case("RL") => {
             let mut cursor = 0;
             let mut at = 0;
             while cursor < raw.len() {
@@ -695,8 +896,9 @@ pub fn decode_pixels_into(
     }
     if let Some(palette) = palette {
         ensure!(
-            palette.len() >= 1024,
-            "motion palette is shorter than 256 ARGB entries"
+            palette.len().is_multiple_of(4)
+                && indices.iter().all(|n| usize::from(*n) < palette.len() / 4),
+            "motion pixel references an absent palette entry"
         );
         for (index, rgba) in indices.iter().zip(out.chunks_exact_mut(4)) {
             let p = &palette[*index as usize * 4..*index as usize * 4 + 4];
@@ -795,6 +997,7 @@ pub struct MotionWorkers(crysirror_tasks::TaskPool);
 pub type MotionJob<T> = crysirror_tasks::Task<T>;
 #[derive(Clone)]
 pub struct MotionSample {
+    pub edits: BTreeMap<String, eluna::emote::EmoteLayerEdit>,
     pub model: Arc<MotionModel>,
     pub object: String,
     pub animation: String,
@@ -803,16 +1006,54 @@ pub struct MotionSample {
     pub affine: [f32; 6],
     pub size: [f32; 2],
     pub opacity: f32,
-    /// The player's previous step (same model, object and animation).
+    pub rgb: [u8; 3],
+    /// Optional canvas-space silhouette radius and RGB.
+    pub outline: Option<(f32, [u8; 3])>,
+    /// Previous step or a sanitized cross-model join seed.
     pub previous: Option<Arc<EmoteStaticScene>>,
     /// Native alpha mask mode: clipping meshes apply their continuous alpha
     /// coverage. The stencil mode cuts coverage at 0.5.
     pub coverage_masks: bool,
 }
+/// One target's completed colour buffer, shared without retaining ancestors.
+#[derive(Clone)]
+pub struct MotionHistory {
+    pub texture: crysirror_puppet::cpu_snapshot::SnapshotTexture,
+    affine: [f32; 6],
+}
+impl MotionHistory {
+    fn project(
+        &self,
+        sprite: &eluna::EmoteStaticSprite,
+        part: &mut crysirror_puppet::FramePart,
+    ) -> Result<()> {
+        // Clip in the old canvas. Carry the destination vertices as temporary
+        // interpolants, so rotation, reflection and partial bounds work without
+        // an inverse matrix (the previous pose may even have zero scale).
+        let [a, b, c, d, x, y] = self.affine;
+        let [w, h] = self.texture.size.map(|n| n as f32);
+        for (point, uv) in part.positions.iter_mut().zip(&mut part.uvs) {
+            let u = sprite.left() + uv[0] * sprite.width;
+            let v = sprite.top() + uv[1] * sprite.height;
+            *uv = *point;
+            *point = [a * u + c * v + x, b * u + d * v + y];
+        }
+        crysirror_puppet::clip_part_rect(part, [0., 0., w, h])?;
+        for (point, uv) in part.positions.iter_mut().zip(&mut part.uvs) {
+            std::mem::swap(point, uv);
+            uv[0] /= w;
+            uv[1] /= h;
+        }
+        part.id.insert_str(0, "feedback/");
+        Ok(())
+    }
+}
+
 /// A sampled frame and the step state that continues it.
 pub struct MotionStep {
     pub frame: PuppetFrame,
     pub scene: Arc<EmoteStaticScene>,
+    pub history: Option<MotionHistory>,
 }
 impl MotionWorkers {
     pub fn new() -> Result<Self> {
@@ -827,24 +1068,96 @@ impl MotionWorkers {
         })
     }
     pub fn sample(&self, sample: MotionSample) -> Result<MotionJob<MotionStep>> {
-        self.0.spawn(move |cancel| {
-            cancel.check()?;
-            let (frame, scene) = sample.model.step(
-                &sample.object,
-                &sample.animation,
-                sample.tick,
-                &sample.variables,
-                sample.affine,
-                sample.size,
-                sample.opacity,
-                sample.previous.as_deref(),
-            )?;
-            let mut frame = frame;
-            if frame.layers.is_empty(){frame.coverage_masks=sample.coverage_masks;}
-            else{let textures=frame.textures.clone();frame.bind_layers(&textures,sample.coverage_masks);}
-            frame.validate()?;
-            cancel.check()?;
-            Ok(MotionStep { frame, scene: Arc::new(scene) })
+        self.sample_with_history(sample, None)
+    }
+    /// Use the last completed capture for this playback and target only.
+    pub fn sample_with_history(
+        &self,
+        sample: MotionSample,
+        history: Option<MotionHistory>,
+    ) -> Result<MotionJob<MotionStep>> {
+        self.0
+            .spawn(move |cancel| Self::evaluate(sample, history, false, &|| cancel.check()))
+    }
+    /// Produce a CPU-readable canvas for a synchronous script capture. No
+    /// renderer resources or window handles cross the worker boundary.
+    pub fn capture(
+        &self,
+        sample: MotionSample,
+        history: Option<MotionHistory>,
+    ) -> Result<MotionHistory> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let step = self
+            .0
+            .spawn(move |cancel| Self::evaluate(sample, history, true, &|| cancel.check()))?
+            .wait()?;
+        #[cfg(target_arch = "wasm32")]
+        let step = Self::evaluate(sample, history, true, &|| Ok(()))?;
+        step.history.context("missing motion canvas")
+    }
+    fn evaluate(
+        sample: MotionSample,
+        history: Option<MotionHistory>,
+        capture: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<MotionStep> {
+        check()?;
+        let (frame, scene) = sample.model.step_colored(
+            &sample.object,
+            &sample.animation,
+            sample.tick,
+            &sample.variables,
+            sample.affine,
+            sample.size,
+            sample.opacity,
+            sample.previous.as_deref(),
+            sample.rgb,
+            &sample.edits,
+            history.as_ref(),
+        )?;
+        let mut frame = frame;
+        if frame.layers.is_empty() {
+            frame.coverage_masks = sample.coverage_masks;
+        } else {
+            let textures = frame.textures.clone();
+            frame.bind_layers(&textures, sample.coverage_masks);
+        }
+        frame.validate()?;
+        if let Some((radius, rgb)) = sample.outline {
+            outline::apply(&mut frame, radius, rgb)?;
+        }
+        check()?;
+        let history = if capture || scene.sprites.iter().any(|s| s.feedback_history) {
+            use crysirror_puppet::cpu_snapshot::{MeshSnapshot, SnapshotTexture};
+            let mut textures: Vec<_> = sample
+                .model
+                .textures()
+                .iter()
+                .map(|t| SnapshotTexture {
+                    size: [t.width, t.height],
+                    rgba: t.rgba.clone(),
+                })
+                .collect();
+            if frame.textures.len() > textures.len() {
+                textures.push(history.context("missing previous motion capture")?.texture);
+            }
+            let size = sample.size.map(|v| v.ceil() as u32);
+            let image = MeshSnapshot::new(frame.clone(), textures)?.render(size, check)?;
+            Some(MotionHistory {
+                texture: SnapshotTexture {
+                    size,
+                    rgba: image.rgba.into(),
+                },
+                affine: sample.affine,
+            })
+        } else {
+            None
+        };
+        check()?;
+        Ok(MotionStep {
+            frame,
+            scene: Arc::new(scene),
+            history,
         })
     }
 }
@@ -955,4 +1268,82 @@ impl MotionControl {
         self.player.replace_scene(scene.clone());
         self.player.evaluate_physics_for_current_scene(ticks);
     }
+}
+
+/// AARRGGBB player modulation. Retargeting starts from the current sample.
+#[derive(Clone, Copy)]
+pub struct MotionColor {
+    from: [f32; 4],
+    target: [u8; 4],
+    elapsed: f32,
+    duration: f32,
+    easing: f32,
+}
+impl Default for MotionColor {
+    fn default() -> Self {
+        Self { from: [255., 128., 128., 128.], target: [255, 128, 128, 128], elapsed: 0., duration: 0., easing: 0. }
+    }
+}
+impl MotionColor {
+    pub fn set(&mut self, argb: u32, ticks: f32, easing: f32) {
+        self.from = self.channels();
+        self.target = argb.to_be_bytes();
+        self.elapsed = 0.;
+        self.duration = ticks.max(0.);
+        self.easing = easing;
+    }
+    pub fn progress(&mut self, ticks: f32) {
+        self.elapsed = (self.elapsed + ticks).min(self.duration);
+    }
+    fn channels(&self) -> [f32; 4] {
+        if self.elapsed >= self.duration {
+            return self.target.map(f32::from);
+        }
+        let t = eluna::runtime::preview_easing(self.elapsed / self.duration, self.easing);
+        std::array::from_fn(|i| self.from[i] + (f32::from(self.target[i]) - self.from[i]) * t)
+    }
+    pub fn argb(&self) -> u32 {
+        u32::from_be_bytes(self.channels().map(|v| v.round() as u8))
+    }
+}
+
+#[test]
+fn color_retargets_at_the_sampled_channels() {
+    let mut c = MotionColor::default();
+    c.set(0x7f0080ff, 10., 0.);
+    c.progress(5.);
+    assert_eq!(c.argb(), 0xbf4080c0);
+    c.set(0xff808080, 2., 1.);
+    assert_eq!(c.argb(), 0xbf4080c0);
+    c.progress(2.);
+    assert_eq!(c.argb(), 0xff808080);
+}
+
+/// One numeric motion channel. Retargeting samples the running curve first.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MotionChannel {
+    start:f32, end:f32, elapsed:f32, duration:f32, ease:f32,
+}
+impl MotionChannel {
+    pub fn constant(value:f32)->Self{Self{start:value,end:value,..Default::default()}}
+    pub fn set(&mut self,value:f32,ticks:f32,ease:f32){
+        *self=Self{start:self.value(),end:value,elapsed:0.,duration:ticks.max(0.),ease};
+    }
+    pub fn progress(&mut self,ticks:f32){self.elapsed=(self.elapsed+ticks).min(self.duration);}
+    pub fn active(&self)->bool{self.elapsed<self.duration}
+    pub fn value(&self)->f32{
+        if !self.active(){return self.end}
+        let t=eluna::runtime::preview_easing(self.elapsed/self.duration,self.ease);
+        self.start+(self.end-self.start)*t
+    }
+}
+
+/// Local pose followed by the caller's canvas mapping, with a final camera offset.
+pub fn motion_affine(canvas:[f32;6], position:[f32;2], scale:[f32;2], radians:f32, shear:f32, camera:[f32;2])->[f32;6]{
+    let [a,b,c,d,x,y]=canvas;
+    let (sin,cos)=radians.sin_cos();
+    let u=a*cos+c*sin;
+    let v=b*cos+d*sin;
+    [u*scale[0],v*scale[0],(u*shear-a*sin+c*cos)*scale[1],(v*shear-b*sin+d*cos)*scale[1],
+     x+a*position[0]+c*position[1]+camera[0],y+b*position[0]+d*position[1]+camera[1]]
 }

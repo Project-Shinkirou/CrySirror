@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, path::PathBuf, sync::Arc};
+use crysirror_core::{path::{Mount, VfsPath}, service::ClientStorage};
 #[derive(Clone)]
 pub struct Scope {
     pub resource_root: PathBuf,
     pub chinese_resources: bool,
     pub user_root: PathBuf,
+    pub save_storage: Option<Arc<dyn ClientStorage>>,
+    /// A language-specific installation has no unsuffixed root pair.
+    pub localized: Option<(PathBuf, PathBuf)>,
     pub font: Option<PathBuf>,
     pub font_face_index: u32,
     pub material: crate::native_assets::key_toml::KeyTomlConfig,
@@ -18,6 +22,35 @@ pub fn install(scope: Scope) {
 }
 pub(crate) fn chinese_resources() -> bool {
     SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.chinese_resources))
+}
+pub(crate) fn localized_pair(root: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    SCOPE.with(|s| {
+        let scope = s.borrow();
+        let scope = scope.as_ref().filter(|s| s.resource_root == root)?;
+        scope.localized.clone()
+    })
+}
+/// The session worker owns the capability. Release the scope borrow before
+/// calling storage, and never fall back to a path after a provider error.
+pub(crate) fn save_target(path: &std::path::Path) -> anyhow::Result<Option<(Arc<dyn ClientStorage>, VfsPath)>> {
+    SCOPE.with(|s| {
+        let scope = s.borrow();
+        let Some(scope) = scope.as_ref() else { return Ok(None) };
+        let Some(storage) = &scope.save_storage else { return Ok(None) };
+        let relative = path.strip_prefix(&scope.user_root)
+            .map_err(|_| anyhow::anyhow!("Siglus save outside client root"))?;
+        anyhow::ensure!(
+            relative.components().count() == 1 || relative.starts_with("captures"),
+            "invalid Siglus save directory"
+        );
+        let name = relative.to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid Siglus save name"))?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        Ok(Some((storage.clone(), VfsPath::new(Mount::Save, &name)?)))
+    })
+}
+pub(crate) fn installed() -> bool {
+    SCOPE.with(|s| s.borrow().is_some())
 }
 pub fn user_root() -> Option<PathBuf> {
     SCOPE.with(|s| s.borrow().as_ref().map(|s| s.user_root.clone()))
@@ -51,24 +84,40 @@ pub fn font_face_index() -> u32 {
     SCOPE.with(|s| s.borrow().as_ref().map_or(0, |s| s.font_face_index))
 }
 
-#[cfg(test)]
-pub(crate) fn with_system_font<T>(font: &'static [u8], run: impl FnOnce() -> T) -> T {
+/// Carry the read root and resource language across the worker boundary. No client
+/// storage handle, save directory, external font or script material is shared.
+pub(crate) fn asset_scope() -> Option<Scope> {
+    SCOPE.with(|s| s.borrow().as_ref().map(|s| resource_scope(s.resource_root.clone(), s.chinese_resources)))
+}
+
+fn resource_scope(root: PathBuf, chinese_resources: bool) -> Scope {
+    Scope {
+        chinese_resources,
+        resource_root: root.clone(),
+        user_root: root,
+        save_storage: None,
+        localized: None,
+        font: None,
+        font_face_index: 0,
+        material: Default::default(),
+        system_font: None,
+    }
+}
+
+pub(crate) fn with_scope<T>(scope: Option<Scope>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Scope>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SCOPE.with(|scope| scope.replace(self.0.take()));
         }
     }
-    let root = std::env::temp_dir().canonicalize().unwrap();
-    let _restore = Restore(SCOPE.with(|scope| {
-        scope.replace(Some(Scope {
-            resource_root: root.clone(),
-            user_root: root,
-            font: None,
-            font_face_index: 0,
-            material: Default::default(),
-            system_font: Some(font),
-        }))
-    }));
+    let _restore = Restore(SCOPE.with(|s| s.replace(scope)));
     run()
+}
+
+#[cfg(test)]
+pub(crate) fn with_system_font<T>(font: &'static [u8], run: impl FnOnce() -> T) -> T {
+    let mut scope = resource_scope(std::env::temp_dir().canonicalize().unwrap(), false);
+    scope.system_font = Some(font);
+    with_scope(Some(scope), run)
 }

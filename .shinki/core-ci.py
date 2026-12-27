@@ -188,7 +188,8 @@ def main() -> None:
         # Keep both the desktop tests and cdylib build within the hosted
         # deadline, reserving time for CoreKit's target/license closure.
         desktop_pc = target in {"x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"}
-        if desktop_pc or target == "x86_64-apple-darwin":
+        # Avoid single-unit LLVM memory spikes on Unity mobile builds.
+        if desktop_pc or target.endswith(("-apple-darwin", "-apple-ios")) or target in ANDROID or target in OHOS:
             os.environ["CARGO_PROFILE_RELEASE_LTO"] = "off"
             os.environ["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
         if desktop_pc:

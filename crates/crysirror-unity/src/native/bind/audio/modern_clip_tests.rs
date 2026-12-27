@@ -50,6 +50,25 @@ fn original_audio_clip_creation_and_sample_round_trip() -> Result<()> {
         .context("original AudioClip.Create result")?;
     let id = e.world()?.id(&wrapper)?;
     assert_eq!(e.world()?.obj(id)?.name, "Resident test");
+    if let Ok(valid) = vm.find_method(asm, CLIP, "IsValidAmbisonicChannelCount", 1) {
+        for n in (-1..=25).chain([i32::MIN, i32::MAX]) {
+            let accepted = vm.invoke(valid.clone(), &[Value::I32(n)])?;
+            assert_eq!(accepted, Some(Value::I32(i32::from(matches!(n, 4 | 9 | 16)))), "channels {n}");
+        }
+    }
+    if let Ok(legacy) = vm.find_method(asm, CLIP, "IsLegacyFormat", 0) {
+        assert_eq!(vm.invoke(legacy.clone(), std::slice::from_ref(&wrapper))?, Some(Value::I32(1)));
+        let persistent = vm.new_object(&clip_type)?;
+        let mut w = e.world()?;
+        let imported = w.allocate_id(false);
+        w.insert(&mut vm, imported, persistent, CLASS_AUDIO_CLIP, clip_type.clone(), "Imported".into(),
+            world::Kind::Asset(world::Asset {
+                source: Some(crate::native::assets::Source { file: 0, path_id: 7 }),
+                fields: None,
+            }))?;
+        drop(w);
+        assert_eq!(vm.invoke(legacy, &[Value::Object(persistent)])?, Some(Value::I32(0)));
+    }
     for (property, expected) in [
         ("get_samples", Value::I32(3)),
         ("get_channels", Value::I32(2)),

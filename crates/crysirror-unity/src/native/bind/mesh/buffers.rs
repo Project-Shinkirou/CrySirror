@@ -10,6 +10,8 @@
 //! Optimize* keep the data order, which is a valid result of those calls.
 use super::*;
 mod plugin;
+pub(crate) mod device;
+pub(crate) mod weights;
 mod staged;
 pub(crate) use staged::Staged;
 pub(crate) use plugin::release_stale_views;
@@ -142,6 +144,7 @@ pub(super) fn allocate_index_buffer(
     indices.resize(count, 0);
     update(e, id, |m| {
         m.index_format = format;
+        m.lods = None;
         m.index_starts.clear();
         m.submeshes.clear();
         m.submeshes.push(SubMesh::default());
@@ -151,6 +154,21 @@ pub(super) fn allocate_index_buffer(
     b.indices = indices;
     b.explicit_index = true;
     b.descriptors.clear();
+    Ok(())
+}
+
+/// Narrowing a multi-level Mesh changes the visible descriptor, not
+/// the backing allocation, vertex bounds, topology or base vertex.
+pub(super) fn collapse_descriptors(e: &Engine, id: i32) -> R<()> {
+    let data = mesh(e, id)?;
+    if let Some(b) = e.gfx()?.mesh_buffers.get_mut(&id) {
+        for (&idx, d) in &mut b.descriptors {
+            if let Some(sub) = data.submeshes.get(idx as usize) {
+                d.index_start = data.index_start(idx as usize) as i32;
+                d.index_count = sub.indices.len() as i32;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -242,6 +260,8 @@ pub(super) fn set_layout(e: &Engine, id: i32, count: usize, attrs: Vec<Attr>) ->
         }
         if has(12) || has(13) {
             let skin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
+            skin.weight_layout = None;
+            skin.packed_weights = Default::default();
             skin.weights.resize(count, [0.0; 4]);
             skin.joints.resize(count, [0; 4]);
         }
@@ -366,6 +386,8 @@ fn decode_stream(m: &mut MeshData, layout: &[Attr], stream: i32, bytes: &[u8], f
                 4..=11 => { let set = &mut m.uv[(a.attr - 4) as usize]; set.resize(n, Vec4::ZERO); set[i] = Vec4::new(get(0, 0.0), get(1, 0.0), get(2, 0.0), get(3, 0.0)) }
                 12 | 13 => {
                     let skin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
+                    skin.weight_layout = None;
+                    skin.packed_weights = Default::default();
                     skin.weights.resize(n, [0.0; 4]);
                     skin.joints.resize(n, [0; 4]);
                     for k in 0..(a.dim as usize).min(4) {
@@ -802,6 +824,8 @@ pub(super) fn write_channel(e: &Engine, id: i32, [attr, format, dim]: [i32; 3], 
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     staged::install(vm, e);
+    device::install(vm, e);
+    weights::install(vm, e);
     const M: &str = "UnityEngine.Mesh";
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
     on(vm, e, M, &["FromInstanceID"], 1, true, |e, _, a| {
@@ -1084,6 +1108,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         update(e, id, |m| {
             let skin: &mut MeshSkin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
             skin.joints = joints;
+            skin.weight_layout = None;
+            skin.packed_weights = Default::default();
             skin.weights = w4;
         })?;
         Ok(None)

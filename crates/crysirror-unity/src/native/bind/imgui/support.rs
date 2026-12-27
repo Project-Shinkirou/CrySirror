@@ -11,8 +11,6 @@ use glam::{Mat4, Vec2, Vec3};
 
 #[derive(Default)]
 pub(crate) struct Services {
-    windows: std::collections::HashMap<i32, [f32; 4]>,
-    moved: std::collections::HashMap<i32, [f32; 4]>,
     next_name: String,
     focused: String,
     tooltip: String,
@@ -35,19 +33,47 @@ fn string_arg(vm: &Runtime, v: &Value) -> R<String> {
 fn do_window(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     let id = a[0].as_i32()?;
     let client = e.layouts.rect(vm, &a[2])?;
-    let rect = services()?.moved.remove(&id).unwrap_or(client);
-    services()?.windows.insert(id, rect);
+    let rect = {
+        let mut g = gui(e)?;
+        let rect = g.moved_windows.remove(&id).unwrap_or(client);
+        g.windows.insert(id, rect);
+        rect
+    };
     if let Value::Object(style) = &a[5] {
         let p = super::ptr(vm, &Value::Object(*style))?;
         draw::window_frame(e, vm, p, &a[4], rect)?;
     }
-    if let Value::Object(f) = &a[3] {
-        gui(e)?.clips.push(rect);
-        let result = super::state::invoke(e, vm, &Value::Object(*f), Value::I32(id));
-        gui(e)?.pop_clip();
-        result?;
-    }
-    e.layouts.put_rect(vm, &a[a.len() - 1], rect)?;
+    // The player's managed helper selects an ID-specific layout list, enters
+    // the supplied skin, runs the delegate and sizes the window on Layout.
+    // The 6000.4+ injected EntityId is byref here but passed by value there.
+    let ty = e.managed_type(vm, "UnityEngine.GUI")?;
+    let callback = vm.find_method(ty.assembly, "UnityEngine.GUI", "CallWindowDelegate", 8);
+    let owner = crate::native::math::deref(vm, &a[1])?;
+    let force = if a.len() == 9 { a[7].as_i32()? } else { 1 };
+    let depth = {
+        let mut g = gui(e)?;
+        let depth = g.clips.len();
+        g.clips.push(rect);
+        depth
+    };
+    let result = match callback {
+        Ok(method) => vm.invoke(method, &[
+            a[3].clone(), Value::I32(id), owner, a[6].clone(), Value::I32(force),
+            Value::F32(rect[2]), Value::F32(rect[3]), a[5].clone(),
+        ]).map(|_| ()),
+        Err(_) if !a[3].is_null() => super::state::invoke(e, vm, &a[3], Value::I32(id)),
+        Err(_) => Ok(()),
+    };
+    let updated = {
+        let mut g = gui(e)?;
+        while g.clips.len() > depth {
+            g.pop_clip();
+        }
+        // Layout may have called Internal_MoveWindow during the callback.
+        g.windows.get(&id).copied().unwrap_or(rect)
+    };
+    result?;
+    e.layouts.put_rect(vm, &a[a.len() - 1], updated)?;
     Ok(None)
 }
 
@@ -114,13 +140,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, L, &["Internal_GetWindowRect_Injected", "INTERNAL_CALL_Internal_GetWindowRect"], 2, true, |e, vm, a| {
-        let r = services()?.windows.get(&a[0].as_i32()?).copied().unwrap_or([0.0; 4]);
+        let r = gui(e)?.windows.get(&a[0].as_i32()?).copied().unwrap_or([0.0; 4]);
         e.layouts.put_rect(vm, &a[1], r)?;
         Ok(None)
     });
     on(vm, e, L, &["Internal_MoveWindow_Injected", "INTERNAL_CALL_Internal_MoveWindow"], 2, true, |e, vm, a| {
         let r = e.layouts.rect(vm, &a[1])?;
-        services()?.moved.insert(a[0].as_i32()?, r);
+        let id = a[0].as_i32()?;
+        let mut g = gui(e)?;
+        g.windows.insert(id, r);
+        g.moved_windows.insert(id, r);
         Ok(None)
     });
 
@@ -248,4 +277,49 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     let _ = (put, Vec3::ZERO);
+}
+
+#[test]
+#[ignore = "requires GuiWindow.cs compiled against original player modules"]
+fn original_imgui_window_layout_and_callback() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    let mut vm = Runtime::with_game_config(Default::default());
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    for name in ["mscorlib", "netstandard", "Unity.Scripting", "UnityEngine.SharedInternalsModule",
+        "UnityEngine.ManagedKernelModule", "UnityEngine.ScriptingModule", "UnityEngine.CoreModule",
+        "UnityEngine.TextRenderingModule", "UnityEngine.UICommonModule", "UnityEngine.IMGUIModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() {
+            vm.load_assembly(&std::fs::read(file)?)?;
+        }
+    }
+    let asm = vm.load_assembly(&std::fs::read(std::env::var("GUI_WINDOW_HARNESS")?)?)?;
+    let e = session::empty_engine_for_target(
+        &std::env::var("UNITY_FRAMEWORK_VERSION")?, [640, 360], Some(24),
+    );
+    bind::install(&mut vm, &e);
+    // The standalone module harness has no serialized player resources.
+    // Supply an actual GUISkin before BeginGUI requests the default skin.
+    let skin = vm.invoke_static(asm, "GuiWindowProbe", "MakeSkin", &[])?.unwrap();
+    e.bags()?.default_skin = Some(vm.root(skin.as_object()?)?);
+    let paint = vm.find_method(asm, "GuiWindowProbe", "Paint", 0)?;
+    let mut calls = Vec::new();
+    draw::test_hooks::layout_and_repaint(&e, &mut vm, &mut |e, vm| {
+        let value = vm.invoke(paint.clone(), &[])?.expect("paint result");
+        calls.push(value.as_i32()?);
+        assert!(gui(e)?.clips.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(calls, [12, 1212]);
+    let g = gui(&e)?;
+    let mut corners = Vec::new();
+    for poly in g.presented.iter().flat_map(|draw| &draw.polys) {
+        let min = poly.iter().fold(Vec2::splat(f32::MAX), |p, v| p.min(v.p));
+        let max = poly.iter().fold(Vec2::splat(f32::MIN), |p, v| p.max(v.p));
+        if (max - min - Vec2::new(11., 7.)).length() < 0.01 {
+            corners.push((min.x.round() as i32, (360. - max.y).round() as i32));
+        }
+    }
+    assert_eq!(corners, [(13, 45), (173, 65)]);
+    Ok(())
 }

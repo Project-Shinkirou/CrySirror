@@ -43,20 +43,42 @@ macro_rules! facade {
 }
 
 const FACADES: &[Facade] = &[
+    // The text stream already supplies UTF-8 detection on every platform.
+    facade!("utf8hack.dll", "Shared text stream UTF-8 detection with Shift_JIS fallback"),
+    facade!("onigruma.dll", "Extended TJS RegExp captures, replacements and splits", crate::regex_plugin::install),
+    facade!("oniguruma.dll", "Extended TJS RegExp captures, replacements and splits", crate::regex_plugin::install),
+    facade!("xpressive.dll", "Extended TJS RegExp captures, replacements and splits", crate::regex_plugin::install),
+    facade!("krrlicht.dll", "Irrlicht image, texture, OBJ and MD2 scenes, animators and layer devices", crate::irrlicht::install),
+    facade!("magick++.dll", "MagickPP drawable lists and layer and file image editing", crate::magick::install),
+    facade!("magickpp.dll", "MagickPP drawable lists and layer and file image editing", crate::magick::install),
+    facade!("krkrpocket.dll", "PocketUI source and bytecode overlays with worker channels and Canvas", crate::pocket::install),
+    facade!("base64.dll", "Base64 file conversion over scoped storage", crate::classic_plugins::install),
+    facade!("encode.dll", "Shift_JIS, UTF-8 and EUC-JP octet conversion", crate::classic_plugins::install),
+    facade!("qrcode.dll", "Layer.drawQRCode over shared QR rasterization", crate::classic_plugins::install),
+    facade!("imgsav.dll", "saveLayerImage over shared BMP output", crate::classic_plugins::install),
+    facade!("imagesaver.dll", "saveLayerImage over shared BMP output", crate::classic_plugins::install),
+    facade!("registory.dll", "Client-local System registry overlay", crate::classic_plugins::install),
+    facade!("registry.dll", "Client-local System registry overlay", crate::classic_plugins::install),
+    facade!("getabout.dll", "System.getAboutString", crate::classic_plugins::install),
+    facade!("adjustmoni.dll", "AdjustMoni on the client display", crate::classic_plugins::install),
+    facade!("wsh.dll", "Scripts.execWSH/execStorageWSH for JScript and VBScript", crate::classic_plugins::install),
+    facade!("wmrdump.dll", "Window message log", crate::classic_plugins::install),
+    facade!("tasktray.dll", "Per-window hints and engine notifications", crate::classic_plugins::install),
+    facade!("htmlhelp.dll", "Help topics from CHM and HTML storage", crate::classic_plugins::install),
     facade!("savestruct.dll", "builtin structured serializers", |rt, _| { crate::storage_plugins::install_save_struct(rt); Ok(()) }),
     facade!("fstat.dll", "client-scoped storage metadata", |rt, _| { crate::storage_plugins::install_fstat(rt); Ok(()) }),
     // MenuItem is built in for the KRKR2 native profile. KRKRZ's menu.dll
     // names the same semantic adapter onto the engine MenuSpec service.
     facade!("menu.dll", "UI.MenuSpec"),
     facade!("kagparser.dll", "native KAG scenario VM", |rt, _| { crate::kag::install(rt); Ok(()) }),
-    facade!("layerexraster.dll", "shared ImageEffect sine row copy (full clip/source-resource profile)", |rt, _| { crate::image_api::install_raster(rt); Ok(()) }),
+    facade!("layerexraster.dll", "shared clipped sine row copy with forward overlap", |rt, _| { crate::image_api::install_raster(rt); Ok(()) }),
     facade!("clipboardex.dll", "Clipboard formats with per-client TJS and layer snapshots", |rt,_|crate::clipboard::extend(rt)),
     facade!("clipboardexfixastext.dll", "Clipboard.asText over Unicode presenter text"),
-    #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+    #[cfg(all(feature="flash",not(target_arch="wasm32")))]
     facade!("krflash.dll", "SWF VideoOverlay through the shared Ruffle worker", |_,_|Ok(())),
-    #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+    #[cfg(all(feature="flash",not(target_arch="wasm32")))]
     facade!("flashplayer.dll", "FlashPlayer through a scoped Ruffle worker", |rt,_|{crate::flash_player::install(rt);Ok(())}),
-    #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+    #[cfg(all(feature="flash",not(target_arch="wasm32")))]
     facade!("gameswf.dll", "SWFMovie and Layer.drawSWF on a script-clocked Ruffle worker", |rt,_|{crate::flash_player::install_gameswf(rt);Ok(())}),
     facade!("json.dll", "shared structured_text (bounded Japanese JSON profile)", |rt, _| { crate::json_plugin::install(rt); Ok(()) }),
     facade!("layerexdraw.dll", "GDI+ paths, pens, brushes, text and images over the shared vector scene", |rt, _| { crate::draw_plugin::install(rt); Ok(()) }),
@@ -76,17 +98,20 @@ const FACADES: &[Facade] = &[
     facade!("alphamovie.dll", "AlphaMovie (AJPM) through the shared media service", |rt, _| { crate::alpha_movie::install(rt); Ok(()) }),
     facade!("layereximage.dll", "shared ImageEffect CxImage colour/noise/blur profile", |rt, _| { crate::image_api::install_ex_image(rt); Ok(()) }),
     facade!("layerexbtoa.dll", "clipAlphaRect via shared AlphaClipRect and Canvas preparation"),
+    // Both Layer methods are installed by the native class itself.
+    facade!("shrinkcopy.dll", "Layer.shrinkCopy and shrinkCopyFast over shared image reduction"),
     facade!("layerexmovie.dll", "RGB and side-by-side alpha layer movies through shared Media metadata/frame/loop services", |rt, _| { crate::layer_movie::install(rt); Ok(()) }),
     // krdstheora registers .ogg/.ogv as a DirectShow codec of VideoOverlay
     // and exports no TJS members; Ogg Theora decodes in crysirror-video.
     facade!("krdstheora.dll", "VideoOverlay Ogg Theora codec (crysirror-video theora)"),
     facade!("layerexavi.dll", "DIB, MJPEG and WMV3 AVI recording through crysirror-video and the savedata overlay", |rt, _| { crate::record_plugins::install_layer_ex_avi(rt); Ok(()) }),
     facade!("videoencoder.dll", "videoEncoder with an asynchronous WMV3/ASF writer", |rt, _| { crate::record_plugins::install_video_encoder(rt); Ok(()) }),
-    facade!("kagparserex.dll", "native KAG scenario VM, KAGParserEx taglist profile", |rt, _| { crate::kag::install_ex(rt); Ok(()) }),
+    facade!("kagparserex.dll", "native KAG scenario VM, KAGParserEx taglist, parameter macros and semicolon continuations", |rt, _| { crate::kag::install_ex(rt); Ok(()) }),
     facade!("kagparserexb.dll", "native KAG scenario VM, Exb multiline and parameter macro profile", |rt, _| { crate::kag::install_exb(rt); Ok(()) }),
     facade!("extkagparser.dll", "native ExtKAGParser VM while/local dictionary/multiline/parameter macro profile", |rt, _| { crate::kag::install_ext(rt); Ok(()) }),
     facade!("kropus.dll", "shared worker decoder registry, immutable audio resources, exact seek and common channel mixer", crate::audio_plugin::link),
     facade!("wuvorbis.dll", "shared worker decoder registry, immutable audio resources, exact seek and common channel mixer", crate::audio_plugin::link),
+    facade!("wutcwf.dll", "shared block-streaming TCWF0 decoder", crate::audio_plugin::link),
     facade!("wumsadp.dll", "shared worker decoder registry, immutable audio resources, exact seek and common channel mixer", crate::audio_plugin::link),
     facade!("fftgraph.dll", "shared spectrum graph raster over decoded source PCM", |rt, _| { crate::fftgraph::install(rt); Ok(()) }),
     facade!("textrender.dll", "shared crysirror_text::markup layout", |rt, _| { crate::text_render_plugin::install(rt); Ok(()) }),
@@ -97,7 +122,7 @@ const FACADES: &[Facade] = &[
     facade!("lineparser.dll", "shared crysirror_resource::text_stream::LineCursor", |rt, _| { crate::line_plugin::install(rt); Ok(()) }),
     facade!("dirlist.dll", "getDirList through shared client-scoped directory metadata/listing", |rt, _| { crate::storage_plugins::install_dirlist(rt); Ok(()) }),
     facade!("varfile.dll", "dynamic global octet namespace through portable storage media and shared image decoding", |rt, _| crate::varfile_plugin::install(rt)),
-    facade!("psbfile.dll", "PSB via shared eluna_rs; psb:// images via the shared decoder registry", |rt, _| { crate::psbfile_plugin::install(rt); Ok(()) }),
+    facade!("psbfile.dll", "PSBFile values, read-only psb:// storage and shared image decoding", |rt, _| crate::psbfile_plugin::install(rt)),
     facade!("toml.dll", "Scripts.tomlDecodeFromStorage via shared structured_text TOML", |rt, _| { crate::json_plugin::install_toml(rt); Ok(()) }),
     // msdfrender.dll: scripts feature-detect its members
     // (`typeof Layer.makeGlyphSDF == "Object"`) and switch PreRenderFontEx
@@ -138,6 +163,11 @@ const FACADES: &[Facade] = &[
     facade!("k2compat.dll", "Window.TouchMouse pointer forwarding and a virtual ModelessOwnerWindow", |rt, _| { crate::plugin_ports::k2compat::install(rt); Ok(()) }),
     facade!("dmmcloud.dll", "DMMCloud without a DMM GAME PLAYER bridge (IPC answers false)", |rt, _| { crate::offline_plugins::install_dmmcloud(rt); Ok(()) }),
     facade!("krkrsteam.dll", "Steam static class for a game not started by Steam", |rt, _| { crate::offline_plugins::install_steam(rt); Ok(()) }),
+    facade!("drawdevice.dll", "PluggedDrawDevice through shared retained layers", |rt, _| { crate::offline_plugins::install_draw_device(rt, "PluggedDrawDevice"); Ok(()) }),
+    facade!("drawdeviced3d.dll", "DrawDeviceD3D through shared retained layers", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD3D"); Ok(()) }),
+    facade!("drawdevicez_d3d9.dll", "DrawDeviceZ through shared retained layers", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceZ"); Ok(()) }),
+    facade!("drawdevicez.dll", "DrawDeviceZ through shared retained layers", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceZ"); Ok(()) }),
+    facade!("ogre.dll", "OgreDrawDevice through shared retained layers", |rt, _| { crate::offline_plugins::install_draw_device(rt, "OgreDrawDevice"); Ok(()) }),
     facade!("drawdeviced2d.dll", "DrawDeviceD2D as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD2D"); Ok(()) }),
     facade!("drawdeviced2dm.dll", "DrawDeviceD2D as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD2D"); Ok(()) }),
     facade!("drawdeviced2dv2.dll", "DrawDeviceD2D as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD2D"); Ok(()) }),
@@ -148,7 +178,7 @@ const FACADES: &[Facade] = &[
     facade!("wfbasiceffect.dll", "WaveSoundBuffer.DelayEffect/StkFreeVerb/GraphicEqualizer as shared crysirror_audio::wave_filters stages", |rt, _| crate::wf_plugins::install_basic(rt)),
     facade!("wftypicaldsp.dll", "WaveSoundBuffer.WaveDSPFilter as shared crysirror_audio::iir_design cascades", |rt, _| crate::wf_plugins::install_dsp(rt)),
     facade!("layerstwcopy.dll", "Layer.stitchWrappedCopy over the shared StitchWrappedCopy image pair", |rt, _| { crate::layer_ex::install_stw_copy(rt); Ok(()) }),
-    facade!("gamepad.dll", "GamepadPort enumeration and snapshots through client-scoped controller observations", |rt, _| { crate::offline_plugins::install_gamepad(rt); Ok(()) }),
+    facade!("gamepad.dll", "GamepadPort and Gamepad device samples, press counters and vibration", |rt, _| { crate::offline_plugins::install_gamepad(rt); Ok(()) }),
     facade!("wumultitrack.dll", ".mtrk/.mchx multi-track music over the shared multi-track voice; mask, delayed mask, rebind and gain-callback members", |rt, _| crate::multitrack::install(rt)),
     facade!("glitcheffect.dll", "Layer.glitchCopy/doGlitch over the shared GlitchCopy image pair; glitch/fadeglitch/loopglitch transitions", |rt, _| { crate::layer_ex::install_glitch(rt); Ok(()) }),
     facade!("wvdecoder.dll", "WaveSoundData.F32/S16 sample buffers through the shared audio resource and source-sample services", |rt, _| { crate::wv_decoder::install(rt); Ok(()) }),
@@ -172,6 +202,7 @@ const FACADES: &[Facade] = &[
     facade!("sigcheck.dll", "Window signature checks on engine workers over the shared RSA-PSS/SHA-256 verifier", |rt, _| { crate::sigcheck_plugin::install(rt); Ok(()) }),
     facade!("systemex.dll", "System environment/URL/registry/known-folder members over per-client overlays and the save capability root", |rt, _| { crate::system_ex::install_plugin(rt); Ok(()) }),
     facade!("psd.dll", "PSD class and psd:// layer media over the shared crysirror_image::psd decoder", |rt, _| crate::psd_plugin::install(rt)),
+    facade!("psdfile.dll", "PSD class and psd:// layer media over the shared crysirror_image::psd decoder", |rt, _| crate::psd_plugin::install(rt)),
     #[cfg(not(target_arch = "wasm32"))]
     facade!("sqlite3.dll", "Sqlite and SqliteStatement on scoped databases", |rt, _| { crate::sqlite_plugin::install(rt); Ok(()) }),
     facade!("javascript.dll", "Scripts.execJS and execStorageJS via per-session Boa", |rt, _| crate::script_plugins::javascript(rt)),
@@ -294,4 +325,43 @@ pub(crate) fn autoload(rt: &mut Rt) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("autoload {module}: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn offline_facades_link_in_fresh_clients() {
+    use crate::host::KrkrHost;
+    let assets = tempfile::tempdir().unwrap();
+    let saves = tempfile::tempdir().unwrap();
+    let mut vfs = crysirror_runtime::vfs::DiskVfs::new(assets.path(), saves.path()).unwrap();
+    let client = crysirror_core::state::ClientId(1);
+    vfs.register(client, "krkr", "links").unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+    for f in FACADES {
+        assert!(seen.insert(f.name), "duplicate facade {}", f.name);
+        if matches!(f.name, "krkrsteam.dll" | "dmmcloud.dll") {
+            continue;
+        }
+        let mut rt = Rt::with_host(KrkrHost::new([64, 64], "default".into()));
+        for codec in ["opus", "vorbis", "ms-adpcm", "tcwf"] {
+            if crysirror_audio::decoder::codec_supported(codec) {
+                rt.host_mut().audio_codecs.insert(codec.into());
+            }
+        }
+        rt.host_mut().storage = Some(crate::storage::Storage::new(vfs.storage(client).unwrap(), "").unwrap());
+        crate::natives::install(&mut rt);
+        let plugins = rt.global_member("Plugins").object_handle().unwrap();
+        // Test both the autoload and explicit spellings through the public
+        // dispatcher. Each module must work without an earlier link.
+        let tpm = f.name.replace(".dll", ".tpm").to_uppercase();
+        for key in [tpm.as_str(), f.name] {
+            if let Err(e) = rt.call_object_method(plugins, "link", vec![Variant::String(key.into())]) {
+                errors.push(format!("link {key}: {e}"));
+                break;
+            }
+            assert!(rt.host().loaded_plugins.contains(f.name), "{}", f.name);
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }

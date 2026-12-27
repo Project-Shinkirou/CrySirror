@@ -343,37 +343,59 @@ fn drawing(vm: &mut Runtime, e: &Shared) {
     constant(vm, e, "UnityEngine.Experimental.Rendering.BuiltinRuntimeReflectionSystem", "BuiltinUpdate", 0, true, boolean(false));
 
     const SCREEN: &str = "UnityEngine.Screen";
-    fn display(e: &Engine, vm: &mut Runtime) -> R<Value> {
-        let [width, height] = *e.screen.lock().map_err(|_| host("screen size"))?;
+    fn display(e: &Engine, vm: &mut Runtime, id: isize) -> R<Value> {
+        let [width, height] = super::runtime::display_mode(e, id)?.system;
         let name = e.string(vm, "Display")?.unwrap_or(Value::Null);
-        let rate = named(e, vm, "UnityEngine.RefreshRate", &[("numerator", Value::I32(60)), ("denominator", Value::I32(1))])?;
+        let ty = e.managed_type(vm, "UnityEngine.DisplayInfo")?;
+        let blank = vm.default_value(&ty)?;
+        let rate = if matches!(get_field(vm, &blank, "refreshRate")?, Value::Struct(_)) {
+            named(e, vm, "UnityEngine.RefreshRate", &[("numerator", Value::I32(60)), ("denominator", Value::I32(1))])?
+        } else {
+            Value::I32(60)
+        };
         let area = named(e, vm, "UnityEngine.RectInt", &[
             ("m_XMin", Value::I32(0)), ("m_YMin", Value::I32(0)), ("m_Width", Value::I32(width as i32)), ("m_Height", Value::I32(height as i32)),
         ])?;
         named(e, vm, "UnityEngine.DisplayInfo", &[
+            ("handle", Value::I64(id as i64 + 1)),
             ("width", Value::I32(width as i32)), ("height", Value::I32(height as i32)), ("refreshRate", rate), ("workArea", area), ("name", name),
         ])
     }
     on(vm, e, SCREEN, &["GetDisplayLayoutImpl"], 1, true, |e, vm, a| {
-        let info = display(e, vm)?;
-        vm.list_assign(a[0].as_object()?, vec![info])?;
+        let mut displays = vec![0];
+        displays.extend(e.gfx()?.active_displays.iter().copied().filter(|&i| i > 0 && i < isize::MAX));
+        displays.sort_unstable();
+        let entries = displays.into_iter().map(|id| display(e, vm, id)).collect::<R<Vec<_>>>()?;
+        vm.list_assign(a[0].as_object()?, entries)?;
         Ok(None)
     });
     on(vm, e, SCREEN, &["GetMainWindowDisplayInfo_Injected"], 1, true, |e, vm, a| {
-        let info = display(e, vm)?;
+        let current = e.gfx()?.main_window.0;
+        let info = display(e, vm, current)?;
         put(vm, &a[0], info)?;
         Ok(None)
     });
-    // The window belongs to the player; it has no position to move.
-    on(vm, e, SCREEN, &["GetMainWindowPosition_Injected"], 1, true, |_, vm, a| {
-        put_fields(vm, &a[0], &[("m_X", Value::I32(0)), ("m_Y", Value::I32(0))])?;
+    // Screen positions are display-local. Do not change desktop monitor origins
+    // (Display.RelativeMouseAt) or move an unrelated OS window.
+    on(vm, e, SCREEN, &["GetMainWindowPosition_Injected"], 1, true, |e, vm, a| {
+        let [x, y] = e.gfx()?.main_window.1;
+        put_fields(vm, &a[0], &[("m_X", Value::I32(x)), ("m_Y", Value::I32(y))])?;
         Ok(None)
     });
-    on(vm, e, SCREEN, &["MoveMainWindowImpl_Injected"], 2, true, |e, vm, _| {
-        let (operation, id) = e.new_operation(vm, "UnityEngine.AsyncOperation", Default::default())?;
-        e.defer_op(id)?;
-        Ok(Some(Value::Object(operation)))
+    const MOVE: &str = "MoveMainWindowImpl_Injected";
+    let pointer = vm.assemblies().any(|(module, asm)| {
+        asm.name == "UnityEngine.CoreModule" && vm.find_method(module, SCREEN, MOVE, 2)
+            .and_then(|m| asm.method(m.token))
+            .is_ok_and(|m| m.signature.return_type == crysirror_dotnet::clr::metadata::TypeSig::I)
     });
+    // Bind the actual injected entry so the managed wrapper still calls
+    // AsyncOperation.BindingsMarshaller.ConvertToManaged on pointer releases.
+    super::register(vm, e, SCREEN, MOVE, 2, true, Arc::new(move |e, vm, a| {
+        let id = super::runtime::display_index(e, get_field(vm, &a[0], "handle")?.as_i64()?)?;
+        let x = get_field(vm, &a[1], "m_X")?.as_i32()?;
+        let y = get_field(vm, &a[1], "m_Y")?.as_i32()?;
+        Ok(Some(e.move_window(vm, (id, [x, y]), pointer)?))
+    }));
 }
 
 fn particles(vm: &mut Runtime, e: &Shared) {
@@ -553,4 +575,94 @@ fn diagnostics(vm: &mut Runtime, e: &Shared) {
         *legacy.lock().map_err(|_| host("PNG gamma"))? = bool_arg(&a[0])?;
         Ok(None)
     });
+}
+
+#[test]
+#[ignore = "requires the installed original Mono UnityEngine modules"]
+fn original_screen_display_records() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    use anyhow::Context;
+    for name in ["Unity.Scripting", "mscorlib", "netstandard", "UnityEngine.ScriptingModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() { vm.load_assembly(&fs::read(file)?)?; }
+    }
+    let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let engine = session::empty_engine_for_target(&version, [872, 471], Some(24));
+    bind::install(&mut vm, &engine);
+    let info = vm.find_type(asm, "UnityEngine.DisplayInfo")?;
+    let mut ty = vm.builtin("System.Collections.Generic.List`1");
+    ty.generic_args = vec![info.clone()].into();
+    let blank = vm.default_value(&info)?;
+    let list = vm.new_list(&ty, vec![blank.clone(), blank])?;
+    let _root = vm.root(list)?;
+    let current = vm.find_method(asm, "UnityEngine.Screen", "get_mainWindowDisplayInfo", 0)?;
+    let layout = vm.find_method(asm, "UnityEngine.Screen", "GetDisplayLayout", 1)?;
+    for [w, h] in [[872, 471], [1280, 720]] {
+        *engine.screen.lock().unwrap() = [w, h];
+        let main = vm.invoke(current.clone(), &[])?.expect("main display");
+        vm.invoke(layout.clone(), &[Value::Object(list)])?;
+        let entries = vm.list_values(list)?;
+        assert_eq!(entries.len(), 1);
+        for value in [&main, &entries[0]] {
+            assert_eq!(get_field(&vm, value, "width")?.as_i32()?, w as i32);
+            assert_eq!(get_field(&vm, value, "height")?.as_i32()?, h as i32);
+            let name = get_field(&vm, value, "name")?;
+            assert_eq!(String::from_utf16_lossy(&vm.string_value(&name)?), "Display");
+            let area = get_field(&vm, value, "workArea")?;
+            assert_eq!(get_field(&vm, &area, "m_Width")?.as_i32()?, w as i32);
+            assert_eq!(get_field(&vm, &area, "m_Height")?.as_i32()?, h as i32);
+        }
+    }
+    let movement = vm.find_method(asm, "UnityEngine.Screen", "MoveMainWindowTo", 2)?;
+    let read = vm.find_method(asm, "UnityEngine.Screen", "get_mainWindowPosition", 0)?;
+    let done = vm.find_method(asm, "UnityEngine.AsyncOperation", "get_isDone", 0)?;
+    let check = |vm: &mut Runtime, xy: [i32; 2]| -> anyhow::Result<()> {
+        let value = vm.invoke(read.clone(), &[])?.unwrap();
+        assert_eq!(get_field(vm, &value, "m_X")?.as_i32()?, xy[0]);
+        assert_eq!(get_field(vm, &value, "m_Y")?.as_i32()?, xy[1]);
+        Ok(())
+    };
+    let target = named(&engine, &mut vm, "UnityEngine.Vector2Int", &[
+        ("m_X", Value::I32(-13)), ("m_Y", Value::I32(71)),
+    ])?;
+    let reference = |vm: &mut Runtime, value| -> anyhow::Result<_> {
+        let array = vm.new_array(info.clone(), vec![value])?;
+        Ok(Value::ByRef(crysirror_dotnet::clr::value::ManagedByRef::ArrayElement { array, index: 0 }))
+    };
+    let blank = vm.default_value(&info)?;
+    let invalid = reference(&mut vm, blank)?;
+    assert!(vm.invoke(movement.clone(), &[invalid, target.clone()]).is_err());
+    assert!(engine.ops.lock().unwrap().0.is_empty());
+    let mut extra = super::runtime::display_mode(&engine, 2)?;
+    extra.system = [1600, 900];
+    engine.gfx()?.display_modes.insert(2, extra);
+    engine.gfx()?.active_displays.insert(2);
+    vm.invoke(layout, &[Value::Object(list)])?;
+    let entries = vm.list_values(list)?;
+    assert_eq!(entries.len(), 2);
+    if let Ok(get) = vm.find_method(asm, "UnityEngine.DisplayInfo", "GetResolutions", 1) {
+        for (display, w) in entries.iter().zip([1280, 1600]) {
+            let modes = vm.invoke(get.clone(), std::slice::from_ref(display))?.unwrap();
+            let modes = vm.array_values(&modes)?;
+            assert_eq!(modes.len(), 1);
+            assert_eq!(get_field(&vm, &modes[0], "m_Width")?.as_i32()?, w);
+        }
+    }
+    let second = reference(&mut vm, entries[1].clone())?;
+    let op = vm.invoke(movement, &[second, target]).context("Screen.MoveMainWindowTo")?.unwrap();
+    assert!(matches!(op, Value::Object(_)), "move operation: {op:?}");
+    let _keep = vm.root(op.as_object()?)?;
+    let args = std::slice::from_ref(&op);
+    assert_eq!(vm.invoke(done.clone(), args).context("isDone before move")?, Some(Value::I32(0)));
+    check(&mut vm, [0, 0]).context("initial position")?;
+    engine.complete_deferred(&mut vm).context("commit move")?;
+    check(&mut vm, [-13, 71])?;
+    assert_eq!(vm.invoke(done, args)?, Some(Value::I32(1)));
+    let moved = vm.invoke(current, &[])?.unwrap();
+    assert_eq!(get_field(&vm, &moved, "handle")?, get_field(&vm, &entries[1], "handle")?);
+    Ok(())
 }

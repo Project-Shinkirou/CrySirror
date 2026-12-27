@@ -655,7 +655,15 @@ fn generated_upload_releases_only_exclusive_mips_and_can_reimport() {
     }
     glb.extend_from_slice(b"JSON");
     glb.extend_from_slice(&json);
+    assert!(!a.prefetch_generated_model(client, path));
     a.register_generated(client, path, glb).unwrap();
+    assert!(!a.prefetch_generated_model(client, uri));
+    assert!(!a.prefetch_generated_model(ClientId(99), path));
+    a.set_nonblocking(true);
+    assert!(!a.prefetch_generated_model(client, path));
+    a.set_nonblocking(false);
+    assert!(a.prefetch_generated_model(client, path));
+    assert!(a.prefetch_generated_model(client, path));
     let mut model = a.model_for(client, path).unwrap().unwrap();
     let mip = Arc::downgrade(&model.images[0]);
     let other = model.clone();

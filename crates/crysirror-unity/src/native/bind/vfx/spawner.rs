@@ -211,6 +211,7 @@ fn expression(e: &Engine, vm: &mut Runtime, a: &[Value], field: &str) -> R<(Fiel
     let (name, constant) = props::with_fields(e, asset, |f, file| {
         let info = f.fields("m_Infos")?;
         let name = records(info, "m_ExposedExpressions")
+            .map(super::mapping)
             .find(|v| v.int("index") == Some(index))
             .and_then(|v| v.string("nameId"))
             .map(str::to_owned);

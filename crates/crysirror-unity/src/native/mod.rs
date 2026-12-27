@@ -81,10 +81,13 @@ pub(crate) struct Engine {
     pub nav_settings: Mutex<bind::nav_settings::Settings>,
     pub captures: Mutex<bind::capture::Captures>,
     pub probes: Mutex<bind::probes::Probes>,
+    pub culling: Mutex<bind::culling::Groups>,
+    pub yoga: Mutex<bind::yoga::State>,
     pub(crate) late_settings: bind::late_misc::State,
     /// Zeroed native blocks behind the profiler marker handles.
     pub(crate) marker_blocks: Mutex<Vec<usize>>,
     pub font_engine: Mutex<bind::font_engine::FontEngineState>,
+    pub text_faces: Mutex<bind::font_engine::asset::Faces>,
     pub services: Mutex<bind::runtime_services::Services>,
     pub device_settings: Mutex<bind::device_settings::DeviceSettings>,
     pub uir: Mutex<bind::uir::Uir>,
@@ -152,6 +155,10 @@ pub(crate) struct Engine {
     pub unity_version: String,
     pub build_target: Option<i32>,
     pub physics_2d: Mutex<Option<bind::physics2d::Sim>>,
+    pub graphics_state_collections: Mutex<bind::graphics_state_collection::Collections>,
+    pub mipmap_limit_groups: Mutex<std::collections::BTreeMap<String, (i32, i32)>>,
+    pub audio_containers: Mutex<bind::audio::random_container::Containers>,
+    pub low_level_physics2d: Mutex<bind::physics2d::low_level::Worlds>,
 }
 
 const BUILTIN_TAGS: [(u32, &str); 7] = [

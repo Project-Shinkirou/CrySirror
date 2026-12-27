@@ -1578,11 +1578,16 @@ pub fn generate() -> api_doc::ApiDocs {
                 config("crates/crysirror-catsystem2/src/adapter.rs"),
             ),
             ("krkr", config("crates/crysirror-krkr/src/adapter.rs")),
+            ("leaf", config("crates/crysirror-leaf/src/adapter.rs")),
+            ("luca", config("crates/crysirror-luca/src/adapter.rs")),
+            ("mages", config("crates/crysirror-mages/src/adapter.rs")),
             ("majiro", config("crates/crysirror-majiro/src/adapter.rs")),
             (
                 "system-nnn",
                 config("crates/crysirror-system-nnn/src/installed.rs"),
             ),
+            ("system3", config("crates/crysirror-system3/src/adapter.rs")),
+            ("system35", config("crates/crysirror-system35/src/adapter.rs")),
             (
                 "system4",
                 config("crates/crysirror-system4/src/worker_adapter.rs"),

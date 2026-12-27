@@ -2,8 +2,8 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `kid`
 
-KID's own engine of the PC releases of *Ever17* and *Never7*. The MAGES. engine that
-descends from it is a different one and is not supported.
+KID's own engine of the PC releases of *Ever17* and *Never7*. The [MAGES.](mages.md) engine
+that descends from it is a different one.
 
 The game folder has `script.dat`, `bg.dat`, `chara.dat`, `voice.dat` (*Ever17*) or
 `wave.dat` (*Never7*), `se.dat` and `bgm.dat`. Use `--nls gbk`, `big5` or `western` for

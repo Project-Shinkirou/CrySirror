@@ -236,7 +236,7 @@ fn evaluate_one(e: &Engine, vm: &mut Runtime, id: i32, kind: C) -> R<()> {
             let own = e.world()?.tr(tr)?.scale;
             let mut w = e.world()?;
             w.tr_mut(tr)?.scale = pick(a, local, own);
-            w.mark_changed(tr);
+            w.mark_scale_changed(tr);
         }
         C::Parent => {
             drop(w);

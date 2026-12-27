@@ -17,6 +17,8 @@ mod classes;
 mod gdiplus;
 pub(crate) use agg::install as install_agg;
 mod paint;
+mod record;
+pub(crate) use record::poll_metafile;
 pub(crate) use gdiplus::install as install_gdiplus;
 use crate::natives::{Rt, object_arg, properties, this_of, unsupported};
 use crysirror_core::vector_scene::{VectorBrush, VectorNode};
@@ -86,10 +88,14 @@ struct Font {
 #[derive(Default)]
 pub(crate) struct State {
     builtin_update: Option<ObjectHandle>,
+    // The image queue owns only one suspended operation at a time.
+    after_draw: Option<(ObjectHandle, Option<[f32; 4]>)>,
     flavor: Flavor,
     apps: BTreeMap<usize, Vec<Info>>,
     paths: BTreeMap<usize, Path>,
     layers: BTreeMap<usize, Layer>,
+    pub(crate) records: BTreeMap<usize, crysirror_image::vector_record::Recording>,
+    metafile: Option<record::Pending>,
     matrices: BTreeMap<usize, (Affine2, i64)>,
     images: BTreeMap<usize, Option<Img>>,
     fonts: BTreeMap<usize, Font>,
@@ -105,6 +111,10 @@ impl State {
         self.apps.remove(&id);
         self.paths.remove(&id);
         self.layers.remove(&id);
+        if self.after_draw.is_some_and(|(h, _)| h.0 == id) {
+            self.after_draw = None;
+        }
+        self.records.remove(&id);
         self.matrices.remove(&id);
         self.images.remove(&id);
         self.fonts.remove(&id);
@@ -113,6 +123,7 @@ impl State {
     }
     pub(crate) fn gc_roots(&self, out: &mut Vec<ObjectHandle>) {
         out.extend(self.builtin_update);
+        out.extend(self.after_draw.map(|(h, _)| h));
         out.extend(
             self.apps
                 .keys()
@@ -252,6 +263,7 @@ fn data(rt: &mut Rt, h: ObjectHandle) -> Result<&mut Layer> {
     rt.host().layer(h)?;
     let live = rt.host().layers.keys().copied().collect::<std::collections::BTreeSet<_>>();
     let state = &mut rt.host_mut().draws;
+    state.records.retain(|k, _| live.contains(k));
     state.layers.retain(|k, _| live.contains(k));
     Ok(state.layers.entry(h.0).or_default())
 }
@@ -259,11 +271,19 @@ fn data(rt: &mut Rt, h: ObjectHandle) -> Result<&mut Layer> {
 /// Resolve a storage image to an engine asset input; waits for decoded
 /// metadata like Layer.loadImages (the native call is retried).
 pub(crate) fn load_image(rt: &mut Rt, name: &str) -> Result<Img> {
+    if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("emf"))
+        || rt.host().storage()?.save_exists(name)
+    {
+        return record::metafile(rt, name);
+    }
     let path = rt
         .host()
         .storage()?
-        .resolve_with(name, &[".tlg", ".png", ".jpg", ".jpeg", ".bmp", ".webp"])
+        .resolve_with(name, &[".tlg", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".emf"])
         .ok_or_else(|| TjsError::runtime(format!("cannot open:{name}")))?;
+    if path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("emf")) {
+        return record::metafile(rt, &path);
+    }
     if let Some((_, error)) = rt.host_mut().image_metadata_failure.take_if(|(failed, _)| failed == &path) {
         return Err(TjsError::runtime(format!("cannot open:{name}: {error}")));
     }
@@ -401,12 +421,40 @@ fn split_figures(commands: &[C]) -> Vec<Vec<C>> {
 fn calc(state: &Layer) -> Result<Affine2> {
     vector::append_affine(state.transform, state.view).map_err(err)
 }
-fn check_update(rt: &Rt, h: ObjectHandle, layer: &Layer, what: &str) -> Result<()> {
-    if layer.update_when_draw && !has_builtin_update(rt, h) {
-        return Err(unsupported("overridden Layer.update", &format!("post-{what} script callback continuation")));
+fn after_draw(rt: &mut Rt, h: ObjectHandle, bounds: Option<[f32; 4]>) {
+    if !has_builtin_update(rt, h) {
+        rt.host_mut().draws.after_draw = Some((h, bounds));
     }
-    Ok(())
 }
+
+// The override must observe the published pixels and run before the suspended
+// script sees its RectF result. A redraw invalidates the entire layer.
+pub(crate) fn finish_draw(rt: &mut Rt, id: usize) -> anyhow::Result<()> {
+    let Some((h, bounds)) = rt.host().draws.after_draw else {
+        return Ok(());
+    };
+    if h.0 != id {
+        return Ok(());
+    }
+    rt.host_mut().draws.after_draw = None;
+    let args = bounds
+        .into_iter()
+        .flatten()
+        .map(|v| Variant::Real(v as f64))
+        .collect();
+    let old = std::mem::replace(&mut rt.host_mut().can_suspend, false);
+    let result = rt.call_object_method_during_suspend(h, "update", args);
+    rt.host_mut().can_suspend = old;
+    result
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("Layer.update: {e}"))
+}
+
+pub(crate) fn after_redraw(rt: &mut Rt, h: ObjectHandle) -> anyhow::Result<()> {
+    after_draw(rt, h, None);
+    finish_draw(rt, h.0)
+}
+
 /// Queue nodes as one shared image job on the layer. Nodes referencing
 /// bitmap 0 need `bitmap`, the draw's single second input.
 fn submit(rt: &mut Rt, h: ObjectHandle, nodes: Vec<VectorNode>, bitmap: Option<Source>, what: &str) -> Result<()> {
@@ -414,6 +462,7 @@ fn submit(rt: &mut Rt, h: ObjectHandle, nodes: Vec<VectorNode>, bitmap: Option<S
     if nodes.is_empty() {
         return Ok(());
     }
+    let staged = record::stage(rt, h, &nodes, bitmap.as_ref())?;
     match bitmap {
         None => {
             let effect = serde_json::to_value(ImageEffect::VectorScene { nodes }).map_err(err)?;
@@ -426,6 +475,7 @@ fn submit(rt: &mut Rt, h: ObjectHandle, nodes: Vec<VectorNode>, bitmap: Option<S
             crate::image_api::begin_pair(rt, h, src, ImageEffect::VectorScenePair { nodes }, what)?;
         }
     }
+    if let Some(record) = staged { rt.host_mut().draws.records.insert(h.0, record); }
     Ok(())
 }
 /// Keep consecutive brushes sharing a texture in one scene. A solid brush
@@ -436,9 +486,11 @@ fn submit_appearance(rt: &mut Rt, h: ObjectHandle, infos: &[Info], nodes: Vec<Ve
     let mut passes = Vec::new();
     let mut group = Vec::new();
     let mut texture: Option<&Img> = None;
+    let mut sizes = Vec::new();
     for (info, node) in infos.iter().zip(nodes) {
         if let Some(next) = info.texture() {
             if let Some(prev) = texture.filter(|prev| prev.path != next.path) {
+                sizes.push(prev.size);
                 passes.push((prev.input.clone(), ImageEffect::VectorScenePair { nodes: std::mem::take(&mut group) }));
             }
             texture = Some(next);
@@ -447,7 +499,19 @@ fn submit_appearance(rt: &mut Rt, h: ObjectHandle, infos: &[Info], nodes: Vec<Ve
     }
     if let Some(last) = texture {
         passes.push((last.input.clone(), ImageEffect::VectorScenePair { nodes: group }));
-        crate::image_api::begin_with_inputs(rt, h, passes, what)
+        sizes.push(last.size);
+        let mut staged = rt.host().draws.records.get(&h.0).cloned();
+        if let Some(rec) = &mut staged {
+            let view = data(rt, h)?.view;
+            for ((input, effect), size) in passes.iter().zip(sizes) {
+                if let ImageEffect::VectorScenePair { nodes } = effect {
+                    rec.append(nodes.clone(), Some((input.clone(), size)), view).map_err(err)?;
+                }
+            }
+        }
+        crate::image_api::begin_with_inputs(rt, h, passes, what)?;
+        if let Some(record) = staged { rt.host_mut().draws.records.insert(h.0, record); }
+        Ok(())
     } else {
         submit(rt, h, group, None, what)
     }
@@ -456,10 +520,9 @@ fn submit_appearance(rt: &mut Rt, h: ObjectHandle, infos: &[Info], nodes: Vec<Ve
 /// with its offset, in order; the result is the union of transformed bounds.
 fn draw_commands(rt: &mut Rt, h: ObjectHandle, infos: &[Info], commands: Vec<C>, even_odd: bool, what: &str) -> Result<Variant> {
     let state = data(rt, h)?.clone();
-    check_update(rt, h, &state, "draw")?;
     let base = calc(&state)?;
     let (result, bounds) = render(rt, h, infos, commands, even_odd, base, matches!(state.smoothing, 2 | 4), what)?;
-    let _ = bounds;
+    if state.update_when_draw && bounds.is_some() { after_draw(rt, h, bounds); }
     Ok(result)
 }
 /// Paint `commands` with each entry under `base` and queue the job; returns
@@ -579,7 +642,7 @@ fn weight_stroke(fill: &paint::Fill, width: f32) -> crysirror_core::vector_scene
     VectorStroke {
         brush: fill.brush.clone(), width, cap: VectorLineCap::Round, join: VectorLineJoin::Round,
         miter_limit: 1., dash: vec![], dash_offset: 0., start_cap: None, end_cap: None,
-        inset: false, outset: false, compound: vec![], min_device_width: 0.,
+        inset: false, outset: false, side: 0, compound: vec![], min_device_width: 0.,
     }
 }
 /// StringFormat::GenericDefault measurement: the layout box adds 1/6 em on
@@ -630,7 +693,6 @@ fn draw_text(rt: &mut Rt, t: Option<ObjectHandle>, name: &str, a: Vec<Variant>) 
     // DrawString: only the first brush is used; the result is the measured
     // layout box through the drawing transform.
     let state = data(rt, h)?.clone();
-    check_update(rt, h, &state, "draw")?;
     let Some(info) = infos.iter().find(|i| matches!(i.paint, Paint::Fill(_))) else {
         return rect_object(rt, [0.; 4]);
     };
@@ -645,6 +707,7 @@ fn draw_text(rt: &mut Rt, t: Option<ObjectHandle>, name: &str, a: Vec<Variant>) 
     let result = rect_object(rt, bounds)?;
     let bitmap = info.texture().map(|t| Source::Asset(t.clone()));
     submit(rt, h, vec![node], bitmap, name)?;
+    if state.update_when_draw { after_draw(rt, h, Some(bounds)); }
     Ok(result)
 }
 fn transform_commands(commands: &[C], m: Affine2) -> Vec<C> {
@@ -665,7 +728,6 @@ fn transform_commands(commands: &[C], m: Affine2) -> Vec<C> {
 /// origin is the top-left of the first line.
 fn draw_vector_text(rt: &mut Rt, h: ObjectHandle, infos: &[Info], run: TextRun, at: [f32; 2], area: Option<([f32; 2], [f32; 2])>) -> Result<Variant> {
     let state = data(rt, h)?.clone();
-    check_update(rt, h, &state, "draw")?;
     let base = calc(&state)?;
     let aa = matches!(state.smoothing, 2 | 4);
     let mut commands = vec![];
@@ -694,6 +756,7 @@ fn draw_vector_text(rt: &mut Rt, h: ObjectHandle, infos: &[Info], run: TextRun, 
     }
     let result = rect_object(rt, bounds.unwrap_or([0.; 4]))?;
     submit_appearance(rt, h, infos, nodes, "drawString")?;
+    if state.update_when_draw && bounds.is_some() { after_draw(rt, h, bounds); }
     Ok(result)
 }
 /// Outline commands of each line (lines are laid out at multiples of the
@@ -715,7 +778,6 @@ fn split_lines(run: &TextRun) -> Vec<Vec<C>> {
 fn draw_image(rt: &mut Rt, h: ObjectHandle, src: Option<Source>, s: [f32; 4], map: Affine2, what: &str) -> Result<Variant> {
     let state = data(rt, h)?.clone();
     let Some(src) = src else { return rect_object(rt, [0.; 4]) };
-    check_update(rt, h, &state, "draw")?;
     let [sx, sy, sw, sh] = s;
     let base = calc(&state)?;
     let corners = [[0., 0.], [sw, 0.], [0., sh], [sw, sh]].map(|p| vector::transform_point(map, p));
@@ -725,7 +787,8 @@ fn draw_image(rt: &mut Rt, h: ObjectHandle, src: Option<Source>, s: [f32; 4], ma
         lo = [lo[0].min(p[0]), lo[1].min(p[1])];
         hi = [hi[0].max(p[0]), hi[1].max(p[1])];
     }
-    let result = rect_object(rt, [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]])?;
+    let bounds = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]];
+    let result = rect_object(rt, bounds)?;
     let size = match &src {
         Source::Asset(img) => img.size,
         Source::Layer(_, size) => *size,
@@ -753,6 +816,7 @@ fn draw_image(rt: &mut Rt, h: ObjectHandle, src: Option<Source>, s: [f32; 4], ma
     let m = vector::append_affine(map, base).map_err(err)?;
     let node = VectorNode::Path { commands, transform: m, fill: Some(brush), stroke: None, even_odd: false, anti_alias: matches!(state.smoothing, 2 | 4) };
     submit(rt, h, vec![node], Some(src), what)?;
+    if state.update_when_draw { after_draw(rt, h, Some(bounds)); }
     Ok(result)
 }
 fn image_member(rt: &mut Rt, t: Option<ObjectHandle>, name: &str, a: Vec<Variant>) -> Result<Variant> {
@@ -840,7 +904,7 @@ const GDI_ENUMS: &[(&str, i64)] = &[
     ("LineCapFlat", 0), ("LineCapSquare", 1), ("LineCapRound", 2), ("LineCapTriangle", 3), ("LineCapNoAnchor", 0x10),
     ("LineCapSquareAnchor", 0x11), ("LineCapRoundAnchor", 0x12), ("LineCapDiamondAnchor", 0x13), ("LineCapArrowAnchor", 0x14),
     ("LineJoinMiter", 0), ("LineJoinBevel", 1), ("LineJoinRound", 2), ("LineJoinMiterClipped", 3),
-    ("PenAlignmentCenter", 0), ("PenAlignmentInset", 1),
+    ("PenAlignmentCenter", 0), ("PenAlignmentInset", 1), ("PenAlignmentOutset", 2), ("PenAlignmentLeft", 3), ("PenAlignmentRight", 4),
     ("WrapModeTile", 0), ("WrapModeTileFlipX", 1), ("WrapModeTileFlipY", 2), ("WrapModeTileFlipXY", 3), ("WrapModeClamp", 4),
     ("MatrixOrderPrepend", 0), ("MatrixOrderAppend", 1),
     ("ImageTypeUnknown", 0), ("ImageTypeBitmap", 1), ("ImageTypeMetafile", 2),
@@ -864,7 +928,7 @@ const VECTOR_ENUMS: &[&str] = &[
     "LinearGradientModeForwardDiagonal", "LinearGradientModeBackwardDiagonal", "DashStyleSolid", "DashStyleDash",
     "DashStyleDot", "DashStyleDashDot", "DashStyleDashDotDot", "DashStyleCustom", "DashCapFlat", "DashCapRound",
     "DashCapTriangle", "LineCapNoAnchor", "LineCapSquareAnchor", "LineCapRoundAnchor", "LineCapDiamondAnchor",
-    "LineCapArrowAnchor", "PenAlignmentCenter", "PenAlignmentInset", "FontStyleRegular", "FontStyleBold",
+    "LineCapArrowAnchor", "PenAlignmentCenter", "PenAlignmentInset", "PenAlignmentOutset", "PenAlignmentLeft", "PenAlignmentRight", "FontStyleRegular", "FontStyleBold",
     "FontStyleItalic", "FontStyleBoldItalic", "FontStyleUnderline", "FontStyleStrikeout",
     "TextRenderingHintSystemDefault", "TextRenderingHintSingleBitPerPixelGridFit",
     "TextRenderingHintSingleBitPerPixel", "TextRenderingHintAntiAliasGridFit", "TextRenderingHintAntiAlias",
@@ -941,11 +1005,6 @@ fn install_layer(rt: &mut Rt, layer: ObjectHandle, flavor: Flavor) {
         for name in ["saveImage","getColorRegionRects"] {
             rt.register_object_native(layer,name,move |rt:&mut Rt,t,a:Vec<Variant>|crate::image_api::draw_capture(rt,t,a,name));
         }
-        for name in ["redrawRecord", "saveRecord", "loadRecord", "getRecordImage"] {
-            rt.register_object_native(layer, name, move |_rt: &mut Rt, _t, _a: Vec<Variant>| {
-                Err(unsupported(&format!("Layer.{name}"),"GDI+ EMF+ metafile recording"))
-            });
-        }
     } else {
         rt.register_object_native(layer, "drawStringArea", |rt: &mut Rt, t, a: Vec<Variant>| {
             argc(&a, 10)?;
@@ -964,22 +1023,28 @@ fn install_layer(rt: &mut Rt, layer: ObjectHandle, flavor: Flavor) {
             let run = shape_area(rt, &font, &text, wrap, size[0])?;
             draw_vector_text(rt, h, &infos, run, at, Some((size, align)))
         });
-        rt.register_object_native(layer, "getRecordImage", |_rt: &mut Rt, _t, _a: Vec<Variant>| {
-            Err(unsupported("Layer.getRecordImage", "recorded vector command images"))
-        });
     }
+    record::install(rt, layer, flavor);
     rt.register_object_native(layer, "clear", |rt: &mut Rt, t, a: Vec<Variant>| {
         argc(&a, 1)?;
         let h = this_of(rt, t, "Layer.clear")?;
         let l = rt.host().layer(h)?.clone();
-        let state = data(rt, h)?.clone();
-        check_update(rt, h, &state, "clear")?;
+        data(rt, h)?;
         if !l.has_image {
             return Err(err("not drawable layer type"));
         }
         let c = color(a[0].to_integer()?);
         rt.host_mut().canvas_op(serde_json::json!({"op":"clear","id":l.slot,"color":c}));
-        rt.host_mut().layer_mut(h)?.blank = c[3] == 0;
+        if let Some(rec) = rt.host_mut().draws.records.get_mut(&h.0) { rec.clear(c); }
+        let target = rt.host_mut().layer_mut(h)?;
+        target.blank = c[3] == 0;
+        target.image_source = Some(crysirror_core::image_processing::ImageInput::Solid {
+            size: [l.image_width as u32, l.image_height as u32], color: c
+        });
+        target.full_alpha = Some(c[3]);
+        if !has_builtin_update(rt, h) {
+            rt.call_object_method(h, "update", vec![])?;
+        }
         Ok(Variant::Void)
     });
     for name in [
@@ -1010,7 +1075,12 @@ fn install_layer(rt: &mut Rt, layer: ObjectHandle, flavor: Flavor) {
             let d = data(rt, h)?;
             let dest = if name.contains("View") { &mut d.view } else { &mut d.transform };
             // Matrix::Rotate/Scale/Translate(..., MatrixOrderAppend).
+            let previous = *dest;
             *dest = if name.starts_with("set") || name.starts_with("reset") { m } else { vector::append_affine(*dest, m).map_err(err)? };
+            if name.contains("View") && let Err(error) = record::redraw(rt, h) {
+                data(rt, h)?.view = previous;
+                return Err(error);
+            }
             Ok(Variant::Void)
         });
     }
@@ -1064,13 +1134,16 @@ fn install_layer(rt: &mut Rt, layer: ObjectHandle, flavor: Flavor) {
             ),
             (
                 "record",
-                |_, _| Ok(Variant::Integer(0)),
-                |_, _, v| {
-                    if v.is_truthy() {
-                        Err(unsupported("Layer.record", "recorded vector command images"))
-                    } else {
-                        Ok(())
-                    }
+                |rt, t| {
+                    let h = this_of(rt, t, "Layer.record")?;
+                    Ok(Variant::Integer(rt.host().draws.records.contains_key(&h.0) as i64))
+                },
+                |rt, t, v| {
+                    let h = this_of(rt, t, "Layer.record")?;
+                    data(rt, h)?;
+                    let records = &mut rt.host_mut().draws.records;
+                    if v.is_truthy() { records.entry(h.0).or_default(); } else { records.remove(&h.0); }
+                    Ok(())
                 },
             ),
         ],

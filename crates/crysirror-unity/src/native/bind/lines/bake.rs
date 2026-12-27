@@ -77,7 +77,24 @@ impl Ribbon {
             round: n("numCornerVertices", 0.).clamp(0., 256.) as usize,
         }
     }
-    fn mesh(&self, mut pts: Vec<Vec3>, facing: Vec3, transform: Mat4) -> R<MeshData> {
+    fn mesh(&self, pts: Vec<Vec3>, facing: Vec3, transform: Mat4) -> R<MeshData> {
+        self.mesh_with(pts, facing, transform, |t| {
+            let factor = if self.curve.keys.is_empty() {
+                1.
+            } else {
+                self.curve.evaluate(t)
+            };
+            (self.width * factor, self.color.evaluate(t))
+        })
+    }
+
+    fn mesh_with(
+        &self,
+        mut pts: Vec<Vec3>,
+        facing: Vec3,
+        transform: Mat4,
+        profile: impl Fn(f32) -> (f32, [f32; 4]),
+    ) -> R<MeshData> {
         let mut data = MeshData::default();
         if pts.iter().any(|p| !p.is_finite()) || !transform.is_finite() {
             return Err(host("invalid line geometry"));
@@ -135,14 +152,8 @@ impl Ribbon {
             } else {
                 before
             };
-            let width = self.width
-                * 0.5
-                * if self.curve.keys.is_empty() {
-                    1.
-                } else {
-                    self.curve.evaluate(t)
-                };
-            let color = self.color.evaluate(t);
+            let (width, color) = profile(t);
+            let width = width * 0.5;
             let start = i == 0 && !self.closed;
             let end = i == segments && !self.closed;
             let caps = (start || end) && self.caps > 0;
@@ -200,6 +211,22 @@ impl Ribbon {
         Ok(data)
     }
 }
+/// Particle trails share topology with TrailRenderer but use the system's
+/// MinMax curves for width and colour, evaluated along each individual strip.
+pub(in crate::native::bind) fn particle_strip(
+    points: Vec<Vec3>,
+    facing: Vec3,
+    transform: Mat4,
+    texture_mode: i32,
+    light: bool,
+    profile: impl Fn(f32) -> (f32, [f32; 4]),
+) -> R<MeshData> {
+    let mut strip = Ribbon::read(&Fields::default(), true);
+    strip.mode = texture_mode;
+    strip.light = light;
+    strip.mesh_with(points, facing, transform, profile)
+}
+
 pub(super) fn bake(
     e: &Engine,
     id: i32,

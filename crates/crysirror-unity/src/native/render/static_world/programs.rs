@@ -70,7 +70,7 @@ pub(crate) struct Programs {
     // it at frame completion. Parsed metadata is shared with the script API.
     blobs: HashMap<i32, shader::ProgramBlob>,
     translations: HashMap<(i32, Vec<String>, PassChoice), Option<Arc<Translated>>>,
-    packages: HashMap<(i32, u64, usize, bool, i32, Vec<String>, PassChoice), String>,
+    packages: HashMap<(i32, u64, (usize, usize), bool, i32, Vec<String>, PassChoice), String>,
     pub(crate) failures: BTreeSet<String>,
     draws: Draws,
     cubes: HashMap<i32, String>,
@@ -775,6 +775,9 @@ fn builtin(name: &str, f: &Frame, light: Option<super::DirectionalLight>, object
 /// A material or global property by name (colors converted to the
 /// project's color space as Unity uploads them).
 fn property(name: &str, m: &MaterialData, globals: &super::super::super::gfx::Gfx, linear: bool, gamma: &BTreeSet<String>, declared: &Declared, sizes: &dyn Fn(i32) -> Option<(u32, u32)>) -> Option<Value> {
+    if let Some(&v) = m.integers.get(name) {
+        return Some(Value::I([v; 4]));
+    }
     if let Some(&v) = m.floats.get(name) {
         return Some(Value::V(Vec4::splat(super::project_color(v, linear && gamma.contains(name)))));
     }
@@ -785,12 +788,18 @@ fn property(name: &str, m: &MaterialData, globals: &super::super::super::gfx::Gf
         } else { *c }));
     }
     if let Some((ty, c)) = declared.get(name) {
+        if *ty == 5 {
+            return Some(Value::I([c[0] as i32; 4]));
+        }
         let c = Vec4::from_array(*c);
         let convert = |x| super::project_color(x, linear && gamma.contains(name));
         return Some(Value::V(match ty {
             0 | 1 => Vec4::new(convert(c.x), convert(c.y), convert(c.z), c.w),
             _ => Vec4::splat(convert(c.x)),
         }));
+    }
+    if let Some(&v) = globals.global_integers.get(name) {
+        return Some(Value::I([v; 4]));
     }
     if let Some(v) = globals.global_floats.get(name) {
         return Some(Value::V(Vec4::splat(*v)));
@@ -959,7 +968,7 @@ struct Resolved {
 
 /// Resolved draws by (mesh, submesh, deformed, material, pass).
 #[derive(Default)]
-pub(crate) struct Draws(HashMap<(i32, usize, bool, i32, PassChoice), Resolved>);
+pub(crate) struct Draws(HashMap<(i32, (usize, usize), bool, i32, PassChoice), Resolved>);
 
 /// The deformation of a SkinnedMeshRenderer draw: its bone palette into
 /// the draw's object space and active blend shape (channel, frame, weight).
@@ -989,7 +998,7 @@ pub(crate) fn draw(
     client: crysirror_core::state::ClientId,
     frame: &Frame,
     mesh_id: i32,
-    submesh: usize,
+    selection: (usize, usize),
     material_id: i32,
     object: Mat4,
     deformation: Option<&Deformation>,
@@ -1016,6 +1025,7 @@ pub(crate) fn draw(
             let mut merged = (*base).clone();
             merged.colors.extend(b.colors.iter().map(|(k, v)| (k.clone(), *v)));
             merged.textures.extend(b.textures.iter().map(|(k, v)| (k.clone(), v.clone())));
+            merged.integers.extend(b.integers.iter().map(|(k, v)| (k.clone(), *v)));
             merged.floats.extend(b.floats.iter().map(|(k, v)| (k.clone(), *v)));
             merged.matrices.extend(b.matrices.iter().map(|(k, v)| (k.clone(), *v)));
             merged.arrays.extend(b.arrays.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1023,7 +1033,7 @@ pub(crate) fn draw(
         }
         None => base.clone(),
     };
-    let data = mesh::mesh(e, mesh_id)?;
+    let data = mesh::draw_mesh(e, mesh_id)?;
     let (center, extent) = data.bounds;
     let size = object.x_axis.truncate().abs() * extent.x + object.y_axis.truncate().abs() * extent.y + object.z_axis.truncate().abs() * extent.z;
     let center = object.transform_point3(center);
@@ -1031,12 +1041,12 @@ pub(crate) fn draw(
     let deformed = deformation.is_some();
     let light = frame.directionals.for_layer(layer);
     let receive_shadows = receive_shadows && light.is_some_and(|l| l.shadow.is_some());
-    let key = (mesh_id, submesh, deformed, material_id, choice);
+    let key = (mesh_id, selection, deformed, material_id, choice);
     let fresh = programs.draws.0.get(&key).is_some_and(|r| {
         Arc::ptr_eq(&r.material, &base) && r.block.as_ref().map(Arc::as_ptr) == block.as_ref().map(Arc::as_ptr) && r.mesh_revision == data.revision && r.keywords == frame.keywords && r.receive_shadows == receive_shadows && r.texture_ids.iter().all(|(n, id)| texture_id(e, &m, n, reflection) == *id)
     });
     if !fresh {
-        match resolve(programs, e, host, client, frame, &m, &data, mesh_id, submesh, deformed, receive_shadows, choice, reflection)? {
+        match resolve(programs, e, host, client, frame, &m, &data, mesh_id, selection, deformed, receive_shadows, choice, reflection)? {
             Some(mut r) => {
                 r.material = base.clone();
                 r.block = block.clone();
@@ -1149,7 +1159,7 @@ fn resolve(
     m: &Arc<MaterialData>,
     data: &super::super::super::gfx::MeshData,
     mesh_id: i32,
-    submesh: usize,
+    (submesh, level): (usize, usize),
     deformed: bool,
     receive_shadows: bool,
     choice: PassChoice,
@@ -1189,12 +1199,13 @@ fn resolve(
     let Some(t) = programs.translate(e, shader_id, &keywords, choice) else { return Ok(None) };
     let Some(sub) = data.submeshes.get(if sky { 0 } else { submesh }) else { return Ok(None) };
     ensure!(sub.topology == 0, "program draws need triangle submeshes");
+    let indices = data.lod_indices(if sky { 0 } else { submesh }, level).context("invalid mesh LOD interval")?;
     // Package: one tight stream per vertex input, the submesh indices.
-    let pkey = (mesh_id, data.revision, submesh, deformed, shader_id, keywords.iter().cloned().collect::<Vec<_>>(), choice);
+    let pkey = (mesh_id, data.revision, (submesh, level), deformed, shader_id, keywords.iter().cloned().collect::<Vec<_>>(), choice);
     let package = match programs.packages.get(&pkey).cloned() {
         Some(p) => p,
         // Positions etc. as 16-byte streams plus 4-byte indices.
-        None if !programs.reserve((data.positions.len() * 16 * t.vertex.inputs.len() + sub.indices.len() * 4 + if deformed { data.positions.len() * 32 + data.skin.as_ref().map_or(0, |k| k.shapes.iter().flat_map(|s| &s.frames).map(|(_, d)| d.len() * 40).sum()) } else { 0 }) as u64) => return Ok(None),
+        None if !programs.reserve((data.positions.len() * 16 * t.vertex.inputs.len() + indices.len() * 4 + if deformed { data.positions.len() * 32 + data.skin.as_ref().map_or(0, |k| k.shapes.iter().flat_map(|s| &s.frames).map(|(_, d)| d.len() * 40).sum()) } else { 0 }) as u64) => return Ok(None),
         None => {
             let mut bin = Vec::new();
             let mut streams = Vec::new();
@@ -1235,7 +1246,7 @@ fn resolve(
                 streams.push(sp::VertexStream { stride: 16, attributes: vec![sp::Attribute { location, format: sp::AttributeFormat::Float32x4, offset: 0 }], bytes: [start, bin.len() as u32] });
             }
             let start = bin.len() as u32;
-            for &i in &sub.indices {
+            for &i in indices {
                 bin.extend_from_slice(&(i + sub.base_vertex).to_le_bytes());
             }
             let indices = Some([start, bin.len() as u32]);
@@ -1282,7 +1293,7 @@ fn resolve(
             let bindings = layouts(&t.vertex, 0).chain(layouts(&t.fragment, 1)).collect();
             let package = ProgramPackage { vertex: t.vertex.wgsl.clone(), fragment: t.fragment.wgsl.clone(), streams, indices, vertex_count: n as u32, bindings, skin };
             let glb = sp::encode_package(&package, &bin)?;
-            let id = if mesh_id == i32::MIN { 0x6400_0000 + programs.packages.len() as u32 } else if mesh_id == i32::MIN + 1 { 0x6300_0100 } else if let PassChoice::Sky(pass) = choice { 0x6300_0000 + pass as u32 } else { 0x6100_0000u32 ^ ((mesh_id as u32).wrapping_mul(31).wrapping_add(submesh as u32) & 0x007f_ffff) ^ (u32::from(deformed) << 23) };
+            let id = if mesh_id == i32::MIN { 0x6400_0000 + programs.packages.len() as u32 } else if mesh_id == i32::MIN + 1 { 0x6300_0100 } else if let PassChoice::Sky(pass) = choice { 0x6300_0000 + pass as u32 } else { 0x6100_0000u32 ^ ((mesh_id as u32).wrapping_mul(31).wrapping_add(submesh as u32).wrapping_add((level as u32).wrapping_mul(0x10001)) & 0x007f_ffff) ^ (u32::from(deformed) << 23) };
             let path = match host.upload_model(client, id, &glb) {
                 Ok(p) => p.relative().to_owned(),
                 // The host's per-frame upload budget: retry next frame.
@@ -1412,6 +1423,21 @@ fn identical_blit_does_not_release_the_live_texture() {
     assert_eq!(programs.textures[&-7].0, 2);
     assert_eq!(programs.replace_texture(-7, 3, "b").as_deref(), Some("a"));
     assert_eq!(programs.textures.len(), 1);
+}
+
+#[test]
+fn integer_properties_reach_uniform_words_without_float_rounding() {
+    let mut g = crate::native::gfx::Gfx::default();
+    let mut m = MaterialData::default();
+    let p = Param { name: "_Mask".into(), offset: 4, array: 0, ty: 1, kind: ParamKind::Vector { dim: 1 } };
+    let mut words = [77; 3];
+    for (local, expected) in [(false, 0x40000001), (true, i32::MIN+3)] {
+        if local { m.integers.insert(p.name.clone(), expected); }
+        else { g.global_integers.insert(p.name.clone(), expected); }
+        let value = property(&p.name, &m, &g, true, &BTreeSet::new(), &Declared::default(), &|_| None).unwrap();
+        write(&mut words, &p, &value);
+        assert_eq!(words, [77, expected as u32, 77]);
+    }
 }
 
 #[test]

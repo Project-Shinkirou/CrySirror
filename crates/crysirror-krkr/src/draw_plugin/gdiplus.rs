@@ -63,6 +63,7 @@ fn stroke(p: GpPen) -> VectorStroke {
         end_cap: None,
         inset: p.alignment == 1,
         outset: p.alignment == 2,
+        side: match p.alignment { 3 => -1, 4 => 1, _ => 0 },
         compound: vec![],
         min_device_width: 0.,
     }
@@ -124,7 +125,13 @@ fn draw_image(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<V
     argc(&a, 1)?;
     let h = this_of(rt, t, "drawImage")?;
     let name = a[0].to_tjs_string()?;
-    let img = super::load_image(rt, &name).map_err(|e| TjsError::runtime(format!("cannot open : {name} ({e})")))?;
+    let img = super::load_image(rt, &name).map_err(|e| {
+        if e.kind == crysirror_tjs2::TjsErrorKind::ResourcePending {
+            e
+        } else {
+            TjsError::runtime(format!("cannot open : {name} ({e})"))
+        }
+    })?;
     let (x, y) = if a.len() >= 3 { (arg(&a, 1)?, arg(&a, 2)?) } else { (0., 0.) };
     let s = if a.len() >= 7 { [arg(&a, 3)?, arg(&a, 4)?, arg(&a, 5)?, arg(&a, 6)?] } else { [0., 0., img.size[0] as f32, img.size[1] as f32] };
     // Reuse the layerExDraw image path with an identity Graphics transform.
@@ -186,8 +193,8 @@ pub(crate) fn install(rt: &mut Rt) {
         methods(rt, h, &[
             ("setAlignment", |rt, t, a| pen_edit(rt, t, &a, "Pen.setAlignment", |p, v, _| {
                 p.alignment = match v.to_integer()? {
-                    n @ 0..=2 => n as u8,
-                    _ => return Err(crate::natives::unsupported("directed pen alignment", "left/right of path")),
+                    n @ 0..=4 => n as u8,
+                    _ => return Err(crate::natives::unsupported("pen alignment", "GDI+ values 0 through 4")),
                 };
                 Ok(())
             })),

@@ -4,12 +4,15 @@
 pub mod block_compressed;
 pub mod canvas2d;
 pub mod css_color;
+pub mod luca_cz;
 pub mod gradient_noise;
 pub mod clip_triangle;
 pub mod density;
 pub mod gpu_raster;
 pub mod mesh2d;
 pub mod mip_sampler;
+pub mod pixel_edit;
+pub mod qrcode;
 pub mod texture_batch;
 pub mod label_image;
 pub mod matte_span;
@@ -24,7 +27,7 @@ pub mod tile_compose;
 pub mod png_rows;
 pub mod palette_decode;
 pub mod pna;
-#[cfg(all(feature="rusqlite",not(target_arch="wasm32")))]
+#[cfg(all(feature="clip",not(target_arch="wasm32")))]
 pub mod clip;
 pub mod psd;
 mod layer_blend;
@@ -198,6 +201,7 @@ pub mod stored_mask;
 pub mod temporal_pattern;
 pub mod transition;
 pub mod vector;
+pub mod vector_record;
 pub mod integer_lines;
 pub mod vector_field;
 pub mod vector_scene;
@@ -679,3 +683,5 @@ pub fn encode_png_level(surface: &ImageSurface, level: u8) -> Result<Vec<u8>> {
     PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive).write_image(&surface.rgba, surface.width, surface.height, image::ColorType::Rgba8)?;
     Ok(out)
 }
+
+pub mod webp_encode;

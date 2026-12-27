@@ -361,6 +361,14 @@ image publication. Scene JSON validation is a bounded worker dependency; the
 owner installs only a ready VM and validated scene plan. Cancellation and failure
 leave the running VM/scene/audio unchanged and release unpublished reservations.
 
+Text dependencies may use static host aliases or canonical aliases of
+fonts already published by the target client. Commit preflight pins each
+dynamic face while checking its live registration. A retired or foreign
+handle cannot supply a new lease. The installed scene keeps its pins
+until replacement or until the owner observes that the scene no longer
+references those aliases. Detached preparations cannot register fonts.
+Framework snapshots exclude live original-restore font leases.
+
 This is separate from framework snapshots and old synchronous native imports.
 Pure audio replacement recipes now prepare detached decoders/sources through
 Core AudioReplacementJob. A scoped one-shot resource enters the restore plan;

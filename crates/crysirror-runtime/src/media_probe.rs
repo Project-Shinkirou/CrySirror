@@ -115,10 +115,11 @@ fn describe(owner: ClientId, reader: Arc<dyn AssetReader>, cancel: &Cancellation
         result.video_decoder = "sorenson-spark".into();
         result.has_audio = Some(stream.has_audio());
     } else if webm::is_input(&mut input)? {
-        let info = webm::info(input)?;
+        let demux = webm::Demuxer::new(input)?;
+        let info = &demux.info;
         result.size = [info.width, info.height];
-        result.container = "webm".into();
-        result.video_decoder = "vp8".into();
+        result.container = if demux.mvt().is_some() { "mvt" } else { "webm" }.into();
+        result.video_decoder = info.codec.trim_start_matches("V_").to_ascii_lowercase();
         result.has_audio = Some(info.has_audio);
         result.duration_ms = info.duration_ms;
         result.frame_ms = info.frame_ms;

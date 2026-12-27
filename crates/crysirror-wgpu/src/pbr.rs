@@ -3562,19 +3562,31 @@ impl PbrRenderer {
             env.hdr.as_deref(),
             encoder,
         )?;
-        let active_models: std::collections::HashSet<String> = scene
-            .instances
-            .iter()
-            .filter_map(|i| match &i.drawable {
+        // Queue the next generated GLBs before model_for joins the first
+        // import. Keep the order of draws, uploads and errors unchanged.
+        let mut active_models = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        let blocking = !assets.is_nonblocking();
+        for i in &scene.instances {
+            match &i.drawable {
                 PbrDrawable::Model { client, asset, .. }
-                | PbrDrawable::Scene { client, asset, .. } => Some(format!(
-                    "{client}@{}:{asset}",
-                    assets.revision(ClientId(*client))
-                )),
-                PbrDrawable::Terrain { client, spec } => Some(Self::terrain_key(*client, spec)),
-                _ => None,
-            })
-            .collect();
+                | PbrDrawable::Scene { client, asset, .. } => {
+                    let key = format!("{client}@{}:{asset}", assets.revision(ClientId(*client)));
+                    let cold = blocking && asset.starts_with("__crysirror/")
+                        && asset.ends_with(".glb") && !self.models.contains_key(&key);
+                    if active_models.insert(key) && cold {
+                        pending.push((*client, asset.as_str()));
+                    }
+                }
+                PbrDrawable::Terrain { client, spec } => {
+                    active_models.insert(Self::terrain_key(*client, spec));
+                }
+                _ => {}
+            }
+        }
+        const IMPORT_WINDOW: usize = 3;
+        let mut scheduled = 0;
+        let mut consumed = 0;
         self.models.retain(|key, _| active_models.contains(key));
         self.model_textures.prune();
         let mut ready_models = std::collections::HashSet::new();
@@ -3582,6 +3594,19 @@ impl PbrRenderer {
             match &inst.drawable {
                 PbrDrawable::Model { client, asset, .. }
                 | PbrDrawable::Scene { client, asset, .. } => {
+                    if pending.get(consumed) == Some(&(*client, asset.as_str())) {
+                        // Never enqueue past a failed request. The first-use
+                        // path reports any real error for that same instance.
+                        while scheduled < (consumed + IMPORT_WINDOW).min(pending.len()) {
+                            let (owner, path) = pending[scheduled];
+                            if !assets.prefetch_generated_model(ClientId(owner), path) {
+                                break;
+                            }
+                            scheduled += 1;
+                        }
+                        consumed += 1;
+                        scheduled = scheduled.max(consumed);
+                    }
                     if self.load_model(assets, *client, asset)? {
                         ready_models.insert((*client, asset.clone()));
                     }

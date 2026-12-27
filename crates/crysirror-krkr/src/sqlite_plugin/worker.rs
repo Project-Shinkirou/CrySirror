@@ -14,7 +14,7 @@ struct Job {
     progress: Arc<AtomicUsize>,
     reported: usize,
     abort: Arc<AtomicBool>,
-    task: Task<(Db, rusqlite::Result<Rows>)>,
+    task: Task<(Db, sqlite::Result<Rows>)>,
 }
 #[derive(Default)]
 pub(crate) struct Workers {
@@ -60,7 +60,7 @@ fn execute(
     progress: &AtomicUsize,
     abort: Arc<AtomicBool>,
     cancel: crysirror_tasks::Cancellation,
-) -> rusqlite::Result<Rows> {
+) -> sqlite::Result<Rows> {
     let mut ticks = 0;
     let stopped = abort.clone();
     c.progress_handler(
@@ -75,7 +75,7 @@ fn execute(
     }
     let mut stmt = c.prepare(sql)?;
     if stmt.readonly() == update {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(sqlite::Error::InvalidQuery);
     }
     let mut out = vec![];
     let mut budget = LIMIT;
@@ -98,7 +98,7 @@ fn execute(
                 let v: Value = row.get(i)?;
                 budget = budget
                     .checked_sub(cost(&v))
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                    .ok_or(sqlite::Error::InvalidQuery)?;
                 line.push(v);
             }
             out.push(line);
@@ -324,9 +324,9 @@ pub(crate) fn poll(rt: &mut Rt) -> anyhow::Result<()> {
             && rc == 101
             && let Some(path) = &d.path
         {
-            let image = d.conn.serialize(MAIN_DB)?;
+            let image = d.conn.snapshot()?;
             anyhow::ensure!(
-                image.len() <= LIMIT && rt.host().writes.len() < 64,
+                image.len() <= SAVE_LIMIT && rt.host().writes.len() < 64,
                 "SqliteThread write budget"
             );
             let write = rt.host().storage()?.begin_write(path, Arc::from(&*image))?;

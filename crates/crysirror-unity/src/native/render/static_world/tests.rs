@@ -55,6 +55,7 @@ pub(super) fn geometry() -> Geometry {
     );
     Geometry {
         mesh: 14,
+        level: 0,
         atlas: None,
         revision: 1,
         batch: None,
@@ -563,4 +564,33 @@ fn large_frames_are_encoded_as_several_batches_in_order() {
     assert_eq!(ops.len(), 5001);
     assert!(ops[..5000].iter().enumerate().all(|(i, op)| op["id"] == i));
     assert_eq!(ops[5000]["words"].as_array().unwrap().len(), 300_000);
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_UNITY_TEST_PLAYER and a working graphics device"]
+fn desktop_gpu_selects_one_procedural_mesh_level_per_renderer() -> anyhow::Result<()> {
+    use crate::native::gfx::MeshLods;
+    let mut d = mesh::from_mesh6(&crate::unity6::mesh(&serialized_triangle(), &|_| None)?);
+    let source = d.positions.clone();
+    d.positions = [-1.0, 1.0].into_iter().flat_map(|x| {
+        source.iter().map(move |p| *p * 0.7 + Vec3::X * x)
+    }).collect();
+    d.submeshes[0].indices = vec![0, 1, 2, 3, 4, 5];
+    d.lods = Some(Box::new(MeshLods {
+        count: 2,
+        ranges: vec![vec![[0, 3], [3, 3]]],
+    }));
+    d.recalculate_bounds();
+    let mut g = geometry();
+    for (level, red, clear) in [(0, 35, 93), (1, 93, 35)] {
+        let f = fields(&[("m_ForceMeshLod", Field::Int(level))]);
+        g.level = mesh_level(&f, d.lod_count());
+        let glb = textured_triangle(&d, &g, None)?;
+        let image = gpu_frame(
+            &glb, split_transform(Mat4::from_translation(Vec3::Z * 4.)).unwrap().0, None,
+        )?;
+        assert_eq!(pixel(&image, red, 64), [255, 0, 0, 255]);
+        assert_eq!(pixel(&image, clear, 64), [0, 0, 255, 255]);
+    }
+    Ok(())
 }

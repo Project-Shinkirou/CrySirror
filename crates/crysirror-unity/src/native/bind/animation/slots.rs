@@ -256,7 +256,7 @@ impl<'a> Root<'a> {
                     };
                     v[part % 2] = value;
                 }
-                w.mark_changed(transform);
+                w.mark_animated(transform, 1);
             }
             Slot::Field { id, path } => {
                 let object = if b.pptr { Some(object(e, vm, value)?) } else { None };

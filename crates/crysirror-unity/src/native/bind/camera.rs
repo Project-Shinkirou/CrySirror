@@ -162,7 +162,9 @@ fn clear_target(e: &Engine, vm: &mut Runtime, camera: i32, target: i32) -> R<i32
         ));
     }
     if matches!(flags, 1..=3) {
-        e.gfx()?.offscreen_depth.remove(&target);
+        let mut graphics=e.gfx()?;
+        graphics.offscreen_depth.remove(&target);
+        graphics.offscreen_stencil.remove(&target);
     }
     Ok(flags)
 }

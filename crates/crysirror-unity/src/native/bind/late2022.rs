@@ -12,6 +12,10 @@ fn me(e: &Engine, a: &[Value]) -> R<i32> {
 
 fn constant(vm: &mut Runtime, e: &Shared, ty: &str, name: &str, arity: usize, is_static: bool, value: Option<Value>) {
     if !vm.has_any_binding(ty, name, arity, is_static) {
+        #[cfg(test)]
+        if let Ok(handle) = e.managed_type(vm, ty) {
+            super::inventory::accessor(vm, handle.assembly, ty, name, arity, is_static, "constant");
+        }
         on(vm, e, ty, &[name], arity, is_static, move |_, _, _| Ok(value.clone()));
     }
 }
@@ -299,6 +303,8 @@ fn inert(vm: &mut Runtime, e: &Shared) {
                     _ => Zero::Int,
                 };
                 if !vm.has_any_binding(&owner, &method.name, arity, is_static) {
+                    #[cfg(test)]
+                    super::inventory::record(assembly, method, "typed-zero");
                     calls.push((owner.clone(), method.name.clone(), arity, is_static, zero));
                 }
             }

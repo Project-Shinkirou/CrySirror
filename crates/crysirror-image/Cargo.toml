@@ -7,7 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 png = "0.18"
-webp-lossy = { version = "=0.2.0", default-features = false }
+qrcodegen = "1.8.0"
+image-webp = "=0.2.5"
+webp-lossy = { path = "../../vendor/webp-lossy", features = ["vp8l"] }
 fax = "=0.2.7"
 gif = "0.13.3"
 jpeg-encoder = "=0.6.1"
@@ -16,6 +18,8 @@ half = "=2.7.1"
 anyhow.workspace = true
 serde.workspace = true
 image.workspace = true
+moxcms = { version = "=0.8.1", default-features = false }
+hayro = { version = "=0.10.0", default-features = false }
 crysirror-core.workspace = true
 crysirror-resource.workspace = true
 serde_json.workspace = true
@@ -30,4 +34,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 texture2ddecoder = "0.1.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rusqlite = { version = "=0.41.1", features = ["bundled", "hooks", "limits", "serialize"], optional = true }
+crysirror-sqlite-vfs = { path = "../crysirror-sqlite-vfs", optional = true }
+
+[features]
+clip = ["dep:crysirror-sqlite-vfs"]
+# Preserve the original feature name for downstream builds.
+rusqlite = ["clip"]

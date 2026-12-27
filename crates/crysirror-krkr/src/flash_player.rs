@@ -17,6 +17,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 mod gameswf;
+mod controls;
 pub(crate) use gameswf::install as install_gameswf;
 
 #[derive(Default)]
@@ -25,6 +26,7 @@ pub(crate) struct State {
 }
 struct Player {
     size: [u32; 2],
+    controls: controls::State,
     source: String,
     path: Option<VfsPath>,
     session: Option<InlineSwf>,
@@ -47,6 +49,7 @@ impl Player {
     fn new(size: [u32; 2]) -> Self {
         Self {
             size,
+            controls: Default::default(),
             source: String::new(),
             path: None,
             session: None,
@@ -220,11 +223,13 @@ fn size(a: &[V]) -> Result<[u32; 2]> {
 }
 fn open(rt: &mut Rt, t: Option<H>, source: String) -> Result<V> {
     let target = player(rt, t)?.size;
+    let settings = player(rt,t)?.controls.settings.clone();
     if source.is_empty() {
         if let Some((old, _)) = player(rt, t)?.frame.take() {
             rt.host_mut().retired_images.push(old);
         }
         *player(rt, t)? = Player::new(target);
+        player(rt,t)?.controls.settings=settings;
         return Ok(V::Integer(1));
     }
     if !rt.host().can_suspend {
@@ -242,6 +247,7 @@ fn open(rt: &mut Rt, t: Option<H>, source: String) -> Result<V> {
     }
     *player(rt, t)? = Player {
         path: Some(path),
+        controls: controls::State{settings,..Default::default()},
         source,
         ..Player::new(target)
     };
@@ -251,6 +257,7 @@ fn open(rt: &mut Rt, t: Option<H>, source: String) -> Result<V> {
 pub(crate) fn poll(rt: &mut Rt, host: &mut dyn HostServices, id: ClientId) -> anyhow::Result<bool> {
     let mut ready = true;
     let mut resume = None;
+    let mut reply = None;
     let now = host.now_ms();
     let state = rt.host_mut();
     for p in state.flash.players.values_mut() {
@@ -259,7 +266,11 @@ pub(crate) fn poll(rt: &mut Rt, host: &mut dyn HostServices, id: ClientId) -> an
             p.session = Some(if p.script.is_some() {
                 InlineSwf::start_with(host.storage(id)?, path.clone(), gameswf::OPTIONS)?
             } else {
-                InlineSwf::start(host.storage(id)?, path.clone(), p.playing)?
+                if p.overlay_gain.is_some() {
+                    InlineSwf::start(host.storage(id)?, path.clone(), p.playing)?
+                } else {
+                    InlineSwf::start_controlled(host.storage(id)?,path.clone(),p.controls.settings.clone())?
+                }
             });
         }
         let session = p.session.as_mut().unwrap();
@@ -282,7 +293,12 @@ pub(crate) fn poll(rt: &mut Rt, host: &mut dyn HostServices, id: ClientId) -> an
             if !f.pcm.is_empty() {
                 host.submit_pcm(id, InlineSwf::SAMPLE_RATE, &f.pcm)?;
             }
-            let rgba = if f.size == p.size {
+            p.controls.stage=f.size;
+            let rgba = if let Some(view)=p.controls.view {
+                crysirror_image::overlap_resample::sample_view(&crysirror_image::ImageSurface {
+                    width:f.size[0],height:f.size[1],rgba:f.rgba,
+                },p.size,view)?.rgba
+            } else if f.size == p.size {
                 f.rgba
             } else {
                 crysirror_image::overlap_resample::stepped_nearest(
@@ -334,6 +350,17 @@ pub(crate) fn poll(rt: &mut Rt, host: &mut dyn HostServices, id: ClientId) -> an
             }
             continue;
         }
+        if let Some(kind)=p.controls.wait {
+            match session.poll_command() {
+                Ok(None)=>{ready=false;continue;}
+                Ok(Some(v))=>{ p.controls.wait=None; reply=Some((kind,v)); p.refresh=true; }
+                Err(error)=>{
+                    p.controls.wait=None;
+                    p.controls.error=error.to_string();
+                    resume=Some(V::Void);
+                }
+            }
+        }
         let dt = p.last.map_or(0, |ms| now.saturating_sub(ms));
         if (p.frame.is_none() || p.refresh || (p.playing && dt > 0)) && session.tick(dt)? {
             p.last = Some(now);
@@ -341,6 +368,7 @@ pub(crate) fn poll(rt: &mut Rt, host: &mut dyn HostServices, id: ClientId) -> an
         }
         ready &= p.overlay_gain.is_some() || p.frame.is_some();
     }
+    if let Some((kind,v))=reply { resume=Some(controls::decode(rt,kind,v).map_err(|e|anyhow::anyhow!("{e}"))?); }
     if let Some(v) = resume {
         rt.set_resume_value(v);
     }
@@ -395,6 +423,7 @@ fn seek(p: &mut Player, n: i64) -> Result<()> {
     Ok(())
 }
 fn members(rt: &mut Rt, h: H) {
+    controls::install(rt,h);
     rt.register_object_native(h, "draw", draw);
     for name in [
         "clearMovie",

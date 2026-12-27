@@ -19,6 +19,9 @@ use anyhow::{bail, Context, Result};
 use crysirror_dotnet::{table, Assembly, Token};
 use std::collections::HashMap;
 
+#[cfg(feature = "il2cpp-guest")]
+pub(crate) mod guest;
+
 const MAX_DEPTH: usize = 10;
 const ALIGN: u32 = 0x4000;
 
@@ -36,6 +39,8 @@ enum Ty {
 }
 
 pub struct Generator<'a> {
+    #[cfg(feature = "il2cpp-guest")]
+    reflected: Vec<guest::Class>,
     asms: Vec<Assembly>,
     by_name: HashMap<String, (usize, u32)>,
     /// Attribute type names per (assembly, field row).
@@ -165,15 +170,26 @@ impl<'a> Generator<'a> {
             harvest(&mut harvested, tree);
         }
         let framework = vec![false; asms.len()];
-        Ok(Self { asms, by_name, field_attrs, harvested, _registry: registry, framework, generic_instances: true,
+        Ok(Self {
+            #[cfg(feature = "il2cpp-guest")]
+            reflected: Vec::new(),
+            asms, by_name, field_attrs, harvested, _registry: registry, framework, generic_instances: true,
             referenced: Default::default(), stable_references: true })
     }
 
     fn name_of(&self, asm: usize, row: u32) -> String {
+        #[cfg(feature = "il2cpp-guest")]
+        if asm == guest::IMAGE {
+            return self.reflected[row as usize].name.clone();
+        }
         self.asms[asm].type_name(Token { table: table::TYPE_DEF, row }).unwrap_or_default()
     }
 
     fn base_of(&self, asm: usize, row: u32) -> Result<Option<Ty>> {
+        #[cfg(feature = "il2cpp-guest")]
+        if asm == guest::IMAGE {
+            return Ok(self.reflected[row as usize].base.clone());
+        }
         let t = Token::from_u32(self.asms[asm].cell(table::TYPE_DEF, row, 3)?);
         if t.row == 0 {
             return Ok(None);
@@ -345,6 +361,11 @@ impl<'a> Generator<'a> {
                 }
                 if let Some(base) = self.base_of(*asm, *row)? {
                     if self.full_name(&base) == "System.Enum" {
+                        #[cfg(feature = "il2cpp-guest")]
+                        if *asm == guest::IMAGE {
+                            let repr = self.reflected[*row as usize].repr.as_ref().context("missing enum storage")?;
+                            return self.field(name, repr, level, depth, out, refs, false);
+                        }
                         let a = &self.asms[*asm];
                         let (fields, _) = a.members(*row)?;
                         for f in fields {
@@ -533,8 +554,11 @@ impl<'a> Generator<'a> {
         if self.framework.get(asm).copied().unwrap_or(false) || (!args.is_empty() && !self.generic_instances) {
             return Ok(false);
         }
-        let a = &self.asms[asm];
-        let flags = a.cell(table::TYPE_DEF, row, 0)?;
+        let flags = match asm {
+            #[cfg(feature = "il2cpp-guest")]
+            guest::IMAGE => self.reflected[row as usize].flags,
+            _ => self.asms[asm].cell(table::TYPE_DEF, row, 0)?,
+        };
         // Interface 0x20, abstract 0x80, serializable 0x2000.
         if flags & 0x20 != 0 || flags & 0x80 != 0 || flags & 0x2000 == 0 {
             return Ok(false);
@@ -559,6 +583,16 @@ impl<'a> Generator<'a> {
                     self.members(*ba, *br, &bargs, level, depth, out, refs)?;
                 }
             }
+        }
+        #[cfg(feature = "il2cpp-guest")]
+        if asm == guest::IMAGE {
+            for (name, field) in &self.reflected[row as usize].fields {
+                let mark = out.len();
+                if !self.field(name, field, level, depth, out, refs, false)? {
+                    out.truncate(mark);
+                }
+            }
+            return Ok(());
         }
         let a = &self.asms[asm];
         let (fields, _) = a.members(row)?;

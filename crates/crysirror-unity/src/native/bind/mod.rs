@@ -4,6 +4,7 @@
 //! 2018.2 and 2019.4 (`get_x_Injected`) spellings share one implementation.
 pub(crate) mod animation;
 mod binding_spans;
+mod hierarchy;
 pub(crate) mod assets;
 pub(crate) mod audio;
 pub(crate) mod auto;
@@ -11,16 +12,23 @@ pub(crate) mod camera;
 pub(crate) mod commandbuffer;
 mod early_wrappers;
 mod entity_ids;
+mod baselib_sync;
+mod baselib_time;
 mod rational_time;
 mod unity6;
 mod transform_handle;
 mod renamed6000;
 mod late6000;
+mod text_edit;
 pub(crate) mod late_misc;
 #[cfg(test)]
 mod early_objects_tests;
 #[cfg(test)]
+pub(crate) mod inventory;
+#[cfg(test)]
 mod probe_tests;
+#[cfg(test)]
+mod pre7_api_tests;
 mod framework18;
 pub(crate) mod generated_wrappers;
 mod historical_calls;
@@ -39,6 +47,7 @@ pub(crate) mod sprite_shape;
 pub(crate) mod core;
 pub(crate) mod graphics;
 pub(crate) mod graphics_format;
+pub(crate) mod graphics_state_collection;
 pub(crate) mod imgui;
 pub(crate) mod jobs;
 pub(crate) mod collections;
@@ -76,6 +85,7 @@ pub(crate) mod scenes;
 pub(crate) mod text;
 pub(crate) mod ui;
 pub(crate) mod values;
+mod player_buffer;
 pub(crate) mod web;
 mod unet;
 pub(crate) mod legacy_network;
@@ -123,6 +133,9 @@ use crysirror_dotnet::clr::{
     Runtime, Value,
     metadata::{MethodDef, TypeSig},
 };
+use std::sync::Arc;
+
+pub(super) type BindFn = Arc<dyn Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync>;
 
 pub(in crate::native::bind) fn matches_static_icall(method: &MethodDef, params: &[TypeSig], ret: &TypeSig) -> bool {
     const STATIC: u16 = 0x10;
@@ -148,7 +161,19 @@ pub(crate) fn on(
     names: &[&str],
     arity: usize,
     is_static: bool,
-    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static,
+    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + 'static,
+) {
+    on_arc(vm, engine, ty, names, arity, is_static, Arc::new(f));
+}
+
+fn on_arc(
+    vm: &mut Runtime,
+    engine: &Shared,
+    ty: &str,
+    names: &[&str],
+    arity: usize,
+    is_static: bool,
+    f: BindFn,
 ) {
     let release = generated_wrappers::release(&engine.unity_version);
     if release < 2017
@@ -171,7 +196,7 @@ fn on_type(
     names: &[&str],
     arity: usize,
     is_static: bool,
-    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static,
+    f: BindFn,
 ) {
     let managed_gui = release <= 3 && imgui::legacy::managed_class(ty);
     for &name in names {
@@ -184,10 +209,18 @@ fn on_type(
             for relay in relays {
                 let f = f.clone();
                 let out = relay.out.clone();
-                register(vm, engine, ty, &relay.name, relay.arity, true, move |e, vm, a| match &out {
-                    Some(ty) => early_wrappers::call_with_out(vm, ty, a, |vm, a| f(e, vm, a)),
-                    None => f(e, vm, a),
-                });
+                register(
+                    vm,
+                    engine,
+                    ty,
+                    &relay.name,
+                    relay.arity,
+                    true,
+                    Arc::new(move |e, vm, a| match &out {
+                        Some(ty) => early_wrappers::call_with_out(vm, ty, a, |vm, a| f(e, vm, a)),
+                        None => f(e, vm, a),
+                    }),
+                );
             }
             continue;
         }
@@ -203,7 +236,15 @@ fn on_type(
             }
             if release >= 6000 && generated_wrappers::extended_icall(vm, engine, ty, name, arity, is_static) {
                 let f = f.clone();
-                register(vm, engine, ty, name, arity + 1, is_static, move |e, vm, a| f(e, vm, &a[..a.len() - 1]));
+                register(
+                    vm,
+                    engine,
+                    ty,
+                    name,
+                    arity + 1,
+                    is_static,
+                    Arc::new(move |e, vm, a| f(e, vm, &a[..a.len() - 1])),
+                );
             }
             register(vm, engine, ty, name, arity, is_static, f.clone());
         } else {
@@ -267,15 +308,24 @@ pub(crate) fn on_defaulted(
     arity: usize,
     is_static: bool,
     defaults: &'static [i32],
-    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static,
+    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + 'static,
 ) {
-    on(vm, engine, ty, names, arity, is_static, f.clone());
+    let f: BindFn = Arc::new(f);
+    on_arc(vm, engine, ty, names, arity, is_static, f.clone());
     if generated_wrappers::release(&engine.unity_version) < 2017 {
-        on(vm, engine, ty, names, arity - defaults.len(), is_static, move |e, vm, a| {
-            let mut all = a.to_vec();
-            all.extend(defaults.iter().map(|v| Value::I32(*v)));
-            f(e, vm, &all)
-        });
+        on_arc(
+            vm,
+            engine,
+            ty,
+            names,
+            arity - defaults.len(),
+            is_static,
+            Arc::new(move |e, vm, a| {
+                let mut all = a.to_vec();
+                all.extend(defaults.iter().map(|v| Value::I32(*v)));
+                f(e, vm, &all)
+            }),
+        );
     }
 }
 
@@ -286,7 +336,7 @@ fn bind_forms(
     name: &str,
     arity: usize,
     is_static: bool,
-    f: &(impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + Clone + 'static),
+    f: &BindFn,
 ) {
     for form in native_forms::forms(vm, engine, ty, name, arity, is_static).unwrap_or_default() {
         if vm.has_any_binding(ty, &form.name, form.arity, form.is_static) {
@@ -294,9 +344,17 @@ fn bind_forms(
         }
         let f = f.clone();
         let shape = form.shape;
-        register(vm, engine, ty, &form.name, form.arity, form.is_static, move |e, vm, a| {
-            native_forms::call(vm, &shape, a, |vm, a| f(e, vm, a))
-        });
+        register(
+            vm,
+            engine,
+            ty,
+            &form.name,
+            form.arity,
+            form.is_static,
+            Arc::new(move |e, vm, a| {
+                native_forms::call(vm, &shape, a, |vm, a| f(e, vm, a))
+            }),
+        );
     }
 }
 
@@ -307,7 +365,7 @@ fn register(
     name: &str,
     arity: usize,
     is_static: bool,
-    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + 'static,
+    f: BindFn,
 ) {
     let label = format!("{ty}::{name}");
     let e = engine.clone();
@@ -325,13 +383,25 @@ fn native_error(e: &Engine, vm: &mut Runtime, label: &str, err: crysirror_dotnet
         Error::Managed { type_name, message, stack_trace }
             if stack_trace.is_empty() && type_name.starts_with("UnityEngine.") =>
         {
-            match e.managed_type(vm, &type_name).and_then(|ty| vm.guest_exception(&ty, &message)) {
-                Ok(exception) => exception,
+            match e.managed_type_if_loaded(vm, &type_name) {
+                Ok(Some(ty)) => vm.guest_exception(&ty, &message).unwrap_or_else(|error| error),
+                // Stripped players may lack the class in the CLR mirror. Keep
+                // the managed error so the guest can raise it in its own VM.
+                Ok(None) => Error::Managed { type_name, message, stack_trace },
                 Err(error) => error,
             }
         }
         other => other,
     }
+}
+
+#[test]
+fn stripped_exception_type_preserves_the_managed_error() {
+    let e = crate::native::session::empty_engine("2021.3.33f1", [1280, 720]);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let error = native_error(&e, &mut vm, "Transform::GetParent", crate::native::world::destroyed());
+    assert!(matches!(error, crysirror_dotnet::clr::Error::Managed { type_name, message, .. }
+        if type_name == "UnityEngine.MissingReferenceException" && message.contains("destroyed")));
 }
 
 pub(crate) use physics::body::joints::is_joint;
@@ -379,8 +449,16 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     assets::install(vm, engine);
     json::install(vm, engine);
     camera::install(vm, engine);
-    mesh::install(vm, engine);
+    let arrays = mesh::install(vm, engine);
+    if let Some(allocator) = &binding_spans {
+        text_edit::install(vm, engine, allocator, arrays.as_ref());
+    }
+    hierarchy::install(vm, engine, binding_spans.as_ref(), arrays.as_ref());
     material::install(vm, engine);
+    material::install_tracking(vm, engine, arrays.as_ref());
+    if let Some(allocator) = &binding_spans {
+        material::install_stack_query(vm, engine, allocator.clone());
+    }
     ui::install(vm, engine);
     msgpack::install(vm, engine);
     audio::install(vm, engine);
@@ -410,7 +488,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     playables::install(vm, engine);
     video::install(vm, engine);
     terrain::install(vm, engine);
-    physics2d::install(vm, engine);
+    physics2d::install(vm, engine, binding_spans.as_ref());
     lines::install(vm, engine);
     culling::install(vm, engine);
     cloth::install(vm, engine);
@@ -421,10 +499,11 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     analytics::install(vm, engine);
     misc_core::install(vm, engine);
     core_rest::install(vm, engine);
-    font_engine::install(vm, engine);
+    font_engine::install(vm, engine, arrays.as_ref());
     runtime_services::install(vm, engine);
     device_settings::install(vm, engine);
     ray_tracing::install(vm, engine);
+    graphics_state_collection::install(vm, engine);
     batch_renderer_group::install(vm, engine);
     uir::install(vm, engine);
     dsp::install(vm, engine);
@@ -439,6 +518,9 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     tiers::install(vm,engine);
     indirect::install(vm, engine);
     sprite_data::install(vm, engine);
+    if let Some(allocator) = &binding_spans {
+        sprite_data::blend::install(vm, engine, allocator);
+    }
     sprite_shape::install(vm, engine);
     // Constant-returning player internals no subsystem bound.
     release2020::install(vm, engine);
@@ -446,6 +528,8 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     leaves2022::install(vm, engine);
     release2023::install(vm, engine);
     entity_ids::install(vm, engine);
+    baselib_time::install(vm, engine);
+    baselib_sync::install(vm, engine);
     rational_time::install(vm, engine);
     unity6::install(vm, engine);
     renamed6000::install(vm, engine);

@@ -17,6 +17,14 @@ doctest = false
 name = "scene_only_bootstrap"
 path = "tests/scene_only_bootstrap.rs"
 
+[[test]]
+name = "native_media"
+path = "tests/native_media.rs"
+
+[[test]]
+name = "voice_session"
+path = "tests/voice_session.rs"
+
 [dependencies]
 crysirror-translation.workspace = true
 game-network = { package = "crysirror-network", path = "../crysirror-network", optional = true, default-features = false }
@@ -28,6 +36,7 @@ crysirror-core.workspace = true
 crysirror-runtime.workspace = true
 crysirror-resource.workspace = true
 crysirror-tasks.workspace = true
+crysirror-text.workspace = true
 rustc-hash = "2"
 bytemuck.workspace = true
 image.workspace = true

@@ -61,12 +61,12 @@ pub(super) struct Range {
     count: usize,
 }
 
-pub(super) fn ranges(vm: &mut Runtime, pointer: &Value, count: &Value) -> R<Vec<Range>> {
+pub(super) fn ranges(e: &Engine, vm: &mut Runtime, pointer: &Value, count: &Value) -> R<Vec<Range>> {
     let count = super::count(count)?;
     if count == 0 {
         return Ok(Vec::new());
     }
-    let raw = vm.read_native(pointer.as_native_int()? as usize, count * 16)?;
+    let raw = super::read_records(e, vm, pointer.as_native_int()? as usize, count, 16)?;
     raw.chunks_exact(16)
         .map(|r| {
             let field = |at| usize::try_from(read_i32(r, at)).map_err(|_| host("negative UIR draw range"));

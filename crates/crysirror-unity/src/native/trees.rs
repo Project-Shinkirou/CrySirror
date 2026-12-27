@@ -43,7 +43,7 @@ fn external_path(name: &str) -> String {
 /// Transform, Mesh, AnimationClip, TrailRenderer, RenderSettings, Light,
 /// LineRenderer and ParticleSystem contain every value type scripts share
 /// with engine classes: vectors, bounds, curves, gradients.
-const LAYOUTS_WITH_VALUE_TYPES: [i32; 8] = [4, 43, 74, 96, 104, 108, 120, 198];
+pub(crate) const LAYOUTS_WITH_VALUE_TYPES: [i32; 8] = [4, 43, 74, 96, 104, 108, 120, 198];
 
 struct Wanted {
     script: [u8; 16],
@@ -58,6 +58,24 @@ pub(crate) fn build(
     data_dir: &str,
     cancel: &dyn Fn() -> Result<()>,
     log: &mut Vec<String>,
+) -> Result<TreeRegistry> {
+    discover(storage, data_dir, cancel, log, None)
+}
+
+pub(crate) struct ScriptSample {
+    pub script: [u8; 16],
+    pub class: String,
+    pub assembly: String,
+    pub file: String,
+    pub path_id: i64,
+}
+
+pub(crate) fn discover(
+    storage: &dyn ClientStorage,
+    data_dir: &str,
+    cancel: &dyn Fn() -> Result<()>,
+    log: &mut Vec<String>,
+    mut deferred: Option<&mut Vec<ScriptSample>>,
 ) -> Result<TreeRegistry> {
     let mut registry = TreeRegistry::default();
     let mut classes = HashSet::new();
@@ -250,11 +268,26 @@ pub(crate) fn build(
         let Some(info) = target.object(w.script_path_id).copied() else { continue };
         let Ok(f) = target.decode_using(&info, &registry) else { continue };
         let (ns, class) = (f.string("m_Namespace").unwrap_or(""), f.string("m_ClassName").unwrap_or(""));
-        names.push((w.script, if ns.is_empty() { class.to_owned() } else { format!("{ns}.{class}") }));
+        let class = if ns.is_empty() { class.to_owned() } else { format!("{ns}.{class}") };
+        if let Some(out) = deferred.as_deref_mut() {
+            out.push(ScriptSample {
+                script: w.script, class,
+                assembly: f.string("m_AssemblyName").unwrap_or_default().to_owned(),
+                file: w.file.clone(), path_id: w.sample,
+            });
+        } else {
+            names.push((w.script, class));
+        }
+    }
+    if deferred.is_some() {
+        return Ok(registry);
     }
     let mut asms = Vec::new();
     let mut framework = Vec::new();
-    for dll in storage.list(Mount::Asset, &format!("{data_dir}/Managed"))? {
+    for dll in storage
+        .list(Mount::Asset, &format!("{data_dir}/Managed"))
+        .unwrap_or_default()
+    {
         if !dll.to_ascii_lowercase().ends_with(".dll") {
             continue;
         }
@@ -304,7 +337,7 @@ fn is_class_library(dll: &str) -> bool {
 
 /// Generic instance fields serialize from Unity 2020.1; stable reference
 /// ids start with 2021.2.
-fn since(version: &str, year: u32, release: u32) -> bool {
+pub(crate) fn since(version: &str, year: u32, release: u32) -> bool {
     let mut parts = version.split(['.', 'a', 'b', 'f', 'p']).map(|p| p.parse::<u32>().unwrap_or(0));
     let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
     (major, minor) >= (year, release)

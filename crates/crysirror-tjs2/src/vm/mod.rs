@@ -294,6 +294,10 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             self.runtime.call_depth = base_depth;
             return Err(missing_frame());
         };
+        let trace_base = self.runtime.trace_sites.len();
+        let site = |f: &CallFrame| (f.file_id, f.object_handle,
+            f.instructions.get(f.pc).map_or(0, |i| i.offset));
+        self.runtime.trace_sites.extend(stack.iter().map(site));
         // Keep the active frame in place across sequential instructions.
         // Only calls, returns, suspension or exception unwinding need the
         // caller stack; moving the full frame per opcode penalizes callbacks.
@@ -339,6 +343,15 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 break Err(error);
             }
 
+            if matches!(inst_opcode, 99..=102) {
+                let sites = &mut self.runtime.trace_sites;
+                sites.truncate(trace_base + stack.len());
+                // Also account for getters or operators that created script frames.
+                if sites.len() < trace_base + stack.len() {
+                    sites.extend(stack[sites.len()-trace_base..].iter().map(site));
+                }
+                sites.push((call_frame.file_id,call_frame.object_handle,inst_offset));
+            }
             match self.execute_instruction(InstructionContext {
                 object: &call_frame.object,
                 object_handle: call_frame.object_handle,
@@ -495,6 +508,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             let Some(parent) = stack.pop() else { break Err(missing_frame()) };
             call_frame = parent;
         };
+        self.runtime.trace_sites.truncate(trace_base);
         if result.is_err() {
             self.runtime.call_depth = base_depth;
         }
@@ -507,6 +521,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
         mut call_frame: CallFrame,
         stack: &mut Vec<CallFrame>,
     ) -> Result<()> {
+        self.runtime.localize_error(&mut error);
         // krkrz executes try-blocks so that runtime errors raised inside
         // them (including errors from nested calls) are converted into
         // exception objects and execution resumes at the catch address.
@@ -586,6 +601,9 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     ) -> Result<Option<Variant>> {
         match continuation {
             Continuation::Root => Ok(Some(value)),
+            Continuation::NativeReals { .. } => Err(TjsError::runtime(
+                "native outputs require an immediate caller",
+            )),
             Continuation::CallerRegister { dest } => {
                 if let Some(dest) = dest
                     && let Some(caller) = stack.last_mut()
@@ -975,7 +993,8 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             99 | 102 => {
                 self.runtime.native_caller_this = frame.this_obj;
                 let callee = frame.get(inst.operands[1])?;
-                let args = self.materialize_call_args(frame, object, inst.call_args.as_ref())?;
+                let mut direct = Vec::new();
+                let args = self.materialize_call_args(frame, object, inst.call_args.as_ref(), &mut direct)?;
                 let continuation = Continuation::CallerRegister {
                     dest: (inst.operands[0] != 0).then_some(inst.operands[0]),
                 };
@@ -985,7 +1004,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     args,
                     inst.opcode == 102,
                     continuation,
-                )? {
+                )?.write_arguments(frame, inst.call_args.as_ref(), &direct)? {
                     CallOutcome::Immediate(value, Continuation::CallerRegister { dest }) => {
                         if let Some(dest) = dest {
                             frame.set(dest, value)?;
@@ -1012,7 +1031,8 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 self.runtime.native_caller_this = frame.this_obj;
                 let object_value = frame.get(inst.operands[1])?;
                 let name = self.data_slot_string(object, inst.operands[2])?;
-                let args = self.materialize_call_args(frame, object, inst.call_args.as_ref())?;
+                let mut direct = Vec::new();
+                let args = self.materialize_call_args(frame, object, inst.call_args.as_ref(), &mut direct)?;
                 let continuation = Continuation::CallerRegister {
                     dest: (inst.operands[0] != 0).then_some(inst.operands[0]),
                 };
@@ -1022,7 +1042,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     args,
                     frame.this_obj,
                     continuation,
-                )? {
+                )?.write_arguments(frame, inst.call_args.as_ref(), &direct)? {
                     CallOutcome::Immediate(value, Continuation::CallerRegister { dest }) => {
                         if let Some(dest) = dest {
                             frame.set(dest, value)?;
@@ -1049,7 +1069,8 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 self.runtime.native_caller_this = frame.this_obj;
                 let object_value = frame.get(inst.operands[1])?;
                 let name = self.key_from_variant(&frame.get(inst.operands[2])?)?;
-                let args = self.materialize_call_args(frame, object, inst.call_args.as_ref())?;
+                let mut direct = Vec::new();
+                let args = self.materialize_call_args(frame, object, inst.call_args.as_ref(), &mut direct)?;
                 let continuation = Continuation::CallerRegister {
                     dest: (inst.operands[0] != 0).then_some(inst.operands[0]),
                 };
@@ -1059,7 +1080,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     args,
                     frame.this_obj,
                     continuation,
-                )? {
+                )?.write_arguments(frame, inst.call_args.as_ref(), &direct)? {
                     CallOutcome::Immediate(value, Continuation::CallerRegister { dest }) => {
                         if let Some(dest) = dest {
                             frame.set(dest, value)?;
@@ -1487,7 +1508,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
     }
 }
 
-fn line_column_for_utf16_offset(text: &str, utf16_offset: usize) -> (usize, usize) {
+pub(crate) fn line_column_for_utf16_offset(text: &str, utf16_offset: usize) -> (usize, usize) {
     let mut line = 1;
     let mut column = 1;
     let mut offset = 0;
@@ -1507,6 +1528,16 @@ fn line_column_for_utf16_offset(text: &str, utf16_offset: usize) -> (usize, usiz
 }
 
 impl DispatchFlags {
+    pub(crate) fn native(flags: u32) -> Self {
+        Self {
+            ensure: flags & 0x200 != 0,
+            must_exist: flags & 0x400 != 0,
+            ignore_prop: flags & 0x800 != 0,
+            hidden: flags & 0x1000 != 0,
+            ..Self::default()
+        }
+    }
+
     fn ensure() -> Self {
         Self {
             ensure: true,

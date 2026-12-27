@@ -553,6 +553,28 @@ impl Runtime {
         Ok(position(ao, ast)? == position(bo, bst)?)
     }
 
+    /// Equivalent of MemoryMarshal.AsBytes(array.AsSpan(0, count)).
+    /// Keep the original owner alive, and never reinterpret reference arrays.
+    pub fn array_byte_span(&mut self, array: &Value, count: i32, stride: i32) -> Result<Value> {
+        let byte = TypeHandle::builtin(5);
+        let mut bytes = self.builtin_type("System.Span`1");
+        bytes.generic_args = vec![byte.clone()].into();
+        if matches!(array, Value::Null) || count == 0 {
+            return self.span_from_array(&bytes, Value::Null, 0, None);
+        }
+        let element = match self.heap.get(array.as_object()?)? {
+            ObjectData::Array { element_type, .. } => element_type.clone(),
+            _ => return Err(invalid("byte view requires an array")),
+        };
+        if usize::try_from(stride).ok() != Some(self.memory_view_size(&element)?) {
+            return Err(invalid("byte view stride differs from element layout"));
+        }
+        let mut typed = bytes.clone();
+        typed.generic_args = vec![element.clone()].into();
+        let source = self.span_from_array(&typed, array.clone(), 0, Some(count))?;
+        self.memory_view_cast(&source, &element, &byte, &bytes)
+    }
+
     pub(crate) fn memory_view_cast(
         &mut self,
         input: &Value,

@@ -95,12 +95,21 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_malie::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    crysirror_mages::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
     crysirror_kid::adapter::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    crysirror_leaf::adapter::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_luca::adapter::register(&mut registry)?;
     crysirror_system_nnn::installed::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_system4::factory::register(&mut registry)?;
     crysirror_avg32::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_system35::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_system3::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_aoi::adapter::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -149,6 +158,14 @@ pub fn load_project(path: &Path) -> Result<Project> {
     for client in project.clients.iter().filter(|client|client.adapter=="system4") {
         serde_json::from_value::<crysirror_system4::worker_adapter::Config>(client.config.clone())?.validate()?;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_system35::ENGINE_ID) {
+        serde_json::from_value::<crysirror_system35::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_system3::ENGINE_ID) {
+        serde_json::from_value::<crysirror_system3::Config>(c.config.clone())?.validate()?;
+    }
     for client in project.clients.iter().filter(|client|client.adapter=="system-nnn") {
         serde_json::from_value::<crysirror_system_nnn::installed::Config>(client.config.clone())?.validate()?;
     }
@@ -194,8 +211,21 @@ pub fn load_project(path: &Path) -> Result<Project> {
     for c in project.clients.iter().filter(|c| c.adapter == "avg32") {
         serde_json::from_value::<crysirror_avg32::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_mages::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_mages::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_kid::adapter::ENGINE_ID) {
         serde_json::from_value::<crysirror_kid::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_luca::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_luca::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_leaf::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_leaf::adapter::Config>(c.config.clone())?.validate()?;
     }
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_aoi::ENGINE_ID) {
         serde_json::from_value::<crysirror_aoi::adapter::Config>(c.config.clone())?.validate()?;
@@ -620,10 +650,10 @@ pub fn materialize_canvases(renderer: &mut Renderer, rt: &mut Runtime) -> Result
         rt.prepare_target_images(|target,assets|renderer.render_target_readback(assets,target))?;
     }
     rt.prepare_world_photos(|scene,size,assets| renderer.world_photo(scene,size,assets));
-    rt.prepare_frame_captures(|rt| {
+    rt.prepare_scoped_frame_captures(|rt, omit| {
         let _span = profiler.span(frame, "canvas.frame_capture");
         // The whole presented frame: 3D world and PBR views as well as layers.
-        let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
+        let snapshot = rt.schedule_capture_snapshot(omit)?.wait(rt)?;
         renderer.set_scene3d(snapshot.simple.as_ref())?;
         renderer.set_pbr_scene(snapshot.pbr)?;
         renderer.set_engine_frame(snapshot.layers)?;

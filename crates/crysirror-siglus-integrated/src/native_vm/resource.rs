@@ -1085,6 +1085,11 @@ pub(crate) fn scene_packs(project_dir: &Path, configured: &Path) -> Result<patch
 /// The original lexer uses only the selected append. Never fall back to
 /// translations from a different append on save/load or return to menu.
 pub fn find_scene_pck_path_for_append(project_dir: &Path, append_dir: &str) -> Result<PathBuf> {
+    if append_dir.is_empty()
+        && let Some((scene, _)) = crate::host_scope::localized_pair(project_dir)
+    {
+        return Ok(scene_packs(project_dir, &scene)?.active);
+    }
     if append_dir.is_empty() && crate::host_scope::chinese_resources() {
         return resolve_windows_case_insensitive_file(&project_dir.join("Scene.chs"))?
             .context("selected Simplified Chinese scene pack is missing");
@@ -1141,6 +1146,11 @@ pub fn find_initial_gameexe_path(project_dir: &Path) -> Result<PathBuf> {
     let mut base = project_dir.to_path_buf();
     if !append.dir.is_empty() {
         base = base.join(&append.dir);
+    }
+    if append.dir.is_empty()
+        && let Some((_, gameexe)) = crate::host_scope::localized_pair(project_dir)
+    {
+        return Ok(gameexe);
     }
     for name in GAMEEXE_CANDIDATES {
         let candidate = base.join(name);

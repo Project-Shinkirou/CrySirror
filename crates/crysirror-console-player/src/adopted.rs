@@ -21,8 +21,8 @@ pub struct Adopted {
     window: VirtualWindow,
     canvas: [u32; 2],
     held: u64,
-    #[cfg(target_os = "horizon")]
-    switch_pad: Option<crysirror_core::service::ControllerInputSample>,
+    physical_pad: bool,
+    pad: Option<crysirror_core::service::ControllerInputSample>,
     #[cfg(target_os = "horizon")]
     switch_nd: bool,
     touch: Option<[f64; 2]>,
@@ -165,11 +165,19 @@ impl Adopted {
         let gpu = Arc::new(gpu);
         let shared = Arc::new(crysirror_wgpu::Gpu { adapter: gpu.adapter.clone(), device: gpu.device.clone(), queue: gpu.queue.clone() });
         crate::log("adopted: renderer: create");
-        let renderer = Renderer::new(shared, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut renderer = Renderer::new(shared.clone(), wgpu::TextureFormat::Rgba8UnormSrgb);
+        if let Err(e) = renderer.prepare_native_transitions(|src| gpu.prepare_canvas(src, src)) {
+            crate::log(&format!("extended composite transitions unavailable: {e}"));
+        }
         core.rt().host.mesh_frame_history = Some(renderer.mesh_frame_history_provider());
-        // No program device yet: script GLSL Canvas programs need validation of
-        // naga's GLSL frontend and Stencil8 targets on deko3d and GXM, so
-        // adapters keep their CPU reference devices here.
+        let physical_pad = core.rt().project.clients.iter().any(|c| c.adapter == "krkr");
+        if physical_pad {
+            let native = gpu.clone();
+            match crysirror_wgpu::program_device::ProgramDevices::precompiled(shared, move |vs, fs| native.prepare_canvas(vs, fs)) {
+                Ok(provider) => core.rt().host.program_device = Some(provider),
+                Err(e) => crate::log(&format!("Canvas using CPU built-ins: {e:#}")),
+            }
+        }
         core.rt().set_canvas_image_presenter(true);
         crate::log("adopted: settle");
         player::settle_vm_preparations(core.rt())?;
@@ -178,7 +186,7 @@ impl Adopted {
         #[cfg(target_os = "horizon")]
         let switch_nd = core.rt().project.clients.iter().any(|client| client.adapter == "naughty-dog");
         Ok(Self { core, renderer, gpu, window, canvas, held: 0,
-            #[cfg(target_os = "horizon")] switch_pad: None,
+            physical_pad, pad: None,
             #[cfg(target_os = "horizon")] switch_nd,
             touch: None, touch_down: false, engine, dump: None, tier: if cfg!(target_os = "vita") { crysirror_render_tier::Tier::Vita } else { crysirror_render_tier::Tier::SwitchHandheld }, tier_report: Vec::new() })
     }
@@ -200,14 +208,22 @@ impl Adopted {
     }
 
     /// Publish the actual selected libnx pad before the legacy navigation
-    /// mapping. Only ND consumes its two analog sticks and physical Start.
+    /// mapping. Only ND requests suppression of navigation aliases.
     #[cfg(target_os = "horizon")]
     pub(crate) fn switch_input(&mut self, connected: bool, buttons: u64, sticks: [i32; 4]) -> bool {
-        if !self.switch_nd {
-            return false;
+        if self.physical_pad {
+            self.pad = crate::controller::switch(connected, buttons, sticks);
+        } else if self.switch_nd {
+            self.pad = crate::switch_pad::sample(connected, buttons, sticks);
         }
-        self.switch_pad = crate::switch_pad::sample(connected, buttons, sticks);
-        true
+        self.switch_nd
+    }
+
+    #[cfg(target_os = "vita")]
+    pub(crate) fn vita_input(&mut self, input: Option<(u64, [u8; 4])>) {
+        if self.physical_pad {
+            self.pad = input.map(crate::controller::vita);
+        }
     }
 
     /// Display-pixel touch, mapped through the renderer's letterbox.
@@ -235,9 +251,8 @@ impl Adopted {
         *previous = input.buttons_down;
         let canvas = self.canvas;
         let sources = InputSourcesFrame { keyboard_pointer: input, ..Default::default() };
-        #[cfg(target_os = "horizon")]
-        let sources = if self.switch_nd {
-            InputSourcesFrame { controller_backend: true, controllers: self.switch_pad.iter().cloned().collect(), ..sources }
+        let sources = if self.physical_pad || self.is_switch_nd() {
+            InputSourcesFrame { controller_backend: true, controllers: self.pad.iter().cloned().collect(), ..sources }
         } else {
             sources
         };

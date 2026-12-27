@@ -228,6 +228,10 @@ fn font_faces(vm: &mut Runtime, e: &Shared) {
         Ok(member(vm, &v, "fontInstanceID")?.as_i64()?)
     }
     for (name, arity, value_result) in calls {
+        if matches!(name.as_str(), "IsColorFontFace_FontFaceHandle_Internal" | "IsVariableFontFace_FontFaceHandle_Internal") {
+            // These queries also accept a missing or closed handle.
+            continue;
+        }
         let base = name.replace(MARK, "");
         if name.starts_with("UnloadFontFace") {
             on(vm, e, OWNER, &[&name], arity, STATIC, |e, vm, a| {

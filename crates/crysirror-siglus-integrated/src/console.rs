@@ -52,7 +52,7 @@ impl Session {
             font_face_index: 0,
             font: None,
         };
-        crate::adapter::install_scope_with(&config, &resource_root, system_font)?;
+        crate::adapter::install_scope_with(&config, &resource_root, system_font, None)?;
         let renderer = Renderer::new(display.0, display.1).context("Siglus console renderer")?;
         let mut host = SiglusHost::new_with_renderer_sync(SiglusHostConfig::new(resource_root), renderer)?;
         let (lw, lh) = host.logical_size();

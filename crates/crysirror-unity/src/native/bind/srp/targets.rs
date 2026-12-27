@@ -105,7 +105,13 @@ fn output(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Output> {
         }
         -2 | -1 => match entity_ids::field(vm, v, &["m_InstanceID", "m_EntityId"])? {
             0 => Ok(Output::Internal),
-            id => of_texture(e, id),
+            instance => {
+                // Command buffers encode the public instance ID, including for
+                // resources that have been unloaded and subsequently reloaded.
+                let id = e.world()?.generation_from_instance_id(instance)
+                    .ok_or_else(crate::native::world::destroyed)?;
+                of_texture(e, id)
+            }
         },
         1 => Ok(e.gfx()?.srp.output),
         2 => Ok(Output::Scene),
@@ -145,14 +151,58 @@ pub(super) fn select(e: &Engine, output: Output) -> R<()> {
     if let Output::Texture(id) = output {
         rendertexture::ensure_pixels(e, id)?;
     }
-    e.gfx()?.srp.output = output;
+    let mut g = e.gfx()?;
+    g.srp.output = output;
+    g.srp.region.viewport = None;
     Ok(())
 }
 
 /// Whether the view and projection last set map a quad straight to the target.
-fn covers_target(e: &Engine) -> R<bool> {
-    let g = e.gfx()?;
-    Ok(g.gl.projection * g.gl.model_view == Mat4::IDENTITY)
+fn blit_mesh(e: &Engine, vm: &mut Runtime, mat: &Value, block: Option<&MaterialData>) -> R<bool> {
+    let global = {
+        let g = e.gfx()?;
+        if g.gl.projection * g.gl.model_view != Mat4::IDENTITY { return Ok(false); }
+        g.global_textures.contains_key("_BlitTexture")
+    };
+    if block.is_some_and(|b| b.textures.get("_BlitTexture").is_some_and(|t| t.texture.is_some())) {
+        return Ok(true);
+    }
+    if !global { return Ok(false); }
+    let id = e.world()?.id(mat)?;
+    let material = material::material(e, vm, id)?;
+    Ok(match material.shader {
+        Some(id) => material::shader_name(e,id)?.contains("Blit"),
+        None => false,
+    })
+}
+
+fn clear_stencil(e:&Engine,target:i32,value:u8)->R<()>{
+    if !rendertexture::has_stencil(e,target)? || value==0 {
+        e.gfx()?.offscreen_stencil.remove(&target);
+        return Ok(());
+    }
+    rendertexture::ensure_pixels(e,target)?;
+    let mut g=e.gfx()?;
+    let pixels=&g.textures[&target];
+    let len=pixels.width as usize*pixels.height as usize;
+    let data=g.offscreen_stencil.entry(target).or_default();
+    data.clear();
+    data.try_reserve(len).map_err(|_|host("offscreen stencil allocation failed"))?;
+    data.resize(len,value);
+    Ok(())
+}
+
+fn clear_depth(e: &Engine, target: i32, value: f32) -> R<()> {
+    if props::get_num(e,target,"m_Depth",0.)? <= 0. { return Ok(()); }
+    rendertexture::ensure_pixels(e, target)?;
+    let mut g = e.gfx()?;
+    let pixels = &g.textures[&target];
+    let len = pixels.width as usize * pixels.height as usize;
+    let depth = g.offscreen_depth.entry(target).or_default();
+    depth.clear();
+    depth.try_reserve(len).map_err(|_| host("offscreen depth allocation failed"))?;
+    depth.resize(len, value.clamp(0.,1.));
+    Ok(())
 }
 
 fn copy(e: &Engine, source: Output, target: Output, material: Option<i32>, scale: Vec2, offset: Vec2) -> R<()> {
@@ -232,8 +282,19 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
         }
         "ClearRenderTarget" | "ClearRenderTargetSingle_Internal" => {
             // Flags: 1 color, 2 depth, 4 stencil; two booleans before 2021.2.
-            let (color, at) = if matches!(a[1], Value::Struct(_)) { (a[0].as_i32()? & 1 != 0, 1) } else { (bool_arg(&a[1])?, 2) };
+            let (color, depth, stencil, at) = if matches!(a[1], Value::Struct(_)) {
+                let flags = a[0].as_i32()?;
+                (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, 1)
+            } else {
+                (bool_arg(&a[1])?, bool_arg(&a[0])?, bool_arg(&a[0])?, 2)
+            };
             let output = e.gfx()?.srp.output;
+            if stencil && let Output::Texture(id) = output {
+                clear_stencil(e, id, a.get(at+2).map(Value::as_i32).transpose()?.unwrap_or(0) as u8)?;
+            }
+            if depth && let Output::Texture(id) = output {
+                clear_depth(e, id, a.get(at+1).map(f32_arg).transpose()?.unwrap_or(1.))?;
+            }
             if color && let Output::Texture(id) = output {
                 let color = e.layouts.color(vm, &a[at])?;
                 rendertexture::clear_color(e, id, color)?;
@@ -282,6 +343,12 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
         "ClearRenderTargetMulti_Internal" => {
             let first = crate::native::bind::renamed6000::elements(vm, &a[1])?.into_iter().next();
             let output = e.gfx()?.srp.output;
+            if a[0].as_i32()? & 4 != 0 && let Output::Texture(id) = output {
+                clear_stencil(e, id, a[3].as_i32()? as u8)?;
+            }
+            if a[0].as_i32()? & 2 != 0 && let Output::Texture(id) = output {
+                clear_depth(e, id, f32_arg(&a[2])?)?;
+            }
             if a[0].as_i32()? & 1 != 0 && let (Output::Texture(id), Some(color)) = (output, first) {
                 let color = e.layouts.color(vm, &color)?;
                 rendertexture::clear_color(e, id, color)?;
@@ -323,6 +390,15 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
             }
             graphics::copy_texture(e, &args)?;
         }
+        "SetViewport" | "EnableScissorRect" => {
+            let rect = e.layouts.rect(vm, &a[0])?;
+            if !rect.iter().all(|v| v.is_finite()) { return Err(host("invalid raster region")); }
+            let mut g = e.gfx()?;
+            if name == "SetViewport" { g.srp.region.viewport = Some(rect); }
+            else { g.srp.region.scissor = Some(rect); }
+        }
+        "DisableScissorRect" => e.gfx()?.srp.region.scissor = None,
+        "SetInvertCulling" => e.gfx()?.gl.invert_culling = bool_arg(&a[0])?,
         "SetViewProjectionMatrices" => {
             let (view, projection) = (e.layouts.mat4(vm, &a[0])?, e.layouts.mat4(vm, &a[1])?);
             let mut g = e.gfx()?;
@@ -340,12 +416,18 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
         "Internal_DrawMesh" => {
             let output = e.gfx()?.srp.output;
             match output {
-                _ if covers_target(e)? => blit_draw(e, a, block, output)?,
+                Output::Scene | Output::Texture(_) if blit_mesh(e, vm, &a[2], block)? => blit_draw(e, a, block, output)?,
                 Output::Scene => {
                     let matrix = e.layouts.mat4(vm, &a[1])?;
                     graphics::queue_mesh(e, vm, &a[0], a[3].as_i32()?, matrix, &a[2])?;
                 }
-                Output::Texture(_) => e.warn("CommandBuffer.DrawMesh into a texture is not drawn"),
+                Output::Texture(target) => {
+                    let mesh = e.world()?.id(&a[0])?;
+                    let matrix = e.layouts.mat4(vm, &a[1])?;
+                    let mat = e.world()?.id(&a[2])?;
+                    let region = e.gfx()?.srp.region;
+                    graphics::offscreen::command(e,vm,target,mesh,a[3].as_i32()?,&[matrix],mat,a[4].as_i32()?,None,block,region)?;
+                }
                 Output::Internal | Output::Unset => {}
             }
         }
@@ -355,17 +437,23 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
             let mesh = crate::native::bind::renderer::renderer_mesh(e, vm, renderer)?;
             let class = e.world()?.obj(renderer)?.class;
             match (output, mesh) {
-                (Output::Scene, Some(mesh)) if class == 23 => {
+                (Output::Scene | Output::Texture(_), Some(mesh)) if class == 23 => {
                     let matrix = {
                         let w = e.world()?;
                         let owner = w.owner(renderer)?;
                         w.world_matrix(w.transform_of(owner)?)?
                     };
-                    let mesh = e.world()?.wrapper(mesh)?;
-                    graphics::queue_mesh(e, vm, &mesh, a[2].as_i32()?, matrix, &a[1])?;
+                    if let Output::Texture(target) = output {
+                        let mat = e.world()?.id(&a[1])?;
+                        let region = e.gfx()?.srp.region;
+                        graphics::offscreen::command(e,vm,target,mesh,a[2].as_i32()?,&[matrix],mat,a[3].as_i32()?,Some(renderer),None,region)?;
+                    } else {
+                        let mesh = e.world()?.wrapper(mesh)?;
+                        graphics::queue_mesh(e, vm, &mesh, a[2].as_i32()?, matrix, &a[1])?;
+                    }
                 }
                 (Output::Internal | Output::Unset, _) | (_, None) => {}
-                _ => e.warn("CommandBuffer.DrawRenderer of a skinned mesh or into a texture is not drawn"),
+                _ => e.warn("CommandBuffer.DrawRenderer of a non-static renderer is not drawn"),
             }
         }
         // (mesh, submesh, material, pass, matrices, count, properties)
@@ -373,13 +461,19 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
             let output = e.gfx()?.srp.output;
             match output {
                 Output::Scene => {
-                    let matrices = vm.array_values(&a[4])?;
-                    for matrix in matrices.iter().take(a[5].as_i32()?.max(0) as usize) {
+                    for matrix in rows.first().ok_or_else(|| host("missing instance matrices"))? {
                         let matrix = e.layouts.mat4(vm, matrix)?;
                         graphics::queue_mesh(e, vm, &a[0], a[1].as_i32()?, matrix, &a[2])?;
                     }
                 }
-                Output::Texture(_) => e.warn("CommandBuffer.DrawMeshInstanced into a texture is not drawn"),
+                Output::Texture(target) => {
+                    let mesh = e.world()?.id(&a[0])?;
+                    let mat = e.world()?.id(&a[2])?;
+                    let region = e.gfx()?.srp.region;
+                    let matrices = rows.first().ok_or_else(|| host("missing instance matrices"))?
+                        .iter().map(|v| e.layouts.mat4(vm,v)).collect::<R<Vec<_>>>()?;
+                    graphics::offscreen::command(e,vm,target,mesh,a[1].as_i32()?,&matrices,mat,a[3].as_i32()?,None,block,region)?;
+                }
                 Output::Internal | Output::Unset => {}
             }
         }
@@ -424,3 +518,6 @@ mod tests {
         assert_eq!(classify("_OutlineMask"), None);
     }
 }
+
+#[cfg(test)]
+mod pixel_tests;

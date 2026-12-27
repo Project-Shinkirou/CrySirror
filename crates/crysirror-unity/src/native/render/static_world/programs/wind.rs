@@ -540,7 +540,7 @@ mod tests {
             &m,
             data,
             1,
-            0,
+            (0, 0),
             false,
             false,
             super::super::PassChoice::Forward,

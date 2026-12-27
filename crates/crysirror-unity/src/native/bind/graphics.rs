@@ -28,6 +28,7 @@ pub(crate) fn render_events(e: &Engine, vm: &mut Runtime) -> R<()> {
     for (callback, event) in events {
         vm.call_delegate(callback.object(), &[Value::I32(event)])?;
     }
+    crate::native::render::static_world::skinned_buffers::collect(e, vm)?;
     super::mesh::release_stale_views(e, vm)
 }
 

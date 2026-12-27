@@ -51,6 +51,9 @@ struct Allocation {
     layout: Layout,
     length: usize,
     kind: AllocationKind,
+    // Optional per-page access for domain storage only. These are guest
+    // permissions, never executable mappings of host memory.
+    access: Option<Box<[u8]>>,
 }
 
 impl Allocation {
@@ -73,7 +76,31 @@ impl Allocation {
             layout,
             length,
             kind,
+            access: None,
         })
+    }
+
+    // Called after locate has checked the byte range.
+    fn check_page_access(&self, start: usize, count: usize, write: bool) -> Result<()> {
+        if let Some(access) = &self.access
+            && count != 0
+            && access[start / 4096..=(start + count - 1) / 4096].iter()
+                .any(|flags| flags & if write { 2 } else { 1 } == 0)
+        {
+            return Err(managed("System.AccessViolationException", "guest page access denied"));
+        }
+        Ok(())
+    }
+
+    fn readable_end(&self, start: usize) -> usize {
+        if let Some(access) = &self.access {
+            for (index, flags) in access.iter().enumerate().skip(start / 4096) {
+                if flags & 1 == 0 {
+                    return (index * 4096).max(start);
+                }
+            }
+        }
+        self.length
     }
 
     fn bytes(&self) -> &[u8] {
@@ -301,6 +328,33 @@ impl Runtime {
         (allocation.kind == AllocationKind::DomainStorage).then_some(allocation.length)
     }
 
+    /// Change access to complete 4 KiB guest pages in one adapter-owned block.
+    /// Discard zeros the range before publication. Neither the allocation nor
+    /// its generation changes, so existing views see subsequent transitions.
+    pub fn protect_domain_pages(
+        &mut self, address: usize, length: usize, read: bool, write: bool, discard: bool,
+    ) -> Result<()> {
+        let (base, offset) = self.native_memory.locate(address, length)
+            .ok_or_else(|| invalid("unknown domain page range"))?;
+        let block = self.native_memory.allocations.get_mut(&base).unwrap();
+        if block.kind != AllocationKind::DomainStorage || length == 0
+            || (address | offset | length | block.length) & 4095 != 0
+        {
+            return Err(invalid("expected page-aligned domain storage"));
+        }
+        if block.access.is_none() {
+            let mut flags = buffer(block.length / 4096)?;
+            flags.fill(3);
+            block.access = Some(flags.into_boxed_slice());
+        }
+        if discard {
+            block.bytes_mut()[offset..offset + length].fill(0);
+        }
+        block.access.as_mut().unwrap()[offset / 4096..(offset + length) / 4096]
+            .fill(u8::from(read) | (u8::from(write) << 1));
+        Ok(())
+    }
+
     /// Release adapter-owned storage at its allocation base. Guest-side
     /// Marshal and NativeMemory allocations have separate ownership.
     pub fn release_domain_storage(&mut self, base: usize) -> Result<()> {
@@ -310,6 +364,10 @@ impl Runtime {
     /// Write a byte pattern to a validated guest range, including pin mirrors.
     pub fn fill_guest_memory(&mut self, address: usize, value: u8, count: usize) -> Result<()> {
         self.native_memory_validate(address, count)?;
+        if let Some((base, offset)) = self.native_memory.locate(address, count) {
+            // Reject the entire fill before its first chunk changes a writable page.
+            self.native_memory.allocations[&base].check_page_access(offset, count, true)?;
+        }
         let block = [value; 4096];
         let mut offset = 0;
         while offset < count {
@@ -348,6 +406,7 @@ impl Runtime {
             .ok_or_else(|| invalid("expired native buffer borrow"))?;
         let end = borrow.offset.checked_add(borrow.length)
             .ok_or_else(|| invalid("native buffer borrow range overflow"))?;
+        allocation.check_page_access(borrow.offset, borrow.length, false)?;
         let bytes = allocation.bytes().get(borrow.offset..end)
             .ok_or_else(|| invalid("native buffer borrow range changed"))?;
         let mut out = buffer(borrow.length)?;
@@ -515,6 +574,7 @@ impl Runtime {
             return Ok(Vec::new());
         }
         if let Some((base, offset)) = self.native_memory.locate(address, count) {
+            self.native_memory.allocations[&base].check_page_access(offset, count, false)?;
             if let Some(mirror) = self.native_mirror_snapshot(base)? {
                 return Ok(mirror[offset..offset + count].to_vec());
             }
@@ -536,6 +596,7 @@ impl Runtime {
             return Ok(Vec::new());
         }
         if let Some((base, offset)) = self.native_memory.locate(address, count) {
+            self.native_memory.allocations[&base].check_page_access(offset, count, false)?;
             if let Some(mirror) = self.native_mirror_snapshot(base)? {
                 return Ok(mirror[offset..offset + count].to_vec());
             }
@@ -563,8 +624,10 @@ impl Runtime {
             if let Some(raw) = self.native_mirror_snapshot(base)? {
                 return crate::heap::terminated_native_bytes(&raw[offset..], unit, maximum);
             }
+            let block = &self.native_memory.allocations[&base];
+            block.check_page_access(offset, unit, false)?;
             return crate::heap::terminated_native_bytes(
-                &self.native_memory.allocations[&base].bytes()[offset..],
+                &block.bytes()[offset..block.readable_end(offset)],
                 unit,
                 maximum,
             );
@@ -586,6 +649,7 @@ impl Runtime {
             return Ok(());
         }
         if let Some((base, offset)) = self.native_memory.locate(address, bytes.len()) {
+            self.native_memory.allocations[&base].check_page_access(offset, bytes.len(), true)?;
             if self.native_mirror_write(base, offset, bytes)? {
                 return Ok(());
             }

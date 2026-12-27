@@ -162,6 +162,10 @@ impl Managers {
             unity_version: setup.unity_version,
             build_target,
             physics_2d: Default::default(),
+            graphics_state_collections: Default::default(),
+            mipmap_limit_groups: Default::default(),
+            audio_containers: Default::default(),
+            low_level_physics2d: Default::default(),
             natives: Mutex::new((HashMap::new(), 0)),
             screen: Mutex::new(setup.canvas),
             settings: Mutex::new(bind::runtime::Settings { quality, ..Default::default() }),
@@ -198,9 +202,12 @@ impl Managers {
             vfx: Mutex::new(vfx),
             captures: Mutex::default(),
             probes: Default::default(),
+            culling: Default::default(),
+            yoga: Default::default(),
             late_settings: Default::default(),
             marker_blocks: Default::default(),
             font_engine: Default::default(),
+            text_faces: Default::default(),
             services: Default::default(),
             device_settings: Default::default(),
             uir: Default::default(),
@@ -223,6 +230,36 @@ impl Managers {
 #[cfg(test)]
 pub(crate) fn empty_engine(version: &str, canvas: [u32; 2]) -> Shared {
     empty_engine_for_target(version, canvas, None)
+}
+
+#[cfg(test)]
+pub(crate) fn empty_engine_with_storage(
+    version: &str,
+    canvas: [u32; 2],
+    storage: Arc<dyn ClientStorage>,
+) -> Shared {
+    let setup = Setup {
+        host_font: None,
+        script_aliases: Default::default(),
+        catalog: Default::default(),
+        storage,
+        data_dir: String::new(),
+        registry: TreeRegistry::default(),
+        build_scenes: vec![],
+        unity_version: version.into(),
+        canvas,
+        log: vec![],
+        identity: crate::player_settings::ApplicationInfo {
+            product: String::new(),
+            company: String::new(),
+            version: None,
+            cloud_project: None,
+            build_guid: None,
+            pro_build: None,
+        },
+    };
+    let files = Files::new(setup.storage.clone(), "", TreeRegistry::default());
+    Managers::default().into_engine(setup, files)
 }
 
 #[cfg(test)]
@@ -283,8 +320,19 @@ impl Session {
     }
 
     pub fn start_with_services(
+        vm: &mut Runtime, setup: Setup, callbacks: &[Callback], now: u64,
+        services: Option<Arc<dyn crate::player::LegacyServices>>,
+    ) -> Result<Self> {
+        Self::start_with_hook(vm, setup, callbacks, now, services, |_, _| Ok(()))
+    }
+
+    /// Starts a player session, invoking `before_managed` right after
+    /// `bind::install` has populated the CLR handlers and before any managed
+    /// startup callback or scene script executes.
+    pub fn start_with_hook<G>(
         vm: &mut Runtime, mut setup: Setup, callbacks: &[Callback], now: u64,
         services: Option<Arc<dyn crate::player::LegacyServices>>,
+        before_managed: impl FnOnce(&Shared, &mut Runtime) -> Result<G>,
     ) -> Result<Self> {
         let mut files = Files::new(setup.storage.clone(), &setup.data_dir, std::mem::take(&mut setup.registry));
         files.select_original_player(vm, &setup.unity_version);
@@ -337,6 +385,7 @@ impl Session {
             engine.settings()?.publisher = services;
         }
         bind::install(vm, &engine);
+        let _hook_guard = before_managed(&engine, vm)?;
         let missing = std::env::var_os("CRYSIRROR_UNITY_ICALL_REPORT");
         let inventory = std::env::var_os("CRYSIRROR_UNITY_ICALL_MATRIX");
         if missing.is_some() || inventory.is_some() {
@@ -351,6 +400,8 @@ impl Session {
         let handle = e.world().map_err(anyhow::Error::from)?.new_scene(&name, &first, 0);
         e.world().map_err(anyhow::Error::from)?.active_scene = handle;
         bind::tasks::start(e, vm).context("install the main-thread synchronization context")?;
+        bind::physics2d::low_level::settings::load_project(e, vm, managers_index)
+            .context("load low-level 2D physics project settings")?;
         for c in callbacks.iter().filter(|c| c.phase != 0) {
             initialize(vm, c).with_context(|| format!("Unity startup phase {} {}!{}.{}::{}", c.phase, c.assembly, c.namespace, c.class, c.method))?;
         }
@@ -413,7 +464,8 @@ impl Session {
     pub fn present(&mut self, vm: &mut Runtime, host: &mut dyn crysirror_core::service::HostServices, client: crysirror_core::state::ClientId) -> Result<Option<Vec<u8>>> {
         let e = &*self.engine;
         bind::rendertexture::prune(e, vm)?;
-        let frame = super::render::frame(e, vm)?;
+        let mut frame = super::render::frame(e, vm)?;
+        super::render::alpha_pages::prepare(e, host, client, &mut frame.groups)?;
         let mut ops = Vec::new();
         let mut ids = Vec::new();
         for (i, (order, rect, color)) in frame.clears.iter().enumerate() {

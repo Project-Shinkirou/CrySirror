@@ -6,18 +6,42 @@ use super::*;
 
 pub(crate) fn release_stale_views(e: &Engine, vm: &mut Runtime) -> R<()> {
     let mut gfx = e.gfx()?;
-    if gfx.plugin_mesh_views.is_empty() {
+    if gfx.plugin_mesh_views.is_empty() && gfx.weight_views.is_empty()
+        && gfx.skin_views.is_empty() && gfx.bind_pose_views.is_empty() {
         return Ok(());
     }
     let gfx = &mut *gfx;
     let meshes = &gfx.meshes;
     let mut status = Ok(());
+    gfx.device_meshes.retain(|id, (rev, _)| meshes.get(id).is_some_and(|m| *rev == m.revision));
+    gfx.skin_views.retain(|id, (revision, weights, counts)| {
+        if meshes.get(id).is_some_and(|m| m.revision == *revision) { return true; }
+        for addr in [*weights, *counts] {
+            if let Err(err) = vm.release_domain_storage(addr) { status = Err(err); }
+        }
+        false
+    });
+    gfx.bind_pose_views.retain(|id, (revision, address)| {
+        if meshes.get(id).is_some_and(|m| m.revision == *revision) { return true; }
+        if let Err(err) = vm.release_domain_storage(*address) { status = Err(err); }
+        false
+    });
+    gfx.weight_views.retain(|(id, _), (revision, address)| {
+        if meshes.get(id).is_some_and(|m| m.revision == *revision) { return true; }
+        if let Err(err) = crate::native::bind::compute::forget_view(e, *address)
+            .and_then(|_| vm.release_domain_storage(*address)) {
+            status = Err(err);
+            return true;
+        }
+        false
+    });
     gfx.plugin_mesh_views
         .retain(|(id, _), (revision, address)| {
             if meshes.get(id).is_some_and(|m| m.revision == *revision) {
                 return true;
             }
-            if let Err(err) = vm.release_domain_storage(*address) {
+            if let Err(err) = crate::native::bind::compute::forget_view(e, *address)
+                .and_then(|_| vm.release_domain_storage(*address)) {
                 status = Err(err);
                 return true;
             }

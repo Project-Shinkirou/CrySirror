@@ -63,14 +63,22 @@ fn passes(e: &Engine, vm: &mut Runtime) -> R<Bracket> {
         return Ok(Bracket::Legacy(p));
     }
     let u = e.managed_type(vm, "UnityEngine.GUIUtility")?;
-    let ev = e.managed_type(vm, "UnityEngine.Event")?;
+    // In 6000.7 Event lives in UICommon. The IMGUI module registers
+    // current-event and control resolvers from this companion's .cctor.
+    let master = "UnityEngine.EventIMGUIBindings";
+    let (ev, event_type) = match e.managed_type_if_loaded(vm, master)? {
+        Some(ty) => (ty, master),
+        None => (e.managed_type(vm, "UnityEngine.Event")?, "UnityEngine.Event"),
+    };
     let m = [
         vm.find_method(u.assembly, "UnityEngine.GUIUtility", "BeginGUI", 3)?,
-        vm.find_method(u.assembly, "UnityEngine.GUIUtility", "EndGUI", 1)?,
+        // In 6000.7 the managed EndGUI() chooses Layout itself.
+        vm.find_method(u.assembly, "UnityEngine.GUIUtility", "EndGUI", 1)
+            .or_else(|_| vm.find_method(u.assembly, "UnityEngine.GUIUtility", "EndGUI", 0))?,
         // The display index operand came with multi-display events.
-        match vm.find_method(ev.assembly, "UnityEngine.Event", "Internal_MakeMasterEventCurrent", 1) {
+        match vm.find_method(ev.assembly, event_type, "Internal_MakeMasterEventCurrent", 1) {
             Ok(m) => m,
-            Err(_) => vm.find_method(ev.assembly, "UnityEngine.Event", "Internal_MakeMasterEventCurrent", 0)?,
+            Err(_) => vm.find_method(ev.assembly, event_type, "Internal_MakeMasterEventCurrent", 0)?,
         },
     ];
     e.bags()?.passes = Some(m.clone());
@@ -200,7 +208,12 @@ fn pass(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: event::De
             };
             crate::native::lifecycle::guarded(e, vm, "GUIUtility.BeginGUI", |vm| vm.invoke(begin, &[Value::I32(0), owner, Value::I32(1)]))?;
             run(e, vm, id)?;
-            crate::native::lifecycle::guarded(e, vm, "GUIUtility.EndGUI", |vm| vm.invoke(end, &[Value::I32(1)]))?;
+            let args: &[Value] = if vm.assembly(end.assembly)?.method(end.token)?.signature.params.is_empty() {
+                &[]
+            } else {
+                &[Value::I32(1)]
+            };
+            crate::native::lifecycle::guarded(e, vm, "GUIUtility.EndGUI", |vm| vm.invoke(end, args))?;
             {
                 let mut g = gui(e)?;
                 let depth = g.depth;
@@ -1027,4 +1040,55 @@ pub(crate) mod test_hooks {
         }
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires original UnityEngine.CoreModule"]
+fn original_graphics_draw_texture_repaint() -> anyhow::Result<()> {
+    use crate::managed::{Fields, Value as Field};
+    use crate::native::{bind, session, world::{Kind, Asset}};
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in [
+        "mscorlib", "netstandard", "UnityEngine.SharedInternalsModule",
+        "UnityEngine.ManagedKernelModule", "UnityEngine.ScriptingModule",
+        "UnityEngine.CoreModule", "UnityEngine.IMGUIModule",
+    ] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() { vm.load_assembly(&std::fs::read(file)?)?; }
+    }
+    let e = session::empty_engine_for_target(
+        &std::env::var("UNITY_FRAMEWORK_VERSION")?, [640, 360], Some(24),
+    );
+    bind::install(&mut vm, &e);
+    let ty = e.managed_type(&vm, "UnityEngine.Texture2D")?;
+    let texture = vm.new_object(&ty)?;
+    let id = {
+        let mut w = e.world()?;
+        let id = w.allocate_id(false);
+        let fields = Fields(vec![("m_Width".into(), Field::Int(32)), ("m_Height".into(), Field::Int(32))]);
+        w.insert(&mut vm, id, texture, 28, ty.clone(), "Image".into(),
+            Kind::Asset(Asset { source: None, fields: Some(fields) }))?;
+        id
+    };
+    let draw = vm.find_method(ty.assembly, "UnityEngine.Graphics", "DrawTexture", 2)?;
+    let rect = e.layouts.new_rect(&mut vm, [20., 40., 150., 60.])?;
+    reset_draw_state(&e, 0)?;
+    gui(&e)?.in_gui = true;
+    for repaint in [false, true] {
+        gui(&e)?.repaint = repaint;
+        vm.invoke(draw.clone(), &[rect.clone(), Value::Object(texture)])?;
+        assert_eq!(gui(&e)?.draws.len(), usize::from(repaint));
+    }
+    let g = gui(&e)?;
+    let batch = &g.draws[0];
+    assert_eq!(batch.texture, Some(id));
+    assert_eq!(batch.polys.len(), 1);
+    let q = &batch.polys[0];
+    assert_eq!(q.len(), 4);
+    assert_eq!(q[0].p, Vec2::new(20., 320.));
+    assert_eq!(q[2].p, Vec2::new(170., 260.));
+    assert_eq!(q[0].uv, Vec2::new(0., 1.));
+    assert_eq!(q[2].uv, Vec2::new(1., 0.));
+    Ok(())
 }

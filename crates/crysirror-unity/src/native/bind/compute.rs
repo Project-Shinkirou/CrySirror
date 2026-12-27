@@ -28,14 +28,48 @@ pub(crate) struct Buffer {
     counter: u32,
     /// `GraphicsBuffer.UsageFlags` or `ComputeBufferMode`.
     usage: i32,
+    owner: Owner,
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Standalone,
+    Mesh(i32, Option<i32>, u64),
+    Skin,
 }
 
 fn buffers(e: &Engine) -> R<MutexGuard<'_, BTreeMap<isize, Buffer>>> {
     e.compute_buffers.lock().map_err(|_| host("ComputeBuffer lock"))
 }
 
-fn new_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32) -> R<isize> {
-    static NEXT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0x4342_0000);
+static NEXT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0x4342_0000);
+
+pub(super) fn mesh_view(e: &Engine, base: usize, count: usize, stride: usize, kind: i32,
+    mesh: (i32, Option<i32>, u64)) -> R<isize> {
+    let p = NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+    buffers(e)?.insert(p, Buffer { count, stride, kind, base, counter: 0, usage: 0, owner: Owner::Mesh(mesh.0, mesh.1, mesh.2) });
+    Ok(p)
+}
+
+pub(crate) fn skin_view(e: &Engine, base: usize, count: usize, stride: usize, kind: i32) -> R<isize> {
+    let p = NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+    buffers(e)?.insert(p, Buffer { count, stride, kind, base, counter: 0, usage: 0, owner: Owner::Skin });
+    Ok(p)
+}
+
+pub(crate) fn forget_view(e: &Engine, base: usize) -> R<()> {
+    buffers(e)?.retain(|_, b| matches!(b.owner, Owner::Standalone) || b.base != base);
+    Ok(())
+}
+
+fn written(e: &Engine, vm: &mut Runtime, b: Buffer) -> R<()> {
+    if let Owner::Mesh(id, stream, revision) = b.owner {
+        super::mesh::write_view(e, vm, id, stream, revision, b.base, b.count * b.stride)?;
+    }
+    Ok(())
+}
+
+pub(super) fn new_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32) -> R<isize> {
     if count <= 0 || stride <= 0 || stride % 4 != 0 {
         return Err(host(format!("ComputeBuffer count {count} stride {stride} is invalid")));
     }
@@ -44,7 +78,7 @@ fn new_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32) 
     let mut table = buffers(e)?;
     let p = NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
     let base = vm.allocate_domain_storage(bytes, 16)?;
-    table.insert(p, Buffer { count: count as usize, stride: stride as usize, kind, base, counter: 0, usage: 0 });
+    table.insert(p, Buffer { count: count as usize, stride: stride as usize, kind, base, counter: 0, usage: 0, owner: Owner::Standalone });
     Ok(p)
 }
 
@@ -59,12 +93,21 @@ fn range(b: Buffer, offset: usize, size: usize) -> R<usize> {
     Ok(b.base + offset)
 }
 
+/// Guest-visible byte range for direct BRG loads. BufferHandle is opaque.
+pub(super) fn batch_range(e: &Engine, id: u32, offset: u32, size: u32) -> R<(usize,usize)> {
+    let b = buffers(e)?.get(&(id as isize)).copied().ok_or_else(||host("released batch GraphicsBuffer"))?;
+    let offset = offset as usize;
+    let available = (b.count*b.stride).checked_sub(offset).ok_or_else(||host("invalid batch offset"))?;
+    let size = if size==0 { available } else { size as usize };
+    Ok((range(b,offset,size)?,size))
+}
+
 fn lookup(e: &Engine, vm: &mut Runtime, value: &Value) -> R<Buffer> {
     let p = ptr(vm, value)?;
     buffers(e)?.get(&p).copied().ok_or_else(|| host("released buffer handle"))
 }
 
-pub(super) fn readback_range(e: &Engine, vm: &mut Runtime, value: &Value, slice: Option<(i32,i32)>) -> R<Option<(usize, usize)>> {
+pub(crate) fn readback_range(e: &Engine, vm: &mut Runtime, value: &Value, slice: Option<(i32,i32)>) -> R<Option<(usize, usize)>> {
     let b = lookup(e, vm, value)?;
     let (size, offset) = slice.unwrap_or(((b.count * b.stride) as i32, 0));
     if size <= 0 || offset < 0 { return Ok(None); }
@@ -73,6 +116,30 @@ pub(super) fn readback_range(e: &Engine, vm: &mut Runtime, value: &Value, slice:
 
 fn transfer(e: &Engine, vm: &mut Runtime, a: &[Value], upload: bool) -> R<Option<Value>> {
     let b = lookup(e, vm, &a[0])?;
+    // 6000.5+ passes a byte span over the full array. Offsets and
+    // counts are still in elements, including for nonzero partial reads.
+    if let Value::Struct(span) = &a[1] {
+        let width = index(&a[5])?;
+        if width == 0 || span.ty.generic_args.as_slice() != [vm.builtin("System.Byte")] {
+            return Err(host("expected a byte span with a positive element size"));
+        }
+        let (begin, size) = transfer_range(index(&a[2])?, index(&a[4])?, width)?;
+        let (offset, _) = transfer_range(index(&a[3])?, index(&a[4])?, width)?;
+        let address = range(b, offset, size)?;
+        let mut image = vm.span_image(&a[1])?;
+        let end = begin.checked_add(size).ok_or_else(|| host("buffer transfer overflow"))?;
+        let section = image.get_mut(begin..end).ok_or_else(|| host("buffer exceeds array span"))?;
+        if size != 0 {
+            if upload {
+                vm.write_native(address, section)?;
+                written(e, vm, b)?;
+            } else {
+                section.copy_from_slice(&vm.read_native(address, size)?);
+                vm.span_assign_image(&a[1], &image)?;
+            }
+        }
+        return Ok(None);
+    }
     let array = a[1].as_object()?;
     let (len, ty) = match vm.heap.get(array)? {
         ObjectData::Array { elements, element_type, .. } => (elements.len(), element_type.clone()),
@@ -99,6 +166,7 @@ fn transfer(e: &Engine, vm: &mut Runtime, a: &[Value], upload: bool) -> R<Option
             vm.write_byref(&r, value)?;
         }
     }
+    if upload && size != 0 { written(e, vm, b)?; }
     Ok(None)
 }
 
@@ -256,6 +324,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let dest = range(b, to, size)?;
             let src = (a[1].as_native_int()? as usize).checked_add(from).ok_or_else(|| host("native buffer offset overflow"))?;
             vm.move_guest_memory(dest, src, size)?;
+            if size != 0 { written(e, vm, b)?; }
             Ok(None)
         });
         // No native graphics buffer object is exposed.
@@ -267,7 +336,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, GB, &["InitBuffer"], 3, true, |e, vm, a| Ok(Some(Value::NativeInt(new_buffer(e, vm, a[1].as_i32()?, a[2].as_i32()?, a[0].as_i32()?)?))));
     on(vm, e, GB, &["DestroyBuffer"], 1, true, |e, vm, a| {
         if let Value::NativeInt(p) = vm.get_field(a[0].as_object()?, "m_Ptr")? {
-            if let Some(b) = buffers(e)?.remove(&p) { vm.release_domain_storage(b.base)?; }
+            if let Some(b) = buffers(e)?.remove(&p) && matches!(b.owner, Owner::Standalone) { vm.release_domain_storage(b.base)?; }
         }
         vm.set_field(a[0].as_object()?, "m_Ptr", Value::NativeInt(0))?;
         Ok(None)
@@ -365,11 +434,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 /// Store light indices as raw 32-bit words, as with SetData(NativeArray).
 pub(super) fn fill_indices(e: &Engine, vm:&mut Runtime,buffer:&Value,indices:&[i32])->R<()>{
     let p=ptr(vm,buffer)?;
-    let mut all=buffers(e)?;
-    let b=all.get_mut(&p).ok_or_else(||host("released light-index buffer"))?;
+    let b=buffers(e)?.get(&p).copied().ok_or_else(||host("released light-index buffer"))?;
     if b.stride!=4 || b.count<indices.len(){return Err(host("light-index buffer capacity or stride mismatch"))}
     for (i,v) in indices.iter().enumerate(){vm.write_native(b.base + i * 4, &v.to_le_bytes())?;}
-    Ok(())
+    written(e, vm, b)
 }
 
 

@@ -117,6 +117,10 @@ pub(crate) fn restore(
         return Ok(());
     }
     let _references = References::restore(engine, vm, fields, cx, depth)?;
+    // A missing conversion must not erase a value supplied by the guest
+    // constructor. Record only writes that actually took place.
+    #[cfg(feature = "il2cpp-guest")]
+    let mut published = crate::player_il2cpp::restore_targets(engine);
     let map = field_map(vm, ty)?;
     for (name, value) in &fields.0 {
         let Some(field) = map.get(name) else { continue };
@@ -126,13 +130,21 @@ pub(crate) fn restore(
         {
             restore(engine, vm, child, &target, data, cx, depth + 1)?;
             after_deserialize(engine, vm, child, &target)?;
+            #[cfg(feature = "il2cpp-guest")]
+            if let Some(handles) = &mut published { handles.push(field.clone()); }
             continue;
         }
         let v = convert(engine, vm, &target, value, cx, depth + 1)
             .map_err(|e| host(format!("field {}.{name}: {e}", vm.type_name(ty).unwrap_or_default())))?;
         if let Some(v) = v {
             vm.write_byref(&ManagedByRef::Field { object: obj, field: field.clone().into() }, v)?;
+            #[cfg(feature = "il2cpp-guest")]
+            if let Some(handles) = &mut published { handles.push(field.clone()); }
         }
+    }
+    #[cfg(feature = "il2cpp-guest")]
+    if let Some(handles) = published {
+        crate::player_il2cpp::publish_restore(engine, vm, obj, &handles)?;
     }
     Ok(())
 }

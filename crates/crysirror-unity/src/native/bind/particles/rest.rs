@@ -5,7 +5,7 @@
 //!
 //! Particles are not simulated against colliders or trigger volumes here,
 //! so trigger and collision queries report no particles or events. Baked
-//! meshes are camera-facing quads of the live particles (no trails).
+//! meshes use live quads or the retained samples for per-particle trails.
 use super::{PS, from_unity, live, on, owner, playback, props, published_frame};
 use crate::managed::{self, Fields};
 use crate::native::{Engine, R, Shared, host, math::boolean};
@@ -286,10 +286,5 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         e.gfx()?.store_mesh(mesh, data);
         Ok(None)
     });
-    // Trails are not simulated: an empty mesh.
-    on(vm, e, PSR, &["BakeTrailsMesh"], 3, false, |e, _, a| {
-        let mesh = e.world()?.id(&a[1])?;
-        e.gfx()?.store_mesh(mesh, crate::native::gfx::MeshData::default());
-        Ok(None)
-    });
+    on(vm, e, PSR, &["BakeTrailsMesh"], 3, false, super::trails::bake);
 }

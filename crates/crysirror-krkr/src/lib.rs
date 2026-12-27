@@ -23,7 +23,7 @@
 mod sqlite_plugin;
 mod script_plugins;
 mod clipboard;
-#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[cfg(all(feature="flash",not(target_arch="wasm32")))]
 mod flash_player;
 mod province;
 mod native_pad;
@@ -36,6 +36,7 @@ mod exe_options;
 mod kag;
 mod kag_save;
 pub mod host;
+mod window_stack;
 mod menus;
 pub mod natives;
 mod native_members;
@@ -53,6 +54,11 @@ mod layer_movie;
 pub mod storage;
 
 pub use adapter::{Config, KrkrFactory, KrkrVm, register};
+
+/// Whether this build supplies the named DLL or TPM without a registration-only shell.
+pub fn has_builtin_plugin(name: &str) -> bool {
+    plugins::canonical(name).is_ok_and(|name| plugins::is_facade(&name))
+}
 
 mod image_api;
 
@@ -79,6 +85,13 @@ mod layer_ex;
 mod province_ex;
 mod system_ex;
 mod binary_stream;
+mod classic_device;
+mod pocket;
+mod magick;
+mod plugin_images;
+mod irrlicht;
+mod classic_plugins;
+mod regex_plugin;
 mod memfile_plugin;
 mod media;
 mod minizip_plugin;

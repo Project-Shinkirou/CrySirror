@@ -908,3 +908,51 @@ pub(super) fn closest_edge_hit(e: &Engine, vm: &mut Runtime, at: Vec3, agent: Op
     }
     Ok((Value::Struct(result), found.is_some()))
 }
+
+#[test]
+#[ignore = "requires installed Mono UnityEngine AI modules"]
+fn original_transformed_navigation_arrays() -> anyhow::Result<()> {
+    use crate::{managed::Value as Field, native::{bind, session}};
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in ["mscorlib", "netstandard", "UnityEngine.ScriptingModule", "UnityEngine.CoreModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() { vm.load_assembly(&fs::read(file)?)?; }
+    }
+    let ai = vm.load_assembly(&fs::read(dir.join("UnityEngine.AIModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&version,[800,600],Some(24));
+    bind::install(&mut vm,&e);
+    let call = vm.find_method(ai, NAV, "CalculateTriangulation", 0)?;
+    let read = |vm: &mut Runtime| -> anyhow::Result<_> {
+        let value = vm.invoke(call.clone(), &[])?.unwrap();
+        let array = |name| {
+            let v = bind::extras::get_field(vm,&value,name)?;
+            vm.array_values(&v)
+        };
+        Ok((array("vertices")?, array("indices")?, array("areas")?))
+    };
+    assert_eq!(read(&mut vm)?, (vec![],vec![],vec![]));
+    let surface = Surface::decode(&Fields(vec![("m_NavMeshTiles".into(),
+        Field::Array(vec![crate::navmesh::tests::rectangle(0,0,0)])),
+        ("m_NavMeshBuildSettings".into(), Field::Struct(Fields(vec![
+            ("agentClimb".into(),Field::Float(0.3))
+        ]))) ]))?;
+    // Registered data exists independently of the loaded scene set.
+    data(&e)?.baked.entries.insert(1, Registered { asset: 1, owner: 0, baked: Baked {
+        surface: Arc::new(surface), has_height_adjustments:false, agent:0,
+        position:Vec3::new(3.,4.,5.), rotation:Quat::IDENTITY,
+    }});
+    let (vertices, indices, areas) = read(&mut vm)?;
+    assert_eq!(vertices.len(),4);
+    for (key, n) in [("x",3.),("y",4.),("z",5.)] {
+        assert_eq!(bind::extras::get_field(&vm, &vertices[0], key)?, Value::F32(n));
+    }
+    assert_eq!(indices, [0,1,2,0,2,3].map(Value::I32));
+    // The rectangle has area mask 1, i.e. area index 0.
+    assert_eq!(areas, [Value::I32(0),Value::I32(0)]);
+    data(&e)?.baked.entries.remove(&1);
+    assert_eq!(read(&mut vm)?, (vec![],vec![],vec![]));
+    Ok(())
+}

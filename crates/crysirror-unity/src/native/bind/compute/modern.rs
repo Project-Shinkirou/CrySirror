@@ -31,6 +31,7 @@ fn copy_whole(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
         return Err(host("Graphics.CopyBuffer needs buffers of the same size"));
     }
     vm.move_guest_memory(to.base, from.base, size)?;
+    written(e, vm, to)?;
     Ok(None)
 }
 
@@ -65,7 +66,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::I32(i32::from(!a[0].is_null() && binding_id(e, vm, &a[0])? != 0))))
         });
         on(vm, e, owner, &["BeginBufferWrite"], 2, false, begin_write);
-        on(vm, e, owner, &["EndBufferWrite"], 1, false, |_, _, _| Ok(None));
+        on(vm, e, owner, &["EndBufferWrite"], 1, false, |e, vm, a| {
+            let b = lookup(e, vm, &a[0])?;
+            written(e, vm, b)?;
+            Ok(None)
+        });
     }
     // C is a ComputeBuffer operand, G a GraphicsBuffer.
     for (name, compute) in [("CopyCountCC", true), ("CopyCountCG", true), ("CopyCountGC", false), ("CopyCountGG", false)] {
@@ -74,6 +79,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let mask = if compute { TYPE_COUNTED } else { TARGET_COUNTED };
             let counter = if from.kind & mask != 0 { from.counter } else { 0 };
             vm.write_native(range(to, index(&a[2])?, 4)?, &counter.to_le_bytes())?;
+            written(e, vm, to)?;
             Ok(None)
         });
     }

@@ -219,6 +219,12 @@ pub trait FontLibrary: Send + Sync {
     fn aliases(&self) -> Result<Vec<String>> {
         Err(crate::Error::Unsupported("scoped font enumeration"))
     }
+    /// Borrow the selected faces of this client's published outline fonts.
+    /// The visitor receives alias, encoded font and face index. Return false
+    /// to stop. No host filesystem paths or inactive bindings are exposed.
+    fn visit_outlines(&self, _visit: &mut dyn FnMut(&str, &[u8], u32) -> bool) -> Result<()> {
+        Err(crate::Error::Unsupported("scoped outline fonts"))
+    }
     fn begin(&self, spec: FontLoadSpec) -> Result<FontJob>;
     fn status(&self, job: FontJob) -> Result<FontLoadState>;
     fn resolve(&self, name: &str) -> Result<Option<FontInfo>>;
@@ -232,9 +238,21 @@ pub trait FontLibrary: Send + Sync {
     fn glyph_id(&self, _alias: &str, _character: char) -> Result<u32> {
         Err(crate::Error::Unsupported("scoped glyph identifier"))
     }
+    /// Unshaped horizontal and vertical advances in pixels for an explicit glyph index.
+    fn glyph_advances(&self, _alias: &str, _size: f32, _id: u32) -> Result<[f32; 2]> {
+        Err(crate::Error::Unsupported("scoped glyph advances"))
+    }
     /// Rasterize one glyph at the origin in an authorized face.
     fn glyph_cell(&self, _alias: &str, _size: f32, _id: u32) -> Result<GlyphCell> {
         Err(crate::Error::Unsupported("scoped glyph rasterization"))
+    }
+    /// Coverage at the origin, including requested font design decorations.
+    /// Pre-rendered bitmap faces carry their own decorations.
+    fn decorated_glyph_cell(&self, alias:&str, size:f32, id:u32, underline:bool, strikeout:bool) -> Result<GlyphCell> {
+        if underline || strikeout {
+            return Err(crate::Error::Unsupported("glyph decorations"));
+        }
+        self.glyph_cell(alias,size,id)
     }
     /// Cached actual style; this performs no font parsing or I/O on the owner.
     fn face_style(&self, _alias: &str) -> Result<Option<FontFaceStyle>> {

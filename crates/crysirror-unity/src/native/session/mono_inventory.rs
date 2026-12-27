@@ -100,11 +100,22 @@ fn standalone_framework() -> Result<()> {
     crate::player_paths::install(&mut vm, "Harness_Data", engine.storage.clone());
     crate::burst::install(&mut vm);
     crate::scene_utility::install(&mut vm, engine.build_scenes.clone());
-    bind::install(&mut vm, &engine);
+    let fallbacks = bind::inventory::capture(|| bind::install(&mut vm, &engine));
     fs::create_dir(&output).context("use a fresh inventory output directory")?;
     let matrix = output.join("bindings.tsv");
     icall_report(&vm, &engine, Some(&output.join("missing.txt")), Some(&matrix))?;
     let rows = fs::read_to_string(matrix)?;
+    let mut detail = String::from("module\tmvid\ttoken\tsource\n");
+    for line in rows.lines().skip(1) {
+        let cells: Vec<_> = line.split('\t').collect();
+        let token = u32::from_str_radix(cells[2], 16)?;
+        for kind in ["serialized-state", "constant", "typed-zero"] {
+            if fallbacks.contains(&(cells[0].to_owned(), token, kind)) {
+                detail.push_str(&format!("{}\t{}\t{}\t{kind}\n", cells[0], cells[1], cells[2]));
+            }
+        }
+    }
+    fs::write(output.join("fallbacks.tsv"), detail)?;
     ensure!(rows.lines().count() > 1, "no Mono internal calls");
     Ok(())
 }

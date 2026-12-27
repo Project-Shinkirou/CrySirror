@@ -254,9 +254,16 @@ pub(crate) fn store(e: &Engine, ty: &str, id: Option<i32>, path: &str, v: manage
         }
         None => {
             let key = scope(e, ty)?;
-            if let Some((f, _)) = e.statics()?.settings.entry(key).or_default().get_mut(ty) {
-                props::set_field(f, path, v);
+            // A setter can be the first access in a scene. Preserve the
+            // other serialized settings when creating the writable entry.
+            if !e.statics()?.settings.get(&key).is_some_and(|m| m.contains_key(ty)) {
+                let entry = load_settings(e, ty)?;
+                e.statics()?.settings.entry(key).or_default().entry(ty.to_owned()).or_insert(entry);
             }
+            let mut state = e.statics()?;
+            let (fields, _) = state.settings.get_mut(&key).and_then(|m| m.get_mut(ty))
+                .ok_or_else(|| crate::native::host(format!("settings disappeared for {ty}")))?;
+            props::set_field(fields, path, v);
             Ok(())
         }
     }
@@ -632,6 +639,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     for (ty, name, prop, getter, arity, is_static, asm, sig) in plans {
         let Ok(value_ty) = vm.signature_type(asm, &sig, &[], &[]) else { continue };
         let Some(kind) = kind_of(e, vm, &value_ty) else { continue };
+        #[cfg(test)]
+        super::inventory::accessor(vm, asm, ty, &name, arity, is_static, "serialized-state");
         let label: &'static str = Box::leak(name.into_boxed_str());
         let prop: &'static str = Box::leak(prop.into_boxed_str());
         if getter {

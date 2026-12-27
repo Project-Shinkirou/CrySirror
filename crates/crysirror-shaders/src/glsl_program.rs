@@ -3,9 +3,7 @@
 //! for wgpu hosts.
 //!
 //! Each stage is rewritten into Vulkan GLSL with explicit interfaces, then
-//! compiled to SPIR-V by glslang (docs/third-party/glslang.txt) and read by
-//! naga, which validates it and writes WGSL. Hosts without glslang (wasm and
-//! the consoles) parse the same rewritten source with naga's GLSL frontend.
+//! parsed, validated and emitted as WGSL by Naga on every host.
 //!
 //! Contract of the translated program:
 //! - Loose uniforms of both stages form one std140 block at group
@@ -516,41 +514,28 @@ fn source(profile: &Profile, vertex: bool, body: &[Tok], shared: &Shared, frag_o
     g
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "uefi")))]
 pub(crate) fn module(g: &str, vertex: bool) -> Result<naga::Module> {
-    use glslang::{
-        Compiler, CompilerOptions, Shader, ShaderInput, ShaderMessage, ShaderSource, ShaderStage,
-        SourceLanguage, SpirvVersion, Target, VulkanVersion,
-    };
-    let compiler = Compiler::acquire().context("glslang is unavailable")?;
-    let source = ShaderSource::from(g.to_owned());
-    let options = CompilerOptions {
-        source_language: SourceLanguage::GLSL,
-        target: Target::Vulkan {
-            version: VulkanVersion::Vulkan1_0,
-            spirv_version: SpirvVersion::SPIRV1_0,
-        },
-        version_profile: None,
-        messages: ShaderMessage::DEFAULT,
-    };
-    let stage = if vertex { ShaderStage::Vertex } else { ShaderStage::Fragment };
-    let input = ShaderInput::new(&source, stage, &options, None::<&[(&str, Option<&str>)]>, None)
-        .map_err(|e| anyhow::anyhow!("glslang input: {e}"))?;
-    let shader = Shader::new(compiler, input)
-        .parse()
-        .map_err(|e| anyhow::anyhow!("GLSL: {e}"))?;
-    let words = shader.compile().map_err(|e| anyhow::anyhow!("SPIR-V: {e}"))?;
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    // The source already uses GL's clip space; keep the position as written.
-    let options = naga::front::spv::Options {
-        adjust_coordinate_space: false,
-        strict_capabilities: true,
-        block_ctx_dump_prefix: None,
-    };
-    naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| anyhow::anyhow!("SPIR-V: {e}"))
-}
-#[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "uefi"))]
-pub(crate) fn module(g: &str, vertex: bool) -> Result<naga::Module> {
+    // ES syntax is already lowered to Vulkan GLSL. Use the core profile.
+    let normalized = g.replacen("#version 310 es\n", "#version 450\n", 1);
+    // Vulkan GLSL has no ES precision classes. In particular Naga rejects
+    // qualifiers on members of the generated std140 block. Strip tokens,
+    // leaving identifiers containing "highp" and preprocessor lines intact.
+    let mut tokens = lex(&normalized)?;
+    let mut declaration = false;
+    for token in &mut tokens {
+        if matches!(token, Tok::Ident(name) if name == "precision") {
+            declaration = true;
+        }
+        if declaration {
+            declaration = !matches!(token, Tok::Punct(p) if p == ";");
+            *token = Tok::Space;
+        } else if matches!(token, Tok::Ident(name) if PRECISION.contains(&name.as_str())) {
+            *token = Tok::Space;
+        }
+    }
+    ensure!(!declaration, "unterminated precision declaration");
+    let normalized = render(&tokens);
+    let g = normalized.as_str();
     let stage = if vertex { naga::ShaderStage::Vertex } else { naga::ShaderStage::Fragment };
     naga::front::glsl::Frontend::default()
         .parse(&naga::front::glsl::Options::from(stage), g)
@@ -582,10 +567,28 @@ pub fn translate(vertex: &str, fragment: &str) -> Result<Program> {
 pub fn translate_top_left(vertex: &str, fragment: &str) -> Result<Program> {
     translate_with(vertex, fragment, true)
 }
+
+/// Exact Canvas modules for offline DKSH/GXP compilation. Use the target
+/// frontend even on a workstation: the library keys include the WGSL bytes.
+pub fn translate_console(vertex: &str, fragment: &str) -> Result<Program> {
+    translate_top_left(vertex, fragment)
+}
+mod console_variant;
+pub use console_variant::{ConsoleLiterals, translate_console_variant};
+
 fn translate_with(vertex: &str, fragment: &str, top_left: bool) -> Result<Program> {
+    translate_inner(vertex, fragment, top_left, None)
+}
+
+fn translate_inner(vertex: &str, fragment: &str, top_left: bool, literals: Option<&mut ConsoleLiterals>) -> Result<Program> {
     let mut shared = Shared { top_left, ..Shared::default() };
-    let (vp, vbody, _) = rewrite(vertex, true, &mut shared)?;
-    let (fp, fbody, frag_out) = rewrite(fragment, false, &mut shared)?;
+    let (vp, mut vbody, _) = rewrite(vertex, true, &mut shared)?;
+    let (fp, mut fbody, frag_out) = rewrite(fragment, false, &mut shared)?;
+    if let Some(literals) = literals {
+        literals.lift(&mut vbody)?;
+        literals.lift(&mut fbody)?;
+        literals.declare(&mut shared)?;
+    }
     if shared.frag_coord && !top_left && !shared.uniforms.iter().any(|(n, _, _)| n == FRAMEBUFFER_HEIGHT) {
         shared.uniforms.push((FRAMEBUFFER_HEIGHT.into(), "float".into(), 1));
     }

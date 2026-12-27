@@ -179,6 +179,10 @@ pub(crate) const ARTICULATION: i32 = 171741748;
 pub(crate) struct World {
     reference: std::sync::OnceLock<reference::Layout>,
     pub objects: HashMap<i32, Obj>,
+    /// Only enabled by an IL2CPP bridge. Invalidate the native object header
+    /// before managed code resumes, independently of CLR garbage collection.
+    #[cfg(feature = "il2cpp-guest")]
+    pub retired_guest_objects: Option<Vec<i32>>,
     pub by_wrapper: HashMap<ObjectRef, i32>,
     resource_instance_ids: HashMap<super::assets::Source, i32>,
     republished_resources: HashMap<i32, i32>,
@@ -189,6 +193,9 @@ pub(crate) struct World {
     pub joints: BTreeSet<i32>,
     pub physics_colliders: BTreeSet<i32>,
     pub(crate) character_motion: HashMap<i32, CharacterMotion>,
+    // PhysicsCore2D tracks independent dirty channels, not Transform.hasChanged.
+    pub(crate) transform_watchers: BTreeMap<i32, u8>,
+    pub(crate) transform_change_mode: i32,
     pub(crate) destruction607: HashMap<i32, Destruction607>,
     // Physics queries preserve registration order, including ties between
     // overlapping hits. The set above is ordered by instance id instead.
@@ -206,6 +213,7 @@ pub(crate) struct World {
     next_scene: i32,
     /// Objects in creation order (component callbacks follow it).
     pub order: Vec<i32>,
+    shaders: std::cell::OnceCell<Vec<i32>>,
     /// Native components in registration order. Stores only IDs, one per live
     /// component; enabled state and hierarchy are read at the point of use.
     component_classes: std::cell::OnceCell<HashMap<i32, Vec<i32>>>,
@@ -274,6 +282,8 @@ impl World {
         Self {
             reference: Default::default(),
             objects: HashMap::default(),
+            #[cfg(feature = "il2cpp-guest")]
+            retired_guest_objects: None,
             by_wrapper: HashMap::default(),
             resource_instance_ids: HashMap::default(),
             republished_resources: HashMap::default(),
@@ -282,6 +292,9 @@ impl World {
             joints: Default::default(),
             physics_colliders: Default::default(),
             character_motion: Default::default(),
+            transform_watchers: Default::default(),
+            // PhysicsCoreSettings2D..ctor and the no-manager path in 6000.7.
+            transform_change_mode: 2,
             destruction607: Default::default(),
             query_colliders: Default::default(),
             hidden_bones: Default::default(),
@@ -295,6 +308,7 @@ impl World {
             next_scene: 1,
             order: Vec::new(),
             component_classes: Default::default(),
+            shaders: Default::default(),
             legacy_views: None,
             pending_starts: Default::default(),
             screen: Vec2::new(1280.0, 720.0),
@@ -360,6 +374,11 @@ impl World {
                 rev: self.revision,
             },
         );
+        if previous.is_some() {
+            self.shaders.take();
+        } else if class == super::bind::material::CLASS_SHADER {
+            if let Some(ids) = self.shaders.get_mut() { ids.push(id); }
+        }
         if let Some(previous) = previous {
             self.release_marshal_handle(vm, previous.wrapper.object(), previous.marshal_handle)?;
         }
@@ -380,6 +399,14 @@ impl World {
             self.sync_historical_tag(id, false)?;
         }
         Ok(id)
+    }
+
+    /// Only cache membership. Object.name may change without re-registration.
+    pub fn named_shader(&self, name: &str) -> Option<i32> {
+        let shaders = self.shaders.get_or_init(|| self.order.iter().copied()
+            .filter(|id| self.objects.get(id).is_some_and(|o| o.class == super::bind::material::CLASS_SHADER))
+            .collect());
+        shaders.iter().copied().find(|id| self.objects.get(id).is_some_and(|o| o.name == name))
     }
 
     pub fn ordered_colliders(&self) -> &[i32] {
@@ -681,7 +708,7 @@ impl World {
             }
             _ => t.position = p,
         }
-        self.mark_changed(tr);
+        self.mark_position_changed(tr);
         Ok(())
     }
 
@@ -743,8 +770,33 @@ impl World {
         Ok(s)
     }
     pub fn mark_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 7, false, false);
+    }
+    pub(crate) fn mark_position_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 1, false, false);
+    }
+    pub(crate) fn mark_rotation_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 2, false, false);
+    }
+    pub(crate) fn mark_scale_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 4, false, false);
+    }
+    pub(crate) fn mark_animated(&mut self, tr: i32, channels: u8) {
+        self.mark_channels(tr, channels & 7, true, false);
+    }
+    // Channels: position, rotation, scale. A parent's rotation or scale
+    // invalidates descendant positions, but never their local TRS.
+    fn mark_channels(&mut self, tr: i32, local: u8, animation: bool, reparent: bool) {
+        let world = if reparent { 7 } else { local };
         let mut pending = vec![tr];
         while let Some(t) = pending.pop() {
+            if let Some(bits) = self.transform_watchers.get_mut(&t) {
+                *bits |= if t == tr {
+                    world | (local << 3) | ((animation as u8) << 6)
+                } else {
+                    world | u8::from(world != 0)
+                };
+            }
             if let Ok(data) = self.tr_mut(t) {
                 data.has_changed = true;
                 pending.extend(data.children.iter().copied());
@@ -770,7 +822,7 @@ impl World {
             return Ok(());
         }
         self.tr_mut(tr)?.rotation = unit_rotation(q);
-        self.mark_changed(tr);
+        self.mark_rotation_changed(tr);
         Ok(())
     }
 
@@ -841,7 +893,7 @@ impl World {
                 s.z / safe(parent_scale.z),
             );
         }
-        self.mark_changed(tr);
+        self.mark_channels(tr, if world_stays { 7 } else { 0 }, false, true);
         self.refresh_legacy_view_hierarchy(go)?;
         self.sync_historical_tag_subtree(go)?;
         Ok(())
@@ -995,6 +1047,11 @@ impl World {
         self.revision += 1;
         self.membership += 1;
         let Some(obj) = self.objects.remove(&id) else { return Ok(None) };
+        if obj.class == super::bind::material::CLASS_SHADER { self.shaders.take(); }
+        #[cfg(feature = "il2cpp-guest")]
+        if let Some(retired) = &mut self.retired_guest_objects {
+            retired.push(id);
+        }
         if obj.instance_id != id {
             self.republished_resources.remove(&obj.instance_id);
         }
@@ -1021,6 +1078,7 @@ impl World {
         self.rigidbodies.remove(&id);
         self.joints.remove(&id);
         self.character_motion.remove(&id);
+        self.transform_watchers.remove(&id);
         self.destruction607.remove(&id);
         if self.physics_colliders.remove(&id) { self.query_colliders.take(); }
         self.hidden_bones.remove(&id);

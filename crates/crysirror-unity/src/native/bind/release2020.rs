@@ -208,11 +208,14 @@ fn shaders(vm: &mut Runtime, e: &Shared) {
         let p = usize::try_from(i).ok().and_then(|i| s.properties.get(i)).ok_or_else(|| host(format!("shader property index {i} out of range")))?;
         Ok(Some(Value::I32(p.default[0] as i32)))
     });
-    // Virtual texturing stacks are not supported, so no property is in one.
-    on(vm, e, SHADER, &["FindTextureStackImpl"], 4, true, |_, vm, a| {
-        put(vm, &a[2], Value::Null)?;
-        put(vm, &a[3], Value::I32(0))?;
-        Ok(boolean(false))
+    on(vm, e, SHADER, &["FindTextureStackImpl"], 4, true, |e, vm, a| {
+        let shader = info(e, &a[0])?;
+        let found = shader.texture_stack(a[1].as_i32()?);
+        let (name, layer) = found.unwrap_or(("", 0));
+        let output = Value::Object(vm.string(name)?);
+        put(vm, &a[2], output)?;
+        put(vm, &a[3], Value::I32(layer))?;
+        Ok(boolean(found.is_some()))
     });
     // Streamed shader chunks: this player always keeps whole programs.
     on(vm, e, SHADER, &["get_maximumChunksOverride"], 0, true, |e, _, _| Ok(Some(Value::I32(e.gfx()?.shader_chunks_override))));

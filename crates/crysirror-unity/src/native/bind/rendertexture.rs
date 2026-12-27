@@ -25,6 +25,9 @@ const RT: &str = "UnityEngine.RenderTexture";
 pub(crate) struct Temporary {
     descriptor: Vec<(&'static str, i64)>,
     released: Option<i32>,
+    // A script may return a temporary after ExecuteCommandBuffer but
+    // before Submit. The queued command still owns this allocation.
+    pending_submit: bool,
 }
 
 impl Temporary {
@@ -42,6 +45,7 @@ pub(crate) fn prune(e: &Engine, vm: &mut Runtime) -> R<()> {
     let frame = e.clock()?.frame;
     let mut gfx = e.gfx()?;
     let mut idle: Vec<_> = gfx.temporary_textures.iter().filter_map(|(&id, t)| {
+        if t.pending_submit { return None; }
         t.released.map(|released| (released, id, gfx.textures.get(&id).map_or(0, |p| p.rgba.len())))
     }).collect();
     idle.sort_unstable_by_key(|&(released,id,_)| (std::cmp::Reverse(released),id));
@@ -63,6 +67,15 @@ pub(crate) fn prune(e: &Engine, vm: &mut Runtime) -> R<()> {
         }
         world.order.retain(|id| !removed.contains(id));
     }
+    Ok(())
+}
+
+pub(super) fn finish_submission(e: &Engine, vm: &mut Runtime) -> R<()> {
+    let mut any = false;
+    for t in e.gfx()?.temporary_textures.values_mut() {
+        any |= std::mem::take(&mut t.pending_submit);
+    }
+    if any { prune(e, vm)?; }
     Ok(())
 }
 
@@ -88,6 +101,12 @@ fn field_for(member: &str) -> Option<&'static str> {
         "memoryless" => "m_MemorylessMode",
         _ => return None,
     })
+}
+
+pub(crate) fn has_stencil(e: &Engine, target:i32)->R<bool>{
+    let depth=props::get_num(e,target,"m_Depth",0.)? as i32;
+    let format=props::get_num(e,target,"m_DepthStencilFormat",legacy_depth_format(depth) as f64)? as i32;
+    Ok(super::format_utility::depth_stencil_bits(format).1>0)
 }
 
 pub(crate) fn defaults(width: i32, height: i32) -> Fields {
@@ -315,7 +334,7 @@ pub(super) fn generate_mips(e: &Engine, id: i32) -> R<()> {
 
 pub(super) fn temporary(e: &Engine, vm: &mut Runtime, values: Vec<(&'static str, i64)>) -> R<Option<Value>> {
     let reusable = e.gfx()?.temporary_textures.iter().filter_map(|(&id,t)| {
-        (t.descriptor == values && t.released.is_some()).then_some(id)
+        (!t.pending_submit && t.descriptor == values && t.released.is_some()).then_some(id)
     }).min();
     if let Some(id) = reusable {
         apply(e, id, &values)?;
@@ -330,7 +349,7 @@ pub(super) fn temporary(e: &Engine, vm: &mut Runtime, values: Vec<(&'static str,
     let id = register(e, vm, &Value::Object(obj))?;
     apply(e, id, &values)?;
     ensure_pixels(e, id)?;
-    e.gfx()?.temporary_textures.insert(id, Temporary { descriptor: values, released: None });
+    e.gfx()?.temporary_textures.insert(id, Temporary { descriptor: values, released: None, pending_submit: false });
     e.world()?.obj_mut(id)?.name = "TempBuffer".into();
     Ok(Some(Value::Object(obj)))
 }
@@ -362,6 +381,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let mut g = e.gfx()?;
             g.textures.remove(&id);
             g.offscreen_depth.remove(&id);
+            g.offscreen_stencil.remove(&id);
             g.mip_chains.remove(&id);
             if g.offscreen_mips.as_ref().is_some_and(|(texture, _)| *texture == id) {
                 g.offscreen_mips = None;
@@ -460,8 +480,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, RT, &["ReleaseTemporary"], 1, true, |e, vm, a| {
         let Some(id) = e.world()?.try_id(&a[0]) else { return Ok(None) };
         let frame = e.clock()?.frame;
-        if let Some(t) = e.gfx()?.temporary_textures.get_mut(&id) {
-            t.released.get_or_insert(frame);
+        {
+            let mut gfx = e.gfx()?;
+            let queued = gfx.srp.has_pending_commands();
+            if let Some(t) = gfx.temporary_textures.get_mut(&id) {
+                t.release(frame);
+                t.pending_submit |= queued;
+            }
         }
         prune(e, vm)?;
         Ok(None)

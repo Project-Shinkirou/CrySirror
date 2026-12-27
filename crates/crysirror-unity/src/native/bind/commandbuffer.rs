@@ -15,8 +15,8 @@ mod fences;
 /// Commands without a visible effect on this renderer.
 const SILENT: &[&str] = &[
     "BeginSample", "BeginSample_CustomSampler", "BeginSample_ProfilerMarker", "EndSample", "EndSample_CustomSampler", "EndSample_ProfilerMarker",
-    "SetGlobalDepthBias", "SetExecutionFlags", "ValidateAgainstExecutionFlags", "SetViewport", "EnableScissorRect", "DisableScissorRect",
-    "SetInvertCulling", "SetInstanceMultiplier", "ClearRandomWriteTargets", "SetShadowSamplingMode_Impl", "IncrementUpdateCount",
+    "SetGlobalDepthBias", "SetExecutionFlags", "ValidateAgainstExecutionFlags",
+    "SetInstanceMultiplier", "ClearRandomWriteTargets", "SetShadowSamplingMode_Impl", "IncrementUpdateCount",
     "Internal_SetSinglePassStereo", "ConfigureFoveatedRendering", "ResetShadingRate_Impl", "SetShadingRateFragmentSize_Impl", "SetShadingRateCombiner_Impl",
     "Internal_SwitchIntoFastMemory", "Internal_SwitchOutOfFastMemory", "SetLateLatchProjectionMatrices", "MarkLateLatchMatrixShaderPropertyID", "UnmarkLateLatchMatrix", "SetFoveatedRenderingMode", "SetSinglePassStereo", "SetWireframe",
 ];
@@ -99,7 +99,16 @@ fn record(e: &Engine, vm: &mut Runtime, buffer: &Value, name: &str, args: &[Valu
         Vec::new()
     };
     let mut elements = Vec::new();
-    if name.starts_with("SetRenderTarget") || name.starts_with("BeginRenderPass") {
+    if name.strip_suffix("_Injected").unwrap_or(name) == "Internal_DrawMeshInstanced" {
+        // The caller can overwrite its matrices as soon as recording returns.
+        let mut matrices = super::renamed6000::elements(vm, &values[4])?;
+        let count = usize::try_from(values[5].as_i32()?).map_err(|_| host("negative instance count"))?;
+        if count > matrices.len() || count > 1023 {
+            return Err(host("invalid DrawMeshInstanced count"));
+        }
+        matrices.truncate(count);
+        elements.push(matrices);
+    } else if name.starts_with("SetRenderTarget") || name.starts_with("BeginRenderPass") {
         for v in &values {
             let rows = match v {
                 Value::Object(_) => true,
@@ -277,8 +286,8 @@ pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Comma
             }
             "SetGlobalInteger" => {
                 let key = prop(e, &args[0])?;
-                let v = args[1].as_i32()? as f32;
-                e.gfx()?.global_floats.insert(key, v);
+                let v = args[1].as_i32()?;
+                e.gfx()?.global_integers.insert(key, v);
             }
             "SetGlobalMatrix" => {
                 let key = prop(e, &args[0])?;
@@ -297,6 +306,7 @@ pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Comma
                 };
                 let enable = if name.starts_with("Set") { super::super::math::bool_arg(&args[1])? } else { name.starts_with("Enable") };
                 let mut g = e.gfx()?;
+                g.record_global_keyword(&k);
                 g.global_keywords.retain(|x| x != &k);
                 if enable {
                     g.global_keywords.push(k);

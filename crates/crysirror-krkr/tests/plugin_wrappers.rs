@@ -637,11 +637,78 @@ fn wave_filter_plugins_prepare_filtered_resources() {
 }
 
 #[test]
+fn plugin_loading_prefers_builtins_and_preserves_the_prumai_fallback() {
+    let flash = crysirror_krkr::has_builtin_plugin("plugin/KrFlash.tpm");
+    assert_eq!(
+        flash,
+        cfg!(all(
+            feature = "flash",
+            not(any(
+                target_arch = "wasm32",
+                target_os = "vita",
+                target_os = "horizon"
+            ))
+        ))
+    );
+    let mut shells = vec!["prmi.tpm"];
+    if !flash {
+        shells.push("krflash.dll");
+    }
+    let startup = br#"
+        if (!Plugins.getStatus("shrinkCopy.dll").loaded) throw "TPM autoload";
+        Plugins.link("krflash.dll");
+        var status = Plugins.getStatus("krflash.dll");
+        if (!status.loaded || Plugins.getStatus("prmi.tpm").kind != "registration_only")
+            throw "Prumai plugin selection";
+        Debug.message("krflash-" + status.kind);
+    "#;
+    run(
+        &[
+            ("startup.tjs", startup.to_vec()),
+            ("system/ShrinkCopy.tpm", vec![]),
+        ],
+        json!({"plugin_shells": shells}),
+        if flash {
+            "krflash-engine_facade"
+        } else {
+            "krflash-registration_only"
+        },
+    );
+}
+
+#[test]
+fn raster_self_copy_reads_forward_within_clip() {
+    run(
+        &[("startup.tjs", br#"
+            Plugins.link("layerExRaster.dll");
+            var w = new Window(), root = new Layer(w,null), a = new Layer(w,root);
+            a.setImageSize(7,4);
+            for (var x=0; x<7; x++) a.fillRect(x,0,1,4,0xff000000+x);
+            a.setClip(1,1,5,3);
+            a.copyRaster(a,2,4,1,0);
+            var right=[0,1,2,1,2,1,6], left=[0,3,4,5,4,5,6];
+            for (var i=0; i<7; i++) {
+                if ((a.getMainPixel(i,1)&255)!=right[i]) throw "right overlap";
+                if ((a.getMainPixel(i,3)&255)!=left[i]) throw "left overlap";
+                if ((a.getMainPixel(i,2)&255)!=i) throw "zero shift";
+            }
+            Debug.message("forward copy passed");
+        "#.to_vec())],
+        json!({}),
+        "forward copy passed",
+    );
+}
+
+#[test]
 fn layer_ex_btoa_and_shrink_copy_members() {
     run(
         &[(
             "startup.tjs",
             br#"
+            if (!CanLoadPlugin("shrinkCopy.dll")) throw "shrinkCopy not available";
+            Plugins.link("shrinkCopy.dll");
+            var status = Plugins.getStatus("SHRINKCOPY.tpm");
+            if (!status.loaded || status.kind != "engine_facade") throw "shrinkCopy not linked";
             var w = new Window();
             var base = new Layer(w, null);
             var a = new Layer(w, base);
@@ -935,8 +1002,11 @@ fn multitrack_descriptions_open_register_and_mask() {
                     global.opened.add(id + ":" + count + ":" + names["drums"] + names["bass"] + names["a"] + names["b"]);
                 });
                 var w = new Window();
+                Plugins.link("wfBasicEffect.dll");
                 var g = new WaveSoundBuffer(w);
+                g.filters.add(new WaveSoundBuffer.DelayEffect(100,0.5,0.8,500));
                 g.open("bgm/song.mchx");
+                if (g.totalSamples != 12000) throw "filtered stem tail "+g.totalSamples;
                 var m = new WaveSoundBuffer(w);
                 m.open("bgm/a|b|mix.mtrk");
                 if (opened.count != 2 || opened[0] != "quad.wav:2:01" || opened[1] != "mix.mtrk:2:01")
@@ -1003,6 +1073,10 @@ fn javascript_inherited_tjs_members_override_and_identity() {
 fn javascript_context_returns_values_functions_and_scoped_storage() {
     run(&[("startup.tjs",br#"
         Plugins.link("javascript.dll");
+        if (Scripts.enableDebugJS() !== void || Scripts.enableDebugJS(5858, true) !== void)
+            throw "debug hook must not wait";
+        if (Scripts.processDebugJS() !== void || Scripts.execJS("debugger; 40+2") != 42)
+            throw "debug pump changed execution";
         var x=Scripts.execStorageJS("script.js");
         if(x.list[0]!=42||x.list[1]!="ok"||!x.good)throw "JS value";
         jsglobal.base=29;
@@ -1044,6 +1118,19 @@ fn javascript_context_returns_values_functions_and_scoped_storage() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn squirrel_context_reads_foreign_compiled_storage() {
+    let mut vm = crysirror_squirrel::Interpreter::new(|_| Ok(serde_json::Value::Null)).unwrap();
+    let bytes = vm.bytecode("local n=vargv[0];return function(delta=2){n+=delta;return n;};", true).unwrap();
+    drop(vm);
+    run(&[("startup.tjs", br#"
+        Plugins.link("squirrel.dll");
+        var f=Scripts.execStorageSQ("foreign.cnut",40);
+        if(f()!=42 || f(1)!=43)throw "foreign closure";
+        Debug.message("foreign-sq-ok");"#.to_vec()), ("foreign.cnut",bytes)], serde_json::json!({}), "foreign-sq-ok");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn squirrel_context_compiles_calls_and_returns_arrays() {
     run(&[("startup.tjs",br#"
         Plugins.link("squirrel.dll");
@@ -1056,6 +1143,27 @@ fn squirrel_context_compiles_calls_and_returns_arrays() {
         Scripts.registerSQ("entry",%[n:2]);
         if(Scripts.execSQ("return entry.n;")!=2||Scripts.compareSQ(3,4)>=0)throw "register";
         Scripts.unregisterSQ("entry");
+        Scripts.registerSQ("twice",function(x){return x*2;});
+        if(Scripts.execSQ("return twice(21);")!=42)throw "host callback";
+        var nest=%[base:20, add:function(n){return this.base+n;}];
+        if(Scripts.execSQ("return vargv[0].add(22);",nest)!=42)throw "bound member";
+        if(Scripts.execSQ("local f=vargv[0]();return f(21);",function(){return function(x){return x*2;};})!=42)throw "returned callback";
+        var stored=new SQFunction("twice");
+        Scripts.unregisterSQ("twice");
+        if(stored.call(20)!=40)throw "captured callback";
+        var guest=Scripts.loadSQ("return vargv[0]+1;");
+        if(Scripts.execSQ("return vargv[0](41);",guest)!=42)throw "guest round trip";
+        var child=Scripts.forkSQ("return vargv[0](21);",function(x){return x*2;});
+        Scripts.driveSQ(0);
+        if(child.getExitCode()!=42)throw "child callback";
+        Scripts.execSQ("function periodic(t){return t;}");
+        var periodic=new SQContinuous("periodic");
+        periodic.start();periodic.start();periodic.stop();
+        Scripts.compileSQ("return 42;","savedata/compiled.cnut");
+        Scripts.compileStorageSQ("script.nut","savedata/script.cnut",2);
+        if(Scripts.execStorageSQ("savedata/compiled.cnut")!=42)throw "compiled storage";
+        var loaded=Scripts.loadStorageSQ("savedata/compiled.cnut");
+        if(loaded()!=42)throw "load compiled";
         Scripts.saveSQ("savedata/state.nut",%[a:[10,"hello"]],true);
         if(Scripts.execStorageSQ("savedata/state.nut").a[1]!="hello")throw "saved table";
         var job=Scripts.forkSQ("local n=vargv[0];wait(2);local s=wait(\"go\");return s==\"go\" ? n+1 : 0;",41);
@@ -1257,11 +1365,40 @@ fn ole_xml_local_load_navigation_and_retained_nodes() {
         if(all.item(1).getAttribute("id")!="b" || all.item(2)!=null)throw "attributes";
         if(dom.selectSingleNode("/books/book[2]/@id").nodeValue!="b")throw "attr";
         if(dom.selectNodes("//book[@id='b']").item(0).text!="Title")throw "filter";
+        var first=all.item(0), second=all.item(1), attr=first.attributes.getNamedItem("id");
+        first.setAttribute("id", "a&b");
+        if(attr.nodeValue!="a&b" || first.getAttribute("id")!="a&b")throw "attribute alias";
+        attr.nodeValue="revised";
+        first.setAttribute("note","a>b");
+        first.text="<edited>&";
+        if(dom.selectSingleNode("//book[@id='revised']").text!="<edited>&")throw "text write";
+        if(dom.selectSingleNode("//book[last()]/..").nodeName!="books")throw "parent";
+        if(dom.selectNodes("//book[@note]").length!=1 || second.text!="Title")throw "shifted sibling";
+        first.removeAttribute("note");
+        if(dom.selectNodes("//book[@note]").length!=0)throw "attribute removal";
         if(dom.loadXML("<a>") || !dom.parseError.errorCode || !dom.parseError.line)throw "bad xml";
         if(dom.loadXML("<!DOCTYPE x><x/>"))throw "DTD";
         if(!dom.invoke("loadXML","<new/>") || dom.documentElement.nodeName!="new")throw "reload";
         all.reset();
         if(all.nextNode().nextSibling.text!="Title" || root.childNodes.length!=2)throw "retention";
+        var doc=new WIN32OLE("Microsoft.XMLDOM");
+        var r=doc.createElement("root"), a=doc.createElement("a"), b=doc.createElement("b");
+        doc.appendChild(r);
+        var content=doc.createTextNode("A&B");
+        a.appendChild(content);
+        r.appendChild(b); r.insertBefore(a,b);
+        if(doc.xml!="<root><a>A&amp;B</a><b/></root>" || content.parentNode.nodeName!="a")throw "insert";
+        r.appendChild(a);
+        if(b.nextSibling.text!="A&B"||a.previousSibling.nodeName!="b")throw "move";
+        var copy=a.cloneNode(true);
+        var detached=r.replaceChild(copy,b);
+        if(detached.parentNode!=null || r.childNodes.length!=2)throw "replace";
+        r.removeChild(a);
+        content.nodeValue="changed";
+        if(a.parentNode!=null || copy.text!="A&B" || a.text!="changed")throw "detach";
+        r.appendChild(a);
+        var bad=false;try{a.appendChild(r);}catch(e){bad=true;}
+        if(!bad || r.lastChild.text!="changed")throw "transaction";
         Debug.message("xml-ok");
     "#.to_vec()),("books.xml",br#"<books> <book id="a">A&amp;B</book><book id="b"><t>Title</t></book></books>"#.to_vec())],json!({}),"xml-ok");
 }
@@ -1285,6 +1422,11 @@ fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
         Plugins.link("oleclass.dll");
         var Stream=Scripts.createOleClass("ADODB.Stream");
         var s=new Stream();
+        var ad=%[];s.getConstant(ad);
+        if(ad.adTypeBinary!=1 || ad.adReadLine!=-2 || ad.adSaveCreateOverWrite!=2)throw "Stream constants";
+        var enumDoc=new WIN32OLE("{88D96A05-F192-11D4-A65F-0040963251E5}");
+        enumDoc.getConstant();
+        if(enumDoc.NODE_DOCUMENT!=9 || enumDoc.NODE_TEXT!=3)throw "DOM constants";
         s.Charset="utf-8";s.Open();s.WriteText("abc");
         if(s.Size!=6||!s.EOS)throw "write";
         s.Position=0;s.Type=1;s.Position=3;
@@ -1305,6 +1447,8 @@ fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
         target.Close();
         s.Close();
         var fs=new WIN32OLE("Scripting.FileSystemObject");
+        fs.getConstant();
+        if(fs.ForReading!=1||fs.ForAppending!=8||fs.TristateTrue!=-1)throw "FSO constants";
         var txt="savedata/stream.txt", f=fs.CreateTextFile(txt,true,true);
         f.WriteLine("one");f.WriteBlankLines(1);f.Write("two");f.Close();
         f=fs.OpenTextFile(txt,8,false,-1);f.Write("!");f.Close();
@@ -1313,6 +1457,16 @@ fn portable_ole_dispatch_handles_objects_streams_and_unknown_ids() {
         f.SkipLine();if(f.ReadLine()!=""||f.Line!=3)throw "blank line";
         f.Skip(1);if(f.ReadAll()!="wo!"||!f.AtEndOfStream)throw "append";
         f.Close();
+        var entry=fs.GetFile(txt);
+        if(entry.Name!="stream.txt"||entry.Size<=0||entry.ParentFolder.Name!="savedata")throw "file";
+        if(!fs.FolderExists("savedata")||fs.GetFolder("savedata").Files.Count<2)throw "folder";
+        var opened=entry.OpenAsTextStream(1,-1);
+        if(opened.ReadLine()!="one")throw "open by object";
+        opened.Close();
+        entry.Copy("savedata/renamed.txt");
+        var renamed=fs.GetFile("savedata/renamed.txt");renamed.Name="new.txt";
+        if(renamed.Name!="new.txt"||!fs.FileExists("savedata/new.txt"))throw "rename";
+        renamed.Delete();
         var dst=fs.BuildPath("savedata","copy.bin");
         fs.CopyFile("savedata/stream.dat",dst,false);
         if(!fs.FileExists(dst)||fs.GetBaseName(dst)!="copy")throw "copy";
@@ -1484,11 +1638,31 @@ fn gamepad_port_samples_physical_controllers_and_observes_disconnect(){
         var p=new GamepadPort();p.initialize(0);
         var pad=p.getController(0);
         if(p.count!=1||pad.id!=7||pad.buttons[0]!=1||pad.axes[0]!=-0.5||p.getController(1)!==null)throw "snapshot";
+        var second=p.getController(0);
+        pad.update();
+        if(!(pad instanceof "Gamepad") || pad.name!="Controller 7" || pad.type!=gpXInput || gpDIButton32!=43)throw "controller";
+        if(pad.keyState!=(gpButtonA|gpButtonDpadUp|gpLeftAxisX|gpRightAxisY|gpRightTrigger))throw "keys "+pad.keyState;
+        if(pad.leftThumbStickX >= 0 || pad.leftThumbStickX <= -0.5 || pad.rightThumbStickY != 1 || pad.rightTrigger!=0.75)throw "axes";
+        if(pad.buttonACount!=gpTouchDown || pad.degitalUpCount!=1 || pad.analogLeftLeftCount!=1 || pad.analogRightUpCount!=1 || pad.buttonRightTriggerCount!=1 || pad.buttonBCount!=-1)throw "press";
+        pad.update();
+        if(second.buttonACount!=0||pad.buttonACount!=2||pad.buttonBCount!=-2)throw "hold";
+        var denied=false;
+        try { var readback=pad.leftVibration; } catch(e) { denied=true; }
+        if(!denied)throw "vibration must be write-only";
+        pad.leftVibration=-1;
+        pad.rightVibration=3;
+        p.update();
+        pad.id=99;
+        pad.leftVibration=0.5;
         Debug.message("controller-connected");
         var timer=new Timer(function(){
             global.p.update();
             if(!global.p.count && global.p.getController(0)===null){
                 global.timer.enabled=false;
+                global.pad.update();
+                if(global.pad.keyState!=0 || global.pad.buttonACount!=gpTouchLiftoff || global.pad.analogLeftLeftCount!=0 || global.pad.rightTrigger!=0)throw "release";
+                global.pad.update();
+                if(global.pad.buttonACount!=-1)throw "idle";
                 Debug.message("controller-disconnected");
             }
         },"");
@@ -1500,13 +1674,18 @@ fn gamepad_port_samples_physical_controllers_and_observes_disconnect(){
     crysirror_krkr::register(&mut registry).unwrap();
     let mut rt=Runtime::with_asset_root(project,&assets,&tmp.path().join("state"),registry).unwrap();
     let mut sample=ControllerInputSample{id:7,..Default::default()};
-    sample.buttons[0]=1.;sample.axes[0]=-0.5;
+    sample.buttons[0]=1.;sample.buttons[13]=1.;sample.axes[0]=-0.5;sample.axes[3]=1.;sample.axes[5]=0.75;
     let mut controllers=vec![sample];
     for _ in 0..100{
         rt.host.publish_input_sources(InputSourcesFrame{controller_backend:true,controllers:controllers.clone(),..Default::default()}).unwrap();
         rt.tick(16,InputFrame::default()).unwrap();
         let log=rt.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-        if log.contains("controller-connected"){controllers.clear();}
+        if log.contains("controller-connected") && !controllers.is_empty() {
+            assert_eq!(rt.host.controller_rumble().get(&7), Some(&[32767, 65535]));
+            controllers.clear();
+        } else if controllers.is_empty() {
+            assert!(rt.host.controller_rumble().is_empty());
+        }
         if log.contains("controller-disconnected"){return;}
     }
     panic!("no disconnect callback");
@@ -1790,6 +1969,42 @@ fn clip_media_exposes_named_readers_and_masked_layer_pixels() -> anyhow::Result<
 }
 
 #[test]
+fn resource_rw_close_discards_edits_requiring_section_growth() {
+    // Data-only PE32 with an empty 96-byte resource directory. A single
+    // numeric entry needs 88 bytes of headers before its payload.
+    let mut pe = vec![0u8; 1024];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    for (at, value) in [(0x84, 0x14cu16), (0x86, 1), (0x94, 224), (0x98, 0x10b)] {
+        pe[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at, value) in [
+        (0x3c, 0x80u32), (0xb4, 0x400000), (0xd0, 0x2000), (0xd4, 512),
+        (0xf4, 16), (0x108, 0x1000), (0x10c, 96),
+        (0x180, 512), (0x184, 0x1000), (0x188, 512), (0x18c, 512),
+    ] {
+        pe[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    pe[0x178..0x17d].copy_from_slice(b".rsrc");
+    run(&[
+        ("resources.bin", pe),
+        ("startup.tjs", br#"
+            Plugins.link("resourceRW.dll");
+            var w = new ResourceWriter("resources.bin");
+            w.writeFromOctet(10, 1, <% 01 02 03 04 05 06 07 08 09 %>);
+            if (w.close() !== void) throw "unexpected close result";
+            var closed = false;
+            try { w.writeFromOctet(10, 1, <% 01 %>); } catch(e) { closed = true; }
+            if (!closed) throw "writer still open";
+            w.close();
+            var r = new ResourceReader("resources.bin");
+            if (r.isExistentResource(10, 1)) throw "partial write";
+            Debug.message("resource-no-growth");
+        "#.to_vec()),
+    ], json!({}), "resource-no-growth");
+}
+
+#[test]
 fn resource_rw_icon_and_version_helpers_roundtrip() {
     run(&[("startup.tjs",br#"
         Plugins.link("resourceRW.dll");
@@ -1830,6 +2045,18 @@ fn gpu_canvas_draws_fills_textures_offscreens_and_stencil_clips() {
         if(m.m11!=2 || m.m31!=4) throw "matrix32 "+m.m11+" "+m.m31;
         var m4=new Matrix44(); m4.setTranslate(1,2,3);
         if(m4.m41!=1 || m4.m43!=3) throw "matrix44";
+        function checkOutputs(a,b) {
+            var x=1,y=2,z=3,w=1;
+            a.transform(x,y);
+            if(x!=6 || y!=4)throw "transform outputs";
+            b["mulVector"](x,y,z,w);
+            if(x!=7 || y!=6 || z!=6 || w!=1)throw "mulVector outputs";
+            x=0; y=0; z=0;
+            var id=new Matrix44();
+            Matrix44.project(id,id,new Rect(10,20,110,60),x,y,z);
+            if(x!=60 || y!=40 || z!=0.5)throw "project outputs";
+        }
+        checkOutputs(m,m4);
         var gc=new GLCompositor(w), c=gc.canvas;
         gc.capture(dest,function(width,height){
             if(width!=8 || height!=8 || c.width!=8) throw "size";
@@ -1914,4 +2141,51 @@ fn gpu_canvas_hosts_mesh_plugins_and_effects() {
         json!({}),
         "gpu-mesh-ok",
     );
+}
+
+#[test]
+fn squirrel_context_constructs_tjs_class_and_overrides_callback(){
+    run(&[("startup.tjs",br#"
+        Plugins.link("squirrel.dll");
+        class BridgeParent {
+            var value=0;
+            function BridgeParent(n) { value=n; }
+            function readValue() { return value; }
+        }
+        class BridgeChild extends BridgeParent {
+            function BridgeChild(n) { super.BridgeParent(n); }
+            function onChange(n) { return n; }
+        }
+        var obj=Scripts.execStorageSQ("bridge.nut");
+        if(obj.readValue()!=40 || obj.onChange(2)!=42)throw "SQ method";
+        if(obj.callSQ("extra",2)!=82||obj.extra(3)!=83||obj.step!=2)throw "SQ extension";
+        obj.step=3;
+        if(obj.extra(2)!=122||!Scripts.execSQ("return vargv[0]==derived;",obj))throw "SQ receiver";
+        obj.value=12;
+        if(Scripts.execSQ("return derived.readValue();")!=12 || obj.onChange(2)!=14)throw "SQ update";
+        if(!Scripts.execSQ("return derived.tjsIsValid();"))throw "SQ valid";
+        invalidate obj;
+        if(Scripts.execSQ("return derived.tjsIsValid();"))throw "SQ invalid";
+        Debug.message("SQ-bridge-ok");
+    "#.to_vec()),("bridge.nut",br#"
+        local Base=createTJSClass("BridgeChild","BridgeParent");
+        class Child extends Base {
+            step=2;
+            function extra(n){return this.readValue()*this.step+n;}
+            constructor(n){base.constructor(n);this.tjsOverride("onChange");}
+            function onChange(n){return this.readValue()+n;}
+        }
+        derived <- Child(39);
+        derived.value+=1;
+        return derived;
+    "#.to_vec())],json!({}),"SQ-bridge-ok");
+}
+
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[test]
+#[ignore = "needs a wgpu offscreen adapter"]
+fn core_flash_avm1_controls(){
+    // Authored FWS v7, one labelled frame on a 16x16 stage.
+    let swf=vec![70,87,83,7,35,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0,198,10,105,110,116,114,111,0,64,0,0,0];
+    run(&[("startup.tjs",include_bytes!("fixtures/flash_behavior.tjs").to_vec()),("test.swf",swf)],json!({}),"classic-ok");
 }

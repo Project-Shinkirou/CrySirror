@@ -231,7 +231,7 @@ impl KrkrVm {
         host.client = self.client.0;
         host.httpserv.grant = h.loopback_http(self.client);
         host.record.capture_available = h.audio_capture_available(self.client);
-        for codec in ["opus","vorbis","ms-adpcm"] {
+        for codec in ["opus","vorbis","ms-adpcm","tcwf"] {
             if h.audio_codec_supported(self.client,codec).map_err(err)? { host.audio_codecs.insert(codec.into()); }
         }
         host.input = input;
@@ -455,6 +455,9 @@ impl KrkrVm {
                 .map_err(err)
                 .with_context(|| format!("engine batch {}", truncate(&String::from_utf8_lossy(&encoded))))?;
         }
+        let host = rt.host_mut();
+        let motors = host.rumble.snapshot(&host.controllers);
+        h.set_controller_rumble(self.client, &motors);
         let mut retired = std::mem::take(&mut rt.host_mut().retired_images);
         retired.extend(rt.host().motion.take_retired_textures());
         for path in retired {
@@ -695,6 +698,7 @@ impl KrkrVm {
     fn drive_sound(&mut self, h: &mut dyn HostServices) -> Result<bool> {
         for _ in 0..128 {
             let rt = self.rt.as_mut().unwrap();
+            if !crate::draw_plugin::poll_metafile(rt) { return Ok(false); }
             if let Some(path) = rt.host().pending_image_metadata.as_ref() {
                 match rt.host().images.as_ref().context("image metadata unavailable")?.prepare_metadata(path) {
                     Ok(false) => return Ok(false),
@@ -736,7 +740,7 @@ impl KrkrVm {
             crate::get_sample::poll(self.rt.as_mut().unwrap(),h,self.client)?;
             if !crate::wv_decoder::poll(self.rt.as_mut().unwrap(),h,self.client)? {return Ok(false);}
             if !crate::clipboard::poll(self.rt.as_mut().unwrap(), h, self.client)? {return Ok(false);}
-            #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+            #[cfg(all(feature="flash",not(target_arch="wasm32")))]
             if !crate::flash_player::poll(self.rt.as_mut().unwrap(), h, self.client)? {return Ok(false);}
             crate::http_plugin::poll(self.rt.as_mut().unwrap(),h,self.client)?;
             crate::native_pad::poll(self.rt.as_mut().unwrap(),h,self.client)?;
@@ -778,7 +782,17 @@ impl KrkrVm {
                     && std::mem::take(&mut rt.host_mut().program_close_pending)
                     && rt.host().close_decision
                 {
+                    if let Some((&id,_))=rt.host().windows.iter().find(|(_,w)|w.output) {
+                        natives::finish_output_close(rt,ObjectHandle(id))?;
+                    }
+                }
+                if std::mem::take(&mut rt.host_mut().startup_pending)
+                    && rt.host().windows.is_empty() && rt.host().exit_on_no_window {
                     rt.host_mut().exit_requested = true;
+                }
+                if rt.host().modal_windows.is_empty() {
+                    let pending:Vec<_>=rt.host().windows.iter().filter_map(|(&id,w)|w.close_pending.then_some(ObjectHandle(id))).collect();
+                    for h in pending {crate::natives::finish_secondary(rt,h)?;}
                 }
                 // Paints in this pass can redraw the cut-in frame and its
                 // clipped portrait separately. Keep the hold across their
@@ -840,6 +854,7 @@ impl KrkrVm {
             return Ok(VmYield::BudgetExhausted);
         }
         if self.pass.is_none() {
+            crate::edit_dialog::modeless::poll_children(self.rt.as_mut().unwrap(),h,self.client,None)?;
             self.observe_focus(h)?;
             crate::video::observe(self.rt.as_mut().unwrap(), h, self.client)?;
             crate::alpha_movie::observe(self.rt.as_mut().unwrap(), h, self.client)?;
@@ -853,7 +868,7 @@ impl KrkrVm {
             for target in crate::clipboard::watchers(self.rt.as_mut().unwrap()) {
                 self.call(target, "onDrawClipboard", vec![])?;
             }
-            #[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+            #[cfg(all(feature="flash",not(target_arch="wasm32")))]
             for target in self.rt.as_mut().unwrap().host_mut().flash.updates() {
                 self.call(target, "onFrameUpdate", vec![])?;
             }
@@ -1013,6 +1028,10 @@ impl KrkrVm {
                 }
                 natives::compact_continuous_handlers(self.rt.as_mut().unwrap());
                 p.phase = 4;
+                crate::irrlicht::events::tick(self.rt.as_mut().unwrap())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                crate::script_plugins::tick(self.rt.as_mut().unwrap(), p.now as i64)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 continue;
             }
             // Layer.callOnPaint: before the frame is drawn, each flagged layer
@@ -1043,6 +1062,23 @@ impl KrkrVm {
                 // Complete this callback's resource dependencies before the
                 // next paint callback can enter TJS or mutate its Canvases.
                 continue;
+            }
+            // Freeze the input scene once. Each subsequent phase goes through
+            // drive_sound again so device and bitmap completions precede display.
+            if phase == 5 && crate::gpu_canvas::window::attached(self.rt.as_ref().unwrap()) {
+                self.flush(h)?;
+                if crate::gpu_canvas::window::start(self.rt.as_mut().unwrap(), h, self.client)? {
+                    self.pass.as_mut().unwrap().phase = 6;
+                    continue;
+                }
+            } else if phase == 6 {
+                if !crate::gpu_canvas::window::render(self.rt.as_mut().unwrap())? {
+                    return Ok(VmYield::BudgetExhausted);
+                }
+                self.pass.as_mut().unwrap().phase = 7;
+                continue;
+            } else if phase == 7 {
+                crate::gpu_canvas::window::present(self.rt.as_mut().unwrap());
             }
             self.pass = None;
             self.rt.as_mut().unwrap().host_mut().bitmap_redraw_pending = false;

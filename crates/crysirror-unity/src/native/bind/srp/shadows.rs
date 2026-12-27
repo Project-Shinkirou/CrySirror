@@ -223,7 +223,7 @@ fn visibility_remap_and_shadow_splits() -> anyhow::Result<()> {
             casts: true,
             lights: vec![0, 1],
             probes: vec![],
-        }],
+        }].into(),
     };
     let planes = frustum_planes(c.vp);
     assert!(test(&planes, -Vec3::Z * 3., Vec3::ONE));

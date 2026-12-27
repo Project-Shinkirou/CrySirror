@@ -408,6 +408,14 @@ impl ChannelAudio {
         }
         Ok(())
     }
+    /// Inspect the live channel's incoming transport envelope in output frames.
+    pub fn fade_in_frames(&self, client: u32, channel: u32) -> Result<Option<u64>> {
+        self.voices
+            .get(&(client, channel))
+            .filter(|h| self.mixer.is_playing(client, **h))
+            .map(|h| self.mixer.fade_in_frames(client, *h))
+            .transpose()
+    }
     pub fn playback_info(
         &self,
         client: u32,

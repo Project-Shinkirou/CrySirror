@@ -8,6 +8,8 @@
 //! (format ≥ 19)]}`, the local string buffer. Offsets with bit 31 set name
 //! Unity's common string table. Meta flag 0x4000 aligns the stream to 4
 //! bytes after the field.
+mod shader_name;
+pub(crate) use shader_name::ShaderName;
 use crate::managed::{Fields, Value};
 use crate::Reader;
 use anyhow::{bail, ensure, Context, Result};

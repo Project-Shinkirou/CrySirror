@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `Unity.IntegerTime.RationalTime` arithmetic: a tick count at a rational
-//! rate {long count, uint numerator, uint denominator}. Results are exact
-//! where a 32-bit rate can hold them and otherwise fall back to the default
-//! rate. How the player rounds inexact conversions is not verified; the
-//! nearest tick is used.
+//! rate {long count, uint numerator, uint denominator}. Linux 6000.7
+//! wrappers 0x2c92920..0x2c930a3 operate on integer counts. Only Convert
+//! changes rate. Their shared error helper 0x3004730 creates ArgumentException.
 use super::{Runtime, Shared, on, release2023};
-use crate::native::{Engine, R, host, math::{boolean, deref, put}};
+use crate::native::{
+    Engine, R, host,
+    math::{boolean, deref, put},
+};
 use crysirror_dotnet::clr::Value;
 
 const TIME: &str = "Unity.IntegerTime.RationalTime";
-const RATE: &str = "Unity.IntegerTime.RationalTime/TicksPerSecond";
+const RATE: &str = "Unity.IntegerTime.RationalTime+TicksPerSecond";
 const OPS: &str = "Unity.IntegerTime.RationalTimeExtensions";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,22 +26,18 @@ fn gcd(a: u128, b: u128) -> u128 {
     if b == 0 { a.max(1) } else { gcd(b, a % b) }
 }
 
-impl Rate {
-    fn valid(self) -> bool {
-        self.0 != 0 && self.1 != 0
-    }
-
-    fn simplified(num: u128, den: u128) -> Option<Self> {
-        let g = gcd(num, den);
-        let rate = Self(u32::try_from(num / g).ok()?, u32::try_from(den / g).ok()?);
-        rate.valid().then_some(rate)
+fn argument(message: &str) -> crysirror_dotnet::clr::Error {
+    crysirror_dotnet::clr::Error::Managed {
+        type_name: "System.ArgumentException".into(),
+        message: message.into(),
+        stack_trace: Vec::new(),
     }
 }
 
-/// `value / unit`, to the nearest integer, halves away from zero.
-fn nearest(value: i128, unit: i128) -> Option<i64> {
-    let half = unit / 2 * value.signum();
-    i64::try_from((value + half) / unit).ok()
+impl Rate {
+    fn valid(self) -> bool {
+        self.1 != 0
+    }
 }
 
 impl Time {
@@ -47,51 +45,88 @@ impl Time {
         self.1.valid()
     }
 
-    fn at(self, rate: Rate) -> Option<Self> {
-        let up = i128::from(self.1.1) * i128::from(rate.0);
-        let down = i128::from(self.1.0) * i128::from(rate.1);
-        let g = gcd(up.unsigned_abs(), down.unsigned_abs()) as i128;
-        Some(Self(nearest(i128::from(self.0).checked_mul(up / g)?, down / g)?, rate))
-    }
-
-    /// Both times at the slowest rate holding either exactly.
-    fn aligned(self, other: Self) -> Option<(Self, Self)> {
-        let (a, b) = (self.1, other.1);
-        if a == b {
-            return Some((self, other));
+    fn from_seconds(seconds: f64, rate: Rate) -> R<Self> {
+        if !seconds.is_finite() {
+            return Err(argument("Invalid double parameter."));
         }
-        let lcm = |a: u32, b: u32| u128::from(a) / gcd(a.into(), b.into()) * u128::from(b);
-        let rate = Rate::simplified(lcm(a.0, b.0), gcd(a.1.into(), b.1.into())).unwrap_or(DEFAULT);
-        Some((self.at(rate)?, other.at(rate)?))
-    }
-
-    fn sum(self, other: Self, sign: i64) -> Option<Self> {
-        let (a, b) = self.aligned(other)?;
-        Some(Self(a.0.checked_add(b.0.checked_mul(sign)?)?, a.1))
-    }
-
-    /// The product, or the quotient, of the two times in seconds.
-    fn product(self, other: Self, divide: bool) -> Option<Self> {
-        let seconds = |t: Self| (i128::from(t.0) * i128::from(t.1.1), i128::from(t.1.0));
-        let (a, b) = (seconds(self), seconds(other));
-        let b = if divide { (b.1 * b.0.signum(), b.0.abs()) } else { b };
-        if b.1 == 0 {
-            return None;
-        }
-        let reduce = |n: i128, d: i128| {
-            let g = gcd(n.unsigned_abs(), d.unsigned_abs()) as i128;
-            (n / g, d / g)
+        let freq = if rate.valid() {
+            f64::from(rate.0) / f64::from(rate.1)
+        } else {
+            0.
         };
-        let ((n1, d1), (n2, d2)) = (reduce(a.0, b.1), reduce(b.0, a.1));
-        let (n, d) = reduce(n1.checked_mul(n2)?, d1.checked_mul(d2)?);
-        if let (Ok(count), Ok(ticks)) = (i64::try_from(n), u32::try_from(d)) {
-            return Some(Self(count, Rate(ticks, 1)));
-        }
-        Some(Self(nearest(n.checked_mul(DEFAULT.0.into())?, d)?, DEFAULT))
+        Ok(Self((seconds * freq) as i64, rate))
     }
 
-    fn seconds(self) -> f64 {
-        self.0 as f64 * f64::from(self.1.1) / f64::from(self.1.0)
+    fn seconds(self) -> R<f64> {
+        if !self.valid() {
+            return Err(argument("Invalid RationalTime TicksPerSecond."));
+        }
+        let period = if self.1.0 == 0 {
+            0.
+        } else {
+            f64::from(self.1.1) / f64::from(self.1.0)
+        };
+        Ok(period * self.0 as f64)
+    }
+
+    // 0x271c3d0 cancels the rate ratio and the count with its denominator
+    // before rounding. Finer rates round magnitude up, coarser ones down.
+    fn at(self, rate: Rate) -> R<Self> {
+        if !self.valid() || !rate.valid() {
+            return Err(argument("Invalid parameter."));
+        }
+        if self.1 == rate {
+            return Ok(self);
+        }
+        if rate.0 == 0 {
+            return Ok(if self.1.0 == 0 {
+                Self(0, rate)
+            } else {
+                Self(0, Rate(0, 0))
+            });
+        }
+        if self.1.0 == 0 {
+            return Ok(Self(0, DEFAULT));
+        }
+        let up = u128::from(self.1.1) * u128::from(rate.0);
+        let down = u128::from(self.1.0) * u128::from(rate.1);
+        let g = gcd(up, down);
+        let (num, den) = (up / g, down / g);
+        let ticks = u128::from(self.0.unsigned_abs());
+        let g = gcd(ticks, den);
+        let (ticks, den) = (ticks / g, den / g);
+        let scaled = ticks * num + if up > down { den - 1 } else { 0 };
+        let count = if scaled > i64::MAX as u128 {
+            let mag = ticks as f64 * num as f64 / den as f64;
+            if self.0 < 0 {
+                (-mag) as i64
+            } else {
+                mag as i64
+            }
+        } else {
+            (scaled / den) as i64 * self.0.signum()
+        };
+        Ok(Self(count, rate))
+    }
+
+    fn binary(self, op: &str, right: Self) -> R<Self> {
+        if op == "Divide_Injected" && (right.0 == 0 || (right.valid() && right.1.0 == 0)) {
+            return Err(argument("Division by Zero"));
+        }
+        if self.1 != right.1 {
+            return Err(argument("Mixed rate operations are not supported"));
+        }
+        let count = match op {
+            "Add_Injected" => self.0.wrapping_add(right.0),
+            "Subtract_Injected" => self.0.wrapping_sub(right.0),
+            "Multiply_Injected" => self.0.wrapping_mul(right.0),
+            "Divide_Injected" => self
+                .0
+                .checked_div(right.0)
+                .ok_or_else(|| argument("Division overflow"))?,
+            _ => unreachable!(),
+        };
+        Ok(Self(count, self.1))
     }
 }
 
@@ -99,7 +134,11 @@ fn record(e: &Engine, vm: &mut Runtime, ty: &str, v: &Value, size: usize) -> R<V
     let v = deref(vm, v)?;
     let ty = e.managed_type(vm, ty)?;
     let image = vm.native_value_image(&ty, &v)?;
-    if image.len() != size { Err(host("RationalTime layout")) } else { Ok(image) }
+    if image.len() != size {
+        Err(host("RationalTime layout"))
+    } else {
+        Ok(image)
+    }
 }
 
 fn rate_at(b: &[u8]) -> Rate {
@@ -109,16 +148,17 @@ fn rate_at(b: &[u8]) -> Rate {
 
 fn time(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Time> {
     let b = record(e, vm, TIME, v, 16)?;
-    Ok(Time(i64::from_le_bytes(b[..8].try_into().unwrap()), rate_at(&b[8..])))
+    Ok(Time(
+        i64::from_le_bytes(b[..8].try_into().unwrap()),
+        rate_at(&b[8..]),
+    ))
 }
 
 fn rate(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Rate> {
     Ok(rate_at(&record(e, vm, RATE, v, 8)?))
 }
 
-/// Unrepresentable results are the invalid time.
-fn answer(e: &Engine, vm: &mut Runtime, out: &Value, t: Option<Time>) -> R<Option<Value>> {
-    let t = t.unwrap_or(Time(0, Rate(0, 0)));
+fn answer(e: &Engine, vm: &mut Runtime, out: &Value, t: Time) -> R<Option<Value>> {
     let mut image = t.0.to_le_bytes().to_vec();
     image.extend(t.1.0.to_le_bytes());
     image.extend(t.1.1.to_le_bytes());
@@ -132,49 +172,71 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !e.since(2022, 1) {
         return;
     }
-    on(vm, e, TIME, &["FromDouble_Injected"], 3, true, |e, vm, a| {
-        let seconds = a[0].as_f64()?;
-        let rate = rate(e, vm, &a[1])?;
-        let ticks = (seconds * f64::from(rate.0) / f64::from(rate.1)).round();
-        let fits = rate.valid() && ticks.abs() < i64::MAX as f64;
-        answer(e, vm, &a[2], fits.then_some(Time(ticks as i64, rate)))
+    on(
+        vm,
+        e,
+        TIME,
+        &["FromDouble_Injected"],
+        3,
+        true,
+        |e, vm, a| {
+            let seconds = a[0].as_f64()?;
+            let rate = rate(e, vm, &a[1])?;
+            answer(e, vm, &a[2], Time::from_seconds(seconds, rate)?)
+        },
+    );
+    on(vm, e, RATE, &["IsValid_Injected"], 1, true, |e, vm, a| {
+        Ok(boolean(rate(e, vm, &a[0])?.valid()))
     });
-    on(vm, e, RATE, &["IsValid_Injected"], 1, true, |e, vm, a| Ok(boolean(rate(e, vm, &a[0])?.valid())));
-    on(vm, e, OPS, &["IsValid_Injected"], 1, true, |e, vm, a| Ok(boolean(time(e, vm, &a[0])?.valid())));
+    on(vm, e, OPS, &["IsValid_Injected"], 1, true, |e, vm, a| {
+        Ok(boolean(time(e, vm, &a[0])?.valid()))
+    });
     on(vm, e, OPS, &["ToDouble_Injected"], 1, true, |e, vm, a| {
         let t = time(e, vm, &a[0])?;
-        Ok(Some(Value::F64(if t.valid() { t.seconds() } else { f64::NAN })))
+        Ok(Some(Value::F64(t.seconds()?)))
     });
     on(vm, e, OPS, &["Convert_Injected"], 3, true, |e, vm, a| {
         let (t, r) = (time(e, vm, &a[0])?, rate(e, vm, &a[1])?);
-        let t = if t.valid() && r.valid() { t.at(r) } else { None };
-        answer(e, vm, &a[2], t)
+        answer(e, vm, &a[2], t.at(r)?)
     });
-    type Op = fn(Time, Time) -> Option<Time>;
-    let ops: [(&str, Op); 4] = [
-        ("Add_Injected", |a, b| a.sum(b, 1)),
-        ("Subtract_Injected", |a, b| a.sum(b, -1)),
-        ("Multiply_Injected", |a, b| a.product(b, false)),
-        ("Divide_Injected", |a, b| a.product(b, true)),
-    ];
-    for (name, op) in ops {
+    for name in [
+        "Add_Injected",
+        "Subtract_Injected",
+        "Multiply_Injected",
+        "Divide_Injected",
+    ] {
         on(vm, e, OPS, &[name], 3, true, move |e, vm, a| {
             let (l, r) = (time(e, vm, &a[0])?, time(e, vm, &a[1])?);
-            let t = if l.valid() && r.valid() { op(l, r) } else { None };
-            answer(e, vm, &a[2], t)
+            answer(e, vm, &a[2], l.binary(name, r)?)
         });
     }
 }
 
 #[test]
-fn rational_times_stay_exact_across_rates() {
-    let film = Time(24, Rate(24, 1));
-    let ntsc = Time(30, Rate(30_000, 1001));
-    assert_eq!(film.at(DEFAULT), Some(Time(DEFAULT.0.into(), DEFAULT)));
-    assert_eq!(film.sum(Time(30, Rate(30, 1)), 1).map(Time::seconds), Some(2.));
-    let sum = film.sum(ntsc, -1).unwrap();
-    assert!((sum.seconds() - (1. - 1.001)).abs() < 1e-12, "{sum:?}");
-    assert_eq!(film.product(Time(5, Rate(2, 1)), false), Some(Time(5, Rate(2, 1))));
-    assert_eq!(film.product(Time(-4, Rate(1, 1)), true), Some(Time(-1, Rate(4, 1))));
-    assert_eq!(film.product(Time(0, Rate(1, 1)), true), None);
+fn rational_time_distinguishes_conversion_from_tick_arithmetic() -> R<()> {
+    let rate = Rate(24, 1);
+    let film = Time(24, rate);
+    let ntsc = Rate(30_000, 1001);
+    assert_eq!(film.at(DEFAULT)?, Time(DEFAULT.0.into(), DEFAULT));
+    assert_eq!(film.at(ntsc)?, Time(30, ntsc));
+    assert_eq!(Time(-1, rate).at(ntsc)?, Time(-2, ntsc));
+    assert_eq!(Time(1, ntsc).at(rate)?, Time(0, rate));
+    assert_eq!(Time(31, ntsc).at(rate)?, Time(24, rate));
+    assert!(film.binary("Add_Injected", Time(24, ntsc)).is_err());
+    assert_eq!(
+        film.binary("Multiply_Injected", Time(5, rate))?,
+        Time(120, rate)
+    );
+    assert_eq!(
+        film.binary("Divide_Injected", Time(-5, rate))?,
+        Time(-4, rate)
+    );
+    assert!(film.binary("Divide_Injected", Time(0, rate)).is_err());
+    assert!(Time::from_seconds(f64::NAN, rate).is_err());
+    assert!(Time(1, Rate(123, 0)).seconds().is_err());
+    assert_eq!(
+        Time(i64::MAX, Rate(1, u32::MAX)).at(Rate(u32::MAX, 1))?.0,
+        i64::MAX
+    );
+    Ok(())
 }

@@ -270,16 +270,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let styles = (0..f.face_count()).map(|i| f.sibling(i).map(|f| f.metrics().style)).collect::<Result<Vec<_>, _>>().map_err(anyhow_err)?;
         Ok(Some(crate::player_bindings::string_array(vm, styles.into_iter())?))
     });
-    for (name, arity) in [("LoadFontFace_by_FamilyName_and_StyleName_Internal", 2), ("LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal", 3)] {
-        on(vm, e, OWNER, &[name], arity, true, |_, _, _| Ok(Some(Value::I32(INVALID_FILE))));
-    }
-    on(vm, e, OWNER, &["GetSystemFontNames_Internal"], 0, true, |_, vm, _| {
-        Ok(Some(crate::player_bindings::string_array(vm, std::iter::empty::<String>())?))
-    });
-    on(vm, e, OWNER, &["GetSystemFontReferences"], 0, true, |e, vm, _| {
-        Ok(Some(array(e, vm, &format!("{NS}FontReference"), Vec::new())?))
-    });
-    on(vm, e, OWNER, &["TryGetSystemFontReference_Internal"], 3, true, |_, _, _| Ok(boolean(false)));
+    system::install(vm, e);
     // Atlas texels are uploaded with the frame either way.
     on(vm, e, OWNER, &["SetTextureUploadMode"], 1, true, |_, _, _| Ok(None));
     on(vm, e, OWNER, &["GetVariantGlyphIndex"], 2, true, |e, _, a| {

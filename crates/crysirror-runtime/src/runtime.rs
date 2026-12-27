@@ -187,6 +187,7 @@ pub struct SharedHost {
     pub pointer_activity: Option<u64>,
     input_observation: Option<crysirror_core::service::InputObservation>,
     input_revision: u64,
+    rumble: BTreeMap<(ClientId, u32), [u16; 2]>,
     pending_input_sources:Option<crysirror_core::service::InputSourcesFrame>,
     input_sources:Option<crysirror_core::service::InputSourcesObservation>,
     /// Optional backend owned by the host, never by a VM or save snapshot.
@@ -196,6 +197,18 @@ pub struct SharedHost {
     pub(crate) vfx_sequences: BTreeMap<(u32, u32), serde_json::Value>,
 }
 impl SharedHost {
+    /// Physical output for this frame. Clients can release their own request
+    /// without cancelling another client's stronger motor.
+    pub fn controller_rumble(&self) -> BTreeMap<u32, [u16; 2]> {
+        let mut mixed = BTreeMap::new();
+        for (&(_, id), &[strong, weak]) in &self.rumble {
+            let levels = mixed.entry(id).or_insert([0u16; 2]);
+            levels[0] = levels[0].max(strong);
+            levels[1] = levels[1].max(weak);
+        }
+        mixed
+    }
+
     fn start_reader_media(
         &mut self,
         client: ClientId,
@@ -674,6 +687,7 @@ impl HostServices for SharedHost {
         scene.lights.retain(|l| l.key >> 32 == u64::from(client.0));
         self.canvas_images.begin_frame(
             Some(scene),
+            None,
             client,
             photo.size,
             &self.image_tasks,
@@ -689,7 +703,15 @@ impl HostServices for SharedHost {
         }
         let size = self.capture_canvas;
         self.canvas_images
-            .begin_frame(None, client, size, &self.image_tasks, self.image_memory.clone())
+            .begin_frame(None, None, client, size, &self.image_tasks, self.image_memory.clone())
+    }
+    fn begin_frame_without_layer(
+        &mut self, client: ClientId, layer: u32,
+    ) -> crysirror_core::Result<crysirror_core::image_processing::ImageJob> {
+        if !self.clients.contains(&client) { return Err(Error::NotFound); }
+        self.canvas_images.begin_frame(
+            None, Some(layer), client, self.capture_canvas, &self.image_tasks, self.image_memory.clone(),
+        )
     }
     fn begin_layer_target_image(
         &mut self,
@@ -1212,6 +1234,18 @@ impl HostServices for SharedHost {
             .playback_info(client.0, channel)
             .map_err(|e| Error::Io(format!("shared audio transport: {e:#}")))
     }
+    fn audio_fade_in_frames(
+        &self,
+        client: ClientId,
+        channel: u32,
+    ) -> crysirror_core::Result<Option<u64>> {
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
+        }
+        self.channel_audio
+            .fade_in_frames(client.0, channel)
+            .map_err(|e| Error::Io(format!("shared audio fade-in: {e:#}")))
+    }
     fn set_audio_channel_retirement(
         &mut self,
         client: ClientId,
@@ -1366,6 +1400,9 @@ impl HostServices for SharedHost {
             } => Ok(self
                 .query_vfx_sequence(client, entity, revision, completed_tick, exchange_epoch)
                 .map_err(|e| Error::Io(e.to_string()))?),
+            Q::LayerTransition => serde_json::to_value(
+                self.engine.layers.transition().filter(|t| t.owner == client.0),
+            ),
             Q::LayerCrossfade(id) => serde_json::to_value(self.engine.layers.crossfade(client, id)),
             Q::LayerMotion(id) => serde_json::to_value(
                 self.engine
@@ -1650,12 +1687,34 @@ impl HostServices for SharedHost {
         }
         Ok(self.pointer_activity)
     }
+    fn set_controller_rumble(&mut self, client: ClientId, motors: &[(u32, [u16; 2])]) {
+        if !self.clients.contains(&client) {
+            return;
+        }
+        self.rumble.retain(|&(owner, _), _| owner != client);
+        let Some(input) = &self.input_sources else {
+            return;
+        };
+        if self.engine.input_routes.ui_owns_input()
+            || self.window_focused == Some(false)
+            || self.window_minimized == Some(true)
+        {
+            return;
+        }
+        for &(id, levels) in motors.iter().take(16) {
+            if levels != [0, 0] && input.sources.controllers.iter().any(|pad| pad.id == id) {
+                self.rumble.insert((client, id), levels);
+            }
+        }
+    }
+
     fn input_sources(&self,client:ClientId)->crysirror_core::Result<crysirror_core::service::InputSourcesObservation>{
         if !self.clients.contains(&client){return Err(Error::NotFound);}
         let mut observation=self.input_sources.clone().ok_or(Error::Unsupported("input sources have not been admitted by the host"))?;
         observation.client=client;
         if self.engine.input_routes.ui_owns_input(){
             observation.sources.keyboard_pointer.buttons_down=0;observation.sources.keyboard_pointer.buttons_pressed=0;
+            observation.sources.extended_keys = 0;
             for pad in &mut observation.sources.controllers{pad.buttons.fill(0.0);pad.axes.fill(0.0);}
         }
         Ok(observation)
@@ -2340,6 +2399,46 @@ impl HostServices for SharedHost {
 }
 // Restore grants immutable uploads only. It cannot read/write files, submit
 // commands, advance clocks or touch the live scene while staging a VM.
+// Restore hooks share the host's upload validation and batch limits. Keep
+// live queues and catalog handles out of reach until every hook has returned.
+struct RestoreBatch<'a> {
+    host: &'a mut SharedHost,
+    images: crate::published_images::PublishedImages,
+    generated: Vec<(ClientId, String, Vec<u8>)>,
+    released: Vec<(ClientId, String)>,
+}
+
+impl<'a> RestoreBatch<'a> {
+    fn new(host: &'a mut SharedHost, staging: crate::published_images::PublishedImages) -> Self {
+        Self {
+            images: std::mem::replace(&mut host.published_images, staging),
+            generated: std::mem::take(&mut host.generated),
+            released: std::mem::take(&mut host.released_models),
+            host,
+        }
+    }
+
+    fn finish(
+        self,
+    ) -> (
+        crate::published_images::PublishedImages,
+        Vec<(ClientId, String, Vec<u8>)>,
+    ) {
+        (
+            std::mem::take(&mut self.host.published_images),
+            std::mem::take(&mut self.host.generated),
+        )
+    }
+}
+
+impl Drop for RestoreBatch<'_> {
+    fn drop(&mut self) {
+        std::mem::swap(&mut self.host.published_images, &mut self.images);
+        std::mem::swap(&mut self.host.generated, &mut self.generated);
+        std::mem::swap(&mut self.host.released_models, &mut self.released);
+    }
+}
+
 struct RestoreResources<'a> {
     source: &'a mut SharedHost,
     engine: &'a mut crysirror_scene::EngineSystems,
@@ -2525,6 +2624,8 @@ pub struct VideoStatus {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VmSave {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uploads: Vec<String>,
     name: String,
     engine: String,
     schema: u32,
@@ -2832,6 +2933,7 @@ impl Runtime {
                 pointer_observation: Default::default(),
                 pointer_activity: None,
                 input_observation: None,
+                rumble: BTreeMap::new(),
                 pending_input_sources:None,
                 input_sources:None,
                 input_revision: 0,
@@ -3132,6 +3234,7 @@ impl Runtime {
     /// clocks, input, world simulation or already-started peer VMs.
     pub fn poll_vm_preparations(&mut self) -> Result<bool> {
         self.poll_original_save_restore_requests()?;
+        self.native_restores.retire_unused_fonts(&self.host);
         self.host.decoders = self.assets.decoders.clone();
         self.host.fonts.advance()?;
         for session in &mut self.sessions {
@@ -3232,6 +3335,7 @@ impl Runtime {
         self.host.input_revision = input_revision;
         let observation = self.host.engine.input_routes.observation_frame(input);
         let ui_owns_input = self.host.engine.input_routes.ui_owns_input();
+        self.host.rumble.clear();
         self.host.input_sources=self.host.pending_input_sources.take().map(|sources|crysirror_core::service::InputSourcesObservation{client:ClientId(0),revision:input_revision,time_ms:clock,sources});
         self.host.input_observation = Some(crysirror_core::service::InputObservation {
             client: ClientId(0),
@@ -3288,6 +3392,7 @@ impl Runtime {
         drop(vm_span);
         self.prepare_text_editor()?;
         self.poll_original_save_restore_requests()?;
+        self.native_restores.retire_unused_fonts(&self.host);
         let _outputs = self.profiler.span(profile_frame, "media.publish_audio");
         for (client, path, bytes) in std::mem::take(&mut self.host.generated) {
             self.assets.register_generated(client, &path, bytes)?;
@@ -3577,6 +3682,16 @@ impl Runtime {
             },
         }
     }
+    fn snapshot_uploads(&self) -> Result<BTreeSet<(ClientId, String)>> {
+        let mut declared = BTreeSet::new();
+        for session in &self.sessions {
+            session.vm.visit_snapshot_uploads(&mut |path| {
+                declared.insert((session.id, path.to_owned()));
+            });
+        }
+        core(self.host.published_images.check_snapshot_uploads(&declared))?;
+        Ok(declared)
+    }
     pub fn capture_snapshot(&self) -> Result<SnapshotCapture> {
         ensure!(
             !self.native_restores.any_active() && !self.host.native_restore_requests.any_active(),
@@ -3594,12 +3709,9 @@ impl Runtime {
             !self.host.audio_loop_catalog.has_resources(),
             "audio loop catalog requires resource reconstruction"
         );
+        let declared = self.snapshot_uploads()?;
         ensure!(
-            !self.host.published_images.has_resources(),
-            "published image snapshot requires resource reconstruction support"
-        );
-        ensure!(
-            !self.host.fonts.has_resources(),
+            !self.host.fonts.has_resources() && !self.native_restores.has_font_leases(),
             "engine dynamic font snapshot requires resource reconstruction support"
         );
         ensure!(
@@ -3644,6 +3756,11 @@ impl Runtime {
                 commands,
             });
             machines.push(VmSave {
+                uploads: declared
+                    .iter()
+                    .filter(|(id, _)| *id == s.id)
+                    .map(|(_, path)| path.clone())
+                    .collect(),
                 name: s.name.clone(),
                 engine: s.vm.engine_id().into(),
                 schema: s.vm.snapshot_schema(),
@@ -3702,12 +3819,9 @@ impl Runtime {
             !self.host.audio_loop_catalog.has_resources(),
             "audio loop catalog requires resource reconstruction"
         );
+        self.snapshot_uploads()?;
         ensure!(
-            !self.host.published_images.has_resources(),
-            "published image snapshot requires resource reconstruction support"
-        );
-        ensure!(
-            !self.host.fonts.has_resources(),
+            !self.host.fonts.has_resources() && !self.native_restores.has_font_leases(),
             "engine dynamic font restore requires resource reconstruction support"
         );
         ensure!(
@@ -3755,26 +3869,81 @@ impl Runtime {
             .input_revision
             .checked_add(1)
             .context("input observation revision overflow")?;
-        let previous_uploads = std::mem::take(&mut self.host.generated);
-        let rebuild = (|| -> Result<()> {
+        let native_restore_epoch = self.native_restores.next_epoch()?;
+        let staging = core(self.host.published_images.stage_uploads())?;
+        let (staging, uploads) = {
+            let resources = RestoreBatch::new(&mut self.host, staging);
             let mut host = RestoreResources {
-                source: &mut self.host,
+                source: resources.host,
                 engine: &mut engine,
                 clock_ms: services.clock_ms,
             };
-            for s in &mut staged_sessions {
-                core(s.vm.restore_resources(&mut host))?;
+            for (session, saved) in staged_sessions.iter_mut().zip(&machines) {
+                let start = host.source.generated.len();
+                core(session.vm.restore_resources(&mut host))?;
+                let uploads = &host.source.generated[start..];
+                ensure!(
+                    uploads.iter().all(|(client, _, _)| *client == session.id),
+                    "restore uploaded a foreign client's resource"
+                );
+                let paths: BTreeSet<_> = uploads.iter().map(|(_, path, _)| path.as_str()).collect();
+                let mut declared = BTreeSet::new();
+                session.vm.visit_snapshot_uploads(&mut |path| {
+                    declared.insert(path.to_owned());
+                });
+                ensure!(
+                    saved.uploads.iter().all(|path| declared.contains(path))
+                        && declared.iter().all(|path| paths.contains(path.as_str())),
+                    "VM did not rebuild a saved image upload"
+                );
             }
-            Ok(())
-        })();
-        let uploads = std::mem::replace(&mut self.host.generated, previous_uploads);
-        rebuild?;
-        // Adding immutable content to the cache does not change live VM/scene state.
-        for (client, path, bytes) in uploads {
-            self.assets.register_generated(client, &path, bytes)?;
+            resources.finish()
+        };
+        let rebuilt: BTreeSet<_> = uploads
+            .iter()
+            .map(|(client, path, _)| (*client, path.clone()))
+            .collect();
+        // An immutable cache hit is not proof of a restore. A fresh player
+        // must have received the same bytes for every generated sprite.
+        let mut complete = true;
+        let mut check = |client: ClientId, path: &str| {
+            if path.starts_with("__image_resource/")
+                || (path.starts_with("__crysirror/")
+                    && path.ends_with(".png")
+                    && !path.starts_with("__crysirror/tex-")
+                    && !rebuilt.contains(&(client, path.to_owned())))
+            {
+                complete = false;
+            }
+        };
+        engine.visit_image_dependencies(&mut check);
+        for (id, node) in scene.visuals() {
+            if let crysirror_core::state::Visual::Sprite(sprite) = &node.visual {
+                check(id.client, sprite.asset.relative());
+            }
         }
-
-        let native_restore_epoch = self.native_restores.next_epoch()?;
+        ensure!(complete, "unresolved generated image in restored scene");
+        // Roll back only new image cache entries. Previously resident bytes
+        // can still be referenced by the live scene on a failed restore.
+        let mut inserted = Vec::new();
+        let publish = (|| -> Result<()> {
+            for (client, path, bytes) in uploads {
+                let new_image = path.ends_with(".png")
+                    && !path.starts_with("__crysirror/tex-")
+                    && self.assets.generated_for(client, &path)?.is_none();
+                self.assets.register_generated(client, &path, bytes)?;
+                if new_image {
+                    inserted.push((client, path));
+                }
+            }
+            core(self.host.published_images.commit_uploads(staging, &rebuilt))
+        })();
+        if let Err(error) = publish {
+            for (client, path) in inserted {
+                self.assets.release_generated(client, &path)?;
+            }
+            return Err(error);
+        }
         self.native_restores.invalidate(native_restore_epoch);
         self.host.native_restore_requests.invalidate();
         scene.restore_frame(services.frame);
@@ -3795,6 +3964,7 @@ impl Runtime {
         // Lock state describes this live input session, never restored OS state.
         self.host.keyboard_locks.clear();
         self.host.input_observation = None;
+        self.host.rumble.clear();
         self.host.input_sources=None;
         self.host.pending_input_sources=None;
         self.host.text_input.invalidate();
@@ -4268,6 +4438,33 @@ mod tests {
         assert!(r.host.note_pointer_activity().is_err());
         assert_eq!(r.host.pointer_activity, Some(u64::MAX));
     }
+    #[test]
+    fn modal_input_masks_extended_keyboard_sources_for_all_clients() {
+        use crysirror_core::service::{InputSourcesFrame, extended_keys};
+        let (_tmp, mut runtime) = runtime();
+        runtime
+            .host
+            .publish_input_sources(InputSourcesFrame {
+                extended_keys: extended_keys::KEY_X,
+                ..Default::default()
+            })
+            .unwrap();
+        runtime.tick(0, InputFrame::default()).unwrap();
+        let observation = runtime.host.input_sources(ClientId(1)).unwrap();
+        assert_eq!(observation.sources.extended_keys, extended_keys::KEY_X);
+        runtime
+            .host
+            .engine
+            .input_routes
+            .admit_ui_frame(0, InputFrame::default())
+            .unwrap();
+        for id in [ClientId(1), ClientId(2)] {
+            let masked = runtime.host.input_sources(id).unwrap();
+            assert_eq!(masked.revision, observation.revision);
+            assert_eq!(masked.sources.extended_keys, 0);
+        }
+    }
+
     #[test]
     fn input_observation_requires_admission_and_preserves_unknown_pointer_metadata() {
         let (_tmp, mut r) = runtime();
@@ -4834,6 +5031,97 @@ mod siglus_pack_tests {
         assert_eq!(image.rgba, vec![20, 200, 10, 255]);
     }
     #[test]
+    fn image_restore_preserves_live_leases_and_rolls_back_incomplete_uploads() {
+        let (tmp, mut r) = runtime(fixture::pack_scene(&fixture::image_scene()), "pck");
+        start_reference_siglus(&mut r).unwrap();
+        let save = r.snapshot().unwrap();
+        let prepared = r.restore_plan().decode(&save).unwrap();
+        let name = prepared.machines[0].uploads[0].clone();
+        let owner = ClientId(1);
+        let live = r.host.published_images.clone();
+        let original = live.get(owner, &name).unwrap();
+        assert_eq!(original.rgba.as_ref(), &[20, 200, 10, 255]);
+        r.set_published_image_budget(4);
+        r.restore(&save).unwrap();
+        assert!(Arc::ptr_eq(
+            &original.rgba,
+            &live.get(owner, &name).unwrap().rgba
+        ));
+        assert_eq!(live.inspect()["bytes"], 4);
+        r.snapshot().unwrap();
+
+        let mut fresh = reference_siglus(
+            &tmp.path().join("project.json"),
+            &tmp.path().join("fresh-state"),
+        );
+        let before = fresh.inspect()["sessions"].clone();
+        let mut corrupt = fresh.restore_plan().decode(&save).unwrap();
+        corrupt.machines[0]
+            .uploads
+            .push("__crysirror/missing.png".to_owned());
+        assert!(
+            fresh
+                .commit_restore(corrupt)
+                .unwrap_err()
+                .to_string()
+                .contains("did not rebuild")
+        );
+        fresh.set_published_image_budget(3);
+        assert!(
+            fresh
+                .restore(&save)
+                .unwrap_err()
+                .to_string()
+                .contains("leases (bytes)")
+        );
+        assert_eq!(fresh.inspect()["sessions"], before);
+        assert_eq!(fresh.host.published_images.inspect()["resources"], 0);
+        assert!(fresh.host.generated.is_empty());
+        assert!(fresh.assets.generated_for(owner, &name).unwrap().is_none());
+        fresh.set_published_image_budget(4);
+        fresh.restore(&save).unwrap();
+        assert_eq!(
+            fresh.host.published_images.get(owner, &name).unwrap().rgba,
+            original.rgba
+        );
+    }
+
+    #[test]
+    fn undeclared_uploads_and_worker_images_still_block_snapshot_and_restore() {
+        for worker in [false, true] {
+            let (_tmp, mut r) = runtime(fixture::pack_scene(&fixture::image_scene()), "pck");
+            start_reference_siglus(&mut r).unwrap();
+            let save = r.snapshot().unwrap();
+            let name = r.restore_plan().decode(&save).unwrap().machines[0].uploads[0].clone();
+            let owner = ClientId(1);
+            let extra = if worker {
+                let image = r
+                    .host
+                    .published_image_resource(owner, &name)
+                    .unwrap()
+                    .unwrap();
+                r.host
+                    .publish_image_resource(owner, 99, image)
+                    .unwrap()
+                    .path
+            } else {
+                r.host
+                    .upload_rgba(owner, 99, 1, 1, &[1, 2, 3, 255])
+                    .unwrap()
+            };
+            assert!(r.capture_snapshot().is_err());
+            assert!(r.restore(&save).is_err());
+            assert!(
+                r.host
+                    .published_images
+                    .get(owner, extra.relative())
+                    .is_some()
+            );
+            assert!(r.host.published_images.get(owner, &name).is_some());
+        }
+    }
+
+    #[test]
     fn native_gosub_return_unicode_and_branch_execute_original_instruction_paths() {
         let mut b = fixture::SceneBuilder::default();
         b.code.push(cd::GOSUB);
@@ -5157,6 +5445,12 @@ impl crysirror_core::service::ImageMetadata for SharedImageMetadata {
             .get(asset)
             .map(|v| v.1)
             .ok_or(Error::NotFound)
+    }
+    fn trim_image_cache(&self, limit_bytes: usize) {
+        self.prepared.trim_images(self.owner, limit_bytes);
+        if limit_bytes == 0 {
+            if let Ok(mut sizes) = self.sizes.lock() { sizes.clear(); }
+        }
     }
     fn prepare_metadata(&self, asset: &str) -> crysirror_core::Result<bool> {
         if shares_image_preparation(asset) {

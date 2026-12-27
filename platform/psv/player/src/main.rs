@@ -148,19 +148,29 @@ mod vita {
         let script = crysirror_console_player::script::Script::load(root);
         let (mut previous, mut touching, mut last) = (0u32, false, (0.0, 0.0));
         let mut silent_pcm = [0i16; 800 * 2];
+        let analog = unsafe { sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) } >= 0;
         let mut frame = 0u64;
         let mut period = std::time::Instant::now();
         loop {
             let mut pad = MaybeUninit::<SceCtrlData>::zeroed();
             if unsafe { sceCtrlPeekBufferPositive(0, pad.as_mut_ptr(), 1) } > 0 {
-                let buttons = unsafe { pad.assume_init() }.buttons;
+                let pad = unsafe { pad.assume_init() };
+                let buttons = pad.buttons;
+                let mut held = 0u64;
                 let changed = buttons ^ previous;
                 for (bit, index) in BUTTONS {
+                    if buttons & bit != 0 {
+                        held |= 1u64 << index;
+                    }
                     if changed & bit != 0 {
                         opened.session.button(index, buttons & bit != 0);
                     }
                 }
+                let sticks = if analog { [pad.lx, pad.ly, pad.rx, pad.ry] } else { [128; 4] };
+                opened.session.vita_input(Some((held, sticks)));
                 previous = buttons;
+            } else {
+                opened.session.vita_input(None);
             }
             if let Some(panel) = &panel {
                 let mut touch = MaybeUninit::<SceTouchData>::zeroed();

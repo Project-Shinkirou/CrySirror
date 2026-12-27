@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 mod tracked;
 mod safety56;
-pub(super) use tracked::read_mesh_source;
+pub(super) use tracked::{read_mesh_slice, read_mesh_source};
 
 const TEMP: i32 = 2;
 const TEMP_JOB: i32 = 3;
@@ -21,24 +21,44 @@ pub(crate) struct Allocations {
     labels: HashMap<usize, i32>,
     temporary: HashSet<usize>,
     safety56: safety56::Pool,
-    tracked_persistent: HashSet<usize>,
+    tracked: HashSet<usize>,
 }
 
 impl Allocations {
+    #[cfg(test)]
+    pub(super) fn temp_jobs(&self) -> usize {
+        self.labels.values().filter(|&&label| label == TEMP_JOB).count()
+    }
+
     /// Forget a block freed by a native owner (DSPGraph job memory).
     pub(crate) fn forget(&mut self, address: usize) {
         self.labels.remove(&address);
         self.temporary.remove(&address);
-        self.tracked_persistent.remove(&address);
+        self.tracked.remove(&address);
     }
 }
 
-pub(crate) fn expire_temp(e: &Engine, vm: &mut Runtime) -> R<()> {
+/// BRG transfers ownership of TempJob draw-command arrays to the renderer.
+/// Never release arbitrary managed, GPU or persistent memory through those pointers.
+pub(super) fn release_temp_job(e: &Engine, vm: &mut Runtime, address: usize) -> R<()> {
     let mut allocations = lock(&e.collection_memory, "Unity allocations")?;
-    let Allocations { labels, temporary, .. } = &mut *allocations;
+    if allocations.labels.get(&address) != Some(&TEMP_JOB) {
+        return Err(host("expected a TempJob draw command allocation"));
+    }
+    vm.release_domain_storage(address)?;
+    allocations.forget(address);
+    Ok(())
+}
+
+pub(crate) fn expire_temp(e: &Engine, vm: &mut Runtime) -> R<()> {
+    #[cfg(feature = "il2cpp-guest")]
+    crate::player_il2cpp::expire_guest_temp(e);
+    let mut allocations = lock(&e.collection_memory, "Unity allocations")?;
+    let Allocations { labels, temporary, tracked, .. } = &mut *allocations;
     for address in temporary.drain() {
         vm.release_domain_storage(address)?;
         labels.remove(&address);
+        tracked.remove(&address);
     }
     Ok(())
 }
@@ -74,7 +94,7 @@ pub(crate) fn release_bytes(e: &crate::native::Engine, vm: &mut Runtime, address
 /// `UnsafeUtility.Malloc(size, alignment, allocator)`.
 /// Let a persistent block also be released by the tracked allocator.
 pub(super) fn track(e: &Engine, address: usize) -> R<()> {
-    lock(&e.collection_memory, "Unity allocations")?.tracked_persistent.insert(address);
+    lock(&e.collection_memory, "Unity allocations")?.tracked.insert(address);
     Ok(())
 }
 
@@ -148,6 +168,20 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
         super::mesh::install_tracked_uploads(vm, engine);
     }
     const TY: &str = "Unity.Collections.LowLevel.Unsafe.UnsafeUtility";
+    // Unity 6000.5+ uses Unsafe.As<Array, byte[]> followed by ldelema.
+    // Alias only the requested blittable storage, without changing CLR
+    // array type checks or handing CIL an unbounded native address.
+    if vm.assemblies().any(|(asm, a)| {
+        matches!(a.name.as_str(), "UnityEngine.CoreModule" | "UnityEngine.ManagedKernelModule")
+            && vm.find_method(asm, TY, "GetByteSpanFromArray", 3).is_ok()
+    }) {
+        vm.bind(
+            crysirror_dotnet::clr::runtime::MethodKey::new(
+                TY, "GetByteSpanFromArray", &["System.Array", "System.Int32", "System.Int32"], true,
+            ),
+            |vm, a| Ok(Some(vm.array_byte_span(&a[0], a[1].as_i32()?, a[2].as_i32()?)?)),
+        );
+    }
     for owner in [TY, "UnityEngine.UnsafeUtility"] {
         on(vm, engine, owner, &["Malloc"], 3, true, malloc);
         on(vm, engine, owner, &["Free"], 2, true, |e, vm, a| {

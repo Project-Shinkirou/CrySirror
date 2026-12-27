@@ -1,10 +1,10 @@
 {
   "adapter_branch": "shinki",
-  "release_sequence": 15,
+  "release_sequence": 16,
   "upstream_identity": {
     "repo": "https://github.com/xmoezzz/CrySirror",
     "ref_kind": "branch",
     "ref_name": "main",
-    "commit": "2692d046b0da7a07b14193eaaf3f80c98f2ef52f"
+    "commit": "eca34785a7b5eb01251fb421d8f6455560e14d30"
   }
 }

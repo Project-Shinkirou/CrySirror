@@ -14,7 +14,7 @@ use crate::native::{Engine, R, Shared, host};
 use crysirror_dotnet::clr::{Runtime, Value};
 use glam::Vec3;
 
-mod bake;
+pub(super) mod bake;
 mod modern_mono;
 mod ribbon_mono;
 pub(super) const CLASS_LINE_RENDERER: i32 = 120;

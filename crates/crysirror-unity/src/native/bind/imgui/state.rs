@@ -20,6 +20,8 @@ pub(crate) struct Gui {
     pub keyboard: i32,
     pub(super) containers56: containers56::Containers,
     pub clips: Vec<[f32; 4]>,
+    pub(super) windows: std::collections::HashMap<i32, [f32; 4]>,
+    pub(super) moved_windows: std::collections::HashMap<i32, [f32; 4]>,
     // 5.6 object and clipping matrices are independent of GUI.matrix.
     pub(super) transforms: Vec<ClipTransform>,
     /// Visible area when it differs from the clip offset (2.x and 3.x).
@@ -79,6 +81,8 @@ impl Default for Gui {
             keyboard: 0,
             containers56: Default::default(),
             clips: Vec::new(),
+            windows: Default::default(),
+            moved_windows: Default::default(),
             transforms: Vec::new(),
             scissor: None,
             legacy: Default::default(),

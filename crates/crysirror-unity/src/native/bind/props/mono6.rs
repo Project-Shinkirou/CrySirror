@@ -5,7 +5,7 @@ use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runti
 pub(in crate::native::bind) use crate::native::bind::matches_static_icall as matches_call;
 
 // Official Mono module MVIDs as little-endian metadata #GUID bytes.
-const VERIFIED_LINUX_CORE_MVIDS: &[(&str, [u8; 16])] = &[
+pub(in crate::native::bind) const VERIFIED_LINUX_CORE_MVIDS: &[(&str, [u8; 16])] = &[
     (
         "2023.1.22f1",
         [

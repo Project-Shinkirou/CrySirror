@@ -6,6 +6,7 @@ mod native_vm;
 mod host_scope;
 mod adapter;
 pub use adapter::{Config, register};
+pub use native_vm::runtime::forms::syscom::validate_native_save;
 #[cfg(any(target_os = "horizon", target_os = "vita"))]
 pub mod console;
 use native_assets::{keys,key_recovery};

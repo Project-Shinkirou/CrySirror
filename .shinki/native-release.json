@@ -1,6 +1,6 @@
 {
   "plugin_id": "CrySirror",
-  "tag": "0.2.0-shinki-15",
+  "tag": "0.2.0-shinki-16",
   "targets": [
     "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-gnu",

@@ -9,11 +9,14 @@ use serde_json::json;
 #[path = "../../crysirror-launch/src/input_track.rs"]
 mod input_track;
 fn fixture(source: &str) -> (tempfile::TempDir, Runtime) {
+    fixture_args(source, json!({}))
+}
+fn fixture_args(source: &str, arguments: serde_json::Value) -> (tempfile::TempDir, Runtime) {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("assets")).unwrap();
     std::fs::write(d.path().join("assets/startup.tjs"), source).unwrap();
     let path = d.path().join("project.json");
-    let p=serde_json::from_value(json!({"schema":2,"name":"line plugin","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-line","config":{"canvas":[32,32]}}]})).unwrap();
+    let p=serde_json::from_value(json!({"schema":2,"name":"line plugin","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-line","config":{"canvas":[32,32],"arguments":arguments}}]})).unwrap();
     std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
     let mut registry = AdapterRegistry::default();
     crysirror_krkr::register(&mut registry).unwrap();
@@ -728,7 +731,7 @@ fn native_font_class_keeps_nominal_metrics_and_reports_portable_rasterizer_mappi
 
 #[test]
 #[ignore = "requires CRYSIRROR_CODEC_FIXTURES with locally generated Opus/Vorbis sine fixtures"]
-fn native_codec_modules_use_shared_decoders_and_reject_unmapped_replay_gain() {
+fn native_codec_modules_use_shared_decoders_and_apply_replay_gain() {
     let root = std::path::PathBuf::from(
         std::env::var_os("CRYSIRROR_CODEC_FIXTURES").expect("explicit authored codec fixture path"),
     );
@@ -767,30 +770,36 @@ fn native_codec_modules_use_shared_decoders_and_reject_unmapped_replay_gain() {
         assert!(std::time::Instant::now() < until, "{}", runtime.inspect());
         std::thread::yield_now();
     }
-    let (dir, mut runtime) = fixture(
-        "Plugins.link('wuvorbis.dll');var sound=new WaveSoundBuffer();sound.open('gain.ogg');throw new Exception('ReplayGain should fail before playback');",
-    );
-    std::fs::copy(root.join("gain.ogg"), dir.path().join("assets/gain.ogg")).unwrap();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        match runtime.tick(10, InputFrame::default()) {
-            Err(e) => {
-                assert!(format!("{e:#}").contains("ReplayGain-tagged"), "{e:#}");
-                break;
+    // gain.ogg uses the same signal, track -6.0206 dB, album -12.0412 dB.
+    let peak = |args| {
+        let (dir, mut runtime) = fixture_args(
+            "Plugins.link('wuvorbis.dll');var sound=new WaveSoundBuffer();sound.open('gain.ogg');sound.play();Debug.message('playing');",
+            args,
+        );
+        std::fs::copy(root.join("gain.ogg"), dir.path().join("assets/gain.ogg")).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut peak = 0f32;
+        let mut heard = 0;
+        while heard < 12000 {
+            runtime.tick(10, InputFrame::default()).unwrap();
+            for frame in runtime.host.channel_audio.take_output() {
+                if frame[0].abs() > 0.001 {
+                    heard += 1;
+                    peak = peak.max(frame[0].abs());
+                }
             }
-            Ok(_) => {}
+            assert!(std::time::Instant::now() < until, "{}", runtime.inspect());
+            std::thread::yield_now();
         }
-        assert!(std::time::Instant::now() < until);
-        std::thread::yield_now();
-    }
-    assert!(
-        runtime
-            .host
-            .channel_audio
-            .take_output()
-            .iter()
-            .all(|sample| sample[0] == 0.0 && sample[1] == 0.0)
-    );
+        peak
+    };
+    let base = peak(json!({"-vorbis_rg":"none"}));
+    let track = peak(json!({}));
+    let album = peak(json!({"-vorbis_rg":"album","-vorbis_pcm_format":"f32"}));
+    let adjusted = peak(json!({"-vorbis_rg":"no","-vorbis_gain":"-6.0206"}));
+    assert!((track/base-0.5).abs()<0.03, "track {track} base {base}");
+    assert!((album/base-0.25).abs()<0.03, "album {album} base {base}");
+    assert!((adjusted/base-0.5).abs()<0.03, "gain {adjusted} base {base}");
 }
 
 #[test]
@@ -966,11 +975,11 @@ fn native_application_focus_defaults_are_null_and_edges_use_shared_host_focus() 
     runtime.tick(0, InputFrame::default()).unwrap();
     let logs = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert!(
-        logs.contains("system-focus 2") && logs.contains("window-focus 2"),
+        logs.contains("system-focus, 2") && logs.contains("window-focus, 2"),
         "{logs}"
     );
     assert!(
-        !logs.contains("system-focus 3") && !logs.contains("window-focus 3"),
+        !logs.contains("system-focus, 3") && !logs.contains("window-focus, 3"),
         "{logs}"
     );
 }
@@ -1233,7 +1242,7 @@ fn temporary_image_alpha_preparation_preserves_copied_immutable_asset() {
     }
     let log=runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert_eq!(log.matches("replacement-alpha-click").count(), 1, "{log}");
-    assert!(log.contains("replacement-alpha-click 0"), "B's opaque first pixel: {log}");
+    assert!(log.contains("replacement-alpha-click, 0"), "B's opaque first pixel: {log}");
 }
 
 fn mouse_fixture(extra: &str) -> (tempfile::TempDir, Runtime) {

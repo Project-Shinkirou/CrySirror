@@ -14,10 +14,15 @@
 //! particles. These carry birth attributes independently of current values.
 pub(crate) mod legacy;
 mod jobs_2019;
+pub(super) mod custom;
 mod playback55;
 mod script;
+pub(super) mod force_field;
 mod rest;
+mod texture_bake;
 mod sub_emitters;
+pub(crate) mod trails;
+mod manual;
 use super::{on, props};
 use crate::managed::{self, Fields};
 use crate::native::{Engine, R, Shared, host, math::{bool_arg, f32_arg, put}};
@@ -65,8 +70,11 @@ struct Mirror {
 #[derive(Default)]
 pub(crate) struct Particles {
     state: HashMap<i32, Playback>,
+    force_curves: HashMap<i32, HashMap<(&'static str, &'static str), isize>>,
     published: HashMap<i32, Published>,
     mirrors: HashMap<i32, Mirror>,
+    custom: HashMap<i32, custom::Channels>,
+    trails: HashMap<i32, trails::History>,
     scripted: HashMap<i32, script::Simulation>,
     /// Script-set particles (engine frame) by system, with the restart
     /// epoch they belong to and a revision.
@@ -79,8 +87,7 @@ pub(crate) struct Particles {
     values: HashMap<(i32, String), (Value, Vec<RootedObject>, Option<u64>)>,
     /// Bumped by every script-assigned module value.
     pub(super) values_revision: u64,
-    /// TriggerSubEmitter was reported.
-    reported: bool,
+    trigger_sequence: u64,
     /// Legacy particle emitters by component.
     pub(crate) legacy: HashMap<i32, legacy::Emitter>,
 }
@@ -96,7 +103,11 @@ impl Engine {
 /// rendered solely by a Canvas. Dropping the module entries also releases
 /// their managed roots. This runs with the world locked, so never query it.
 pub(crate) fn forget(e: &Engine, id: i32) -> R<()> {
-    e.particles()?.forget_system(id);
+    let mut p = e.particles()?;
+    if let Some(curves) = p.force_curves.remove(&id) {
+        for ptr in curves.into_values() { e.native_drop(ptr); }
+    }
+    p.forget_system(id);
     Ok(())
 }
 
@@ -105,6 +116,8 @@ impl Particles {
         self.scripted.remove(&id);
         self.published.remove(&id);
         self.mirrors.remove(&id);
+        self.custom.remove(&id);
+        self.trails.remove(&id);
         self.explicit.remove(&id);
         self.emitted.remove(&id);
         self.state.remove(&id);
@@ -134,8 +147,12 @@ fn set_playback(e: &Engine, id: i32, f: impl FnOnce(&mut Playback)) -> R<()> {
     let old_epoch = p.restarts;
     f(&mut p);
     let mut state = e.particles()?;
-    if p.restarts != old_epoch && state.scripted.remove(&id).is_some() {
-        state.published.remove(&id);
+    if p.restarts != old_epoch {
+        state.custom.remove(&id);
+        state.trails.remove(&id);
+        if state.scripted.remove(&id).is_some() {
+            state.published.remove(&id);
+        }
     }
     state.state.insert(id, p);
     Ok(())
@@ -562,6 +579,8 @@ fn owner(e: &Engine, vm: &mut Runtime, first: &Value, by_module: bool) -> R<Opti
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     rest::install(vm, e);
+    trails::install(vm, e);
+    texture_bake::install(vm, e);
     jobs_2019::install(vm, e);
     script::install(vm, e);
     playback55::install(vm, e);
@@ -649,7 +668,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         })?;
         Ok(None)
     });
-    on(vm, e, PS, &["Simulate"], 4, false, |e, _, a| {
+    on(vm, e, PS, &["Simulate"], 4, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let t = f32_arg(&a[1])?;
         let restart = bool_arg(&a[3])?;
@@ -662,6 +681,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                     p.restarts += 1;
                 }
             })?;
+            if t > 0.0 {
+                trails::history::sample(e, vm, s)?;
+            }
         }
         Ok(None)
     });
@@ -718,21 +740,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    for (names, arities) in [
-        (&["TriggerSubEmitter", "Internal_TriggerSubEmitter"][..], &[1usize, 2, 3, 4][..]),
-        (&["TriggerSubEmitterForParticle_Injected", "TriggerSubEmitterForParticles"][..], &[2usize][..]),
-        (&["TriggerSubEmitterForAllParticles"][..], &[1usize][..]),
-    ] {
-      for &arity in arities {
-        on(vm, e, PS, names, arity, false, |e, _, _| {
-            let first = e.particles().map(|mut p| !std::mem::replace(&mut p.reported, true)).unwrap_or(false);
-            if first {
-                e.warn("ParticleSystem.TriggerSubEmitter: manual sub-emitters are not converted");
-            }
-            Ok(None)
-        });
-      }
-    }
+    manual::install(vm, e);
     // The regular renderer consumes emission totals. An independent script
     // simulation also needs the explicit attributes of every spawn.
     on(vm, e, PS, &["Emit_Internal"], 1, false, |e, _, a| {
@@ -784,8 +792,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let w = e.world()?;
         Ok(Some(w.wrapper_opt(w.objects.contains_key(&id).then_some(id))))
     });
-    on(vm, e, PS, &["SetCustomParticleDataInternal"], 2, false, |_, _, _| Ok(None));
-    on(vm, e, PS, &["GetCustomParticleDataInternal"], 2, false, |_, _, _| Ok(Some(Value::I32(0))));
+    custom::install(vm, e);
     on(vm, e, PS, &["EnableMeshNonUniformScaleFix", "ResetPreMappedBufferMemory"], 1, true, |_, _, _| Ok(None));
     on(vm, e, PS, &["ResetPreMappedBufferMemory"], 0, true, |_, _, _| Ok(None));
 
@@ -944,6 +951,31 @@ pub(crate) fn publish(e: &Engine, ps: i32, system: &crysirror_vfx::SystemSpec, e
     Ok(())
 }
 
+/// Dynamic rows are attached after conversion, so the renderer doesn't
+/// invalidate a material or re-upload a texture for every step of a burst.
+pub(crate) fn apply_manual(e: &Engine, ps: i32, system: &mut crysirror_vfx::SystemSpec) -> R<()> {
+    let Some(main) = system.emitters.first_mut() else { return Ok(()) };
+    let mut state = e.particles()?;
+    if main.explicit.is_none() && let Some(sim) = state.scripted.get_mut(&ps).filter(|s| s.manual) {
+        // manual_visible advanced the child to this frame before culling.
+        let rows = sim.draw();
+        main.target = crysirror_vfx::SimulationTarget::Cpu;
+        main.capacity = main.capacity.max(rows.len() as u32);
+        main.explicit = Some(rows);
+    }
+    Ok(())
+}
+
+pub(crate) fn manual_visible(e: &Engine, ps: i32) -> R<bool> {
+    let now = elapsed(e, ps)?;
+    let mut state = e.particles()?;
+    if let Some(sim) = state.scripted.get_mut(&ps).filter(|s| s.manual) {
+        sim.step(now)?;
+        return Ok(!sim.empty());
+    }
+    Ok(false)
+}
+
 /// Script-set particles of `ps` for the current playback, with their revision.
 pub(crate) fn explicit(e: &Engine, ps: i32) -> R<Option<(u64, Vec<crysirror_vfx::Particle>)>> {
     let restarts = playback(e, ps)?.restarts;
@@ -1046,6 +1078,10 @@ fn particle_io_frame(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Publishe
     if already_published.is_some() || !playback55::verified(vm, e) {
         return Ok(already_published);
     }
+    Ok(Some(unpublished_frame(e, vm, id)?))
+}
+
+fn unpublished_frame(e: &Engine, vm: &mut Runtime, id: i32) -> R<Published> {
     // The old standalone API works with no active draw pass. Ask the live
     // World and imported settings for the same coordinate frame the
     // retained renderer uses; do not register a synthetic emitter.
@@ -1066,7 +1102,7 @@ fn particle_io_frame(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Publishe
     let rotation = glam::Quat::from_array(crate::gltf::mirror_quat(frame.rotation.to_array())).normalize();
     let position = glam::Vec3::from(crate::gltf::mirror_point(frame.position.to_array()));
     let engine = glam::Mat4::from_rotation_translation(rotation, position);
-    Ok(Some(Published { system: crysirror_vfx::SystemSpec::default(), engine, unity, local }))
+    Ok(Published { system: crysirror_vfx::SystemSpec::default(), engine, unity, local })
 }
 
 fn srgb(e: &Engine) -> R<bool> {
@@ -1138,6 +1174,10 @@ fn from_unity(e: &Engine, vm: &mut Runtime, id: i32, item: &Value, index: u64) -
 }
 
 fn from_unity_in_frame(e: &Engine, vm: &mut Runtime, published: &Published, item: &Value, index: u64) -> R<Option<crysirror_vfx::Particle>> {
+    read_particle(e, vm, published, item, index, false)
+}
+
+fn read_particle(e: &Engine, vm: &mut Runtime, published: &Published, item: &Value, index: u64, event: bool) -> R<Option<crysirror_vfx::Particle>> {
     let linear = srgb(e)?;
     let Value::Struct(s) = crate::native::math::deref(vm, item)? else { return Err(host("ParticleSystem.Particle value")) };
     let mut fields = HashMap::new();
@@ -1146,7 +1186,7 @@ fn from_unity_in_frame(e: &Engine, vm: &mut Runtime, published: &Published, item
     }
     let num = |n: &str| match fields.get(n) { Some(Value::F32(v)) => *v, Some(Value::F64(v)) => *v as f32, _ => 0. };
     let (remaining, start) = (num("m_Lifetime"), num("m_StartLifetime"));
-    if remaining <= 0. {
+    if !event && remaining <= 0. {
         return Ok(None);
     }
     let vec = |vm: &mut Runtime, n: &str| fields.get(n).map(|v| e.layouts.vec3(vm, v)).transpose().map(|v| v.unwrap_or(glam::Vec3::ZERO));

@@ -460,7 +460,7 @@ pub(crate) fn draw_sky(
             &m,
             data,
             0,
-            pass,
+            (pass, 0),
             false,
             false,
             PassChoice::Sky(pass),

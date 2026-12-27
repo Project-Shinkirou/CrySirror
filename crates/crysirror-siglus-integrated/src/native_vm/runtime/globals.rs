@@ -429,6 +429,8 @@ pub enum SyscomPendingProcKind {
     Load,
     QuickSave,
     QuickLoad,
+    EndSave,
+    EndLoad,
     BacklogLoad,
     MsgBack,
     OpenSyscomMenu,
@@ -657,6 +659,7 @@ pub struct SyscomRuntimeState {
     pub msg_back_content_dragging: bool,
     pub msg_back_content_drag_start_mouse: i32,
     pub msg_back_content_drag_start_scroll_pos: i32,
+    pub msg_back_pressed_row: Option<usize>,
     pub return_to_sel: ToggleFeatureState,
     pub config_feature: ToggleFeatureState,
     pub manual_feature: ToggleFeatureState,
@@ -677,6 +680,7 @@ pub struct SyscomRuntimeState {
     pub end_save_slots: Vec<SaveSlotState>,
     pub inner_save_exists: bool,
     pub inner_save_streams: Vec<Vec<u8>>,
+    pub(crate) inner_selections: Arc<super::inner_save::InnerSelections>,
     pub sel_save_stock_stream: Vec<u8>,
     pub sel_save_ids: Vec<[u16; 7]>,
     pub end_save_exists: bool,
@@ -774,6 +778,7 @@ impl Default for SyscomRuntimeState {
             msg_back_content_dragging: false,
             msg_back_content_drag_start_mouse: 0,
             msg_back_content_drag_start_scroll_pos: 0,
+            msg_back_pressed_row: None,
             return_to_sel: ToggleFeatureState {
                 onoff: false,
                 enable: true,
@@ -829,6 +834,7 @@ impl Default for SyscomRuntimeState {
             end_save_slots: Vec::new(),
             inner_save_exists: false,
             inner_save_streams: Vec::new(),
+            inner_selections: Default::default(),
             sel_save_stock_stream: Vec::new(),
             sel_save_ids: Vec::new(),
             end_save_exists: false,
@@ -844,7 +850,7 @@ impl Default for SyscomRuntimeState {
             capture_size: None,
             return_scene_once: None,
             pending_proc: None,
-            msg_back_load_tid: 0,
+            msg_back_load_tid: -1,
             fallback_dialog: None,
             fallback_origin: None,
         }
@@ -1061,6 +1067,9 @@ pub struct GlobalState {
     /// Original `Gp_read_flag[scene][flag]` backing store.  Rows are keyed by
     /// current Scene.pck scene number and contain one byte per lexer read flag.
     pub read_flags: HashMap<i64, Vec<u8>>,
+    // Rows from other script revisions are never exposed to the active VM.
+    pub(crate) unmatched_read_rows: Vec<(String, Vec<u8>)>,
+    pub(crate) read_flags_changed: bool,
 
     /// Generic integer-event roots keyed by the form ID.
     pub int_event_roots: HashMap<u32, IntEvent>,
@@ -1212,6 +1221,8 @@ impl Default for GlobalState {
             pcmch_persistent: Vec::new(),
             sound_routing: SoundRoutingState::default(),
             read_flags: HashMap::default(),
+            unmatched_read_rows: Vec::new(),
+            read_flags_changed: false,
             int_event_roots: HashMap::default(),
             int_event_lists: HashMap::default(),
             int_props: HashMap::default(),
@@ -2821,6 +2832,38 @@ pub struct WorldState {
 }
 
 impl WorldState {
+    pub(crate) fn camera_event_mut(
+        &mut self,
+        ids: &super::constants::RuntimeConstants,
+        op: i32,
+    ) -> Option<&mut IntEvent> {
+        match op {
+            id if id == ids.world_camera_eye_x_eve => Some(&mut self.camera_eye_x),
+            id if id == ids.world_camera_eye_y_eve => Some(&mut self.camera_eye_y),
+            id if id == ids.world_camera_eye_z_eve => Some(&mut self.camera_eye_z),
+            id if id == ids.world_camera_pint_x_eve => Some(&mut self.camera_pint_x),
+            id if id == ids.world_camera_pint_y_eve => Some(&mut self.camera_pint_y),
+            id if id == ids.world_camera_pint_z_eve => Some(&mut self.camera_pint_z),
+            id if id == ids.world_camera_up_x_eve => Some(&mut self.camera_up_x),
+            id if id == ids.world_camera_up_y_eve => Some(&mut self.camera_up_y),
+            id if id == ids.world_camera_up_z_eve => Some(&mut self.camera_up_z),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn camera_needs_tick(&self) -> bool {
+        self.camera_eye_xz_eve.is_active()
+            || self.camera_eye_x.check_event()
+            || self.camera_eye_y.check_event()
+            || self.camera_eye_z.check_event()
+            || self.camera_pint_x.check_event()
+            || self.camera_pint_y.check_event()
+            || self.camera_pint_z.check_event()
+            || self.camera_up_x.check_event()
+            || self.camera_up_y.check_event()
+            || self.camera_up_z.check_event()
+    }
+
     pub fn new(world_no: i32) -> Self {
         let mut out = Self {
             world_no,
@@ -3873,7 +3916,8 @@ impl ObjectMovieState {
     pub fn tick(&mut self, past_game_time: i32, past_real_time: i32) {
         self.just_finished = false;
         self.just_looped = false;
-        if !self.playing || self.pause_flag || self.audio_id.is_some() {
+        // Keep a requested seek fixed until the decoder delivers its frame.
+        if !self.playing || self.pause_flag || self.seeked || self.audio_id.is_some() {
             // The audio device is the master clock while a movie soundtrack is
             // active. Advancing a second wall/game clock here causes drift and
             // lets video reach EOS before the sound handle does.
@@ -6224,6 +6268,18 @@ pub struct MwndSelectionChoice {
     pub glyphs: Vec<MwndGlyphState>,
 }
 
+impl MwndSelectionChoice {
+    // Siglus manual, 選択肢の制御コード. Indices always refer to the
+    // script array, even for hidden entries and reserved blank rows.
+    pub(crate) fn visible(&self) -> bool {
+        matches!(self.kind, 1 | 2)
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.kind == 1
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MwndSelectionState {
     pub choices: Vec<MwndSelectionChoice>,
@@ -6232,7 +6288,7 @@ pub struct MwndSelectionState {
     pub cursor: usize,
     pub cancel_enable: bool,
     pub close_mwnd: bool,
-    /// Conservative runtime result: selected entry index (1-based), 0 for none, -1 for cancel.
+    /// Script index (zero-based), or -1 for cancellation.
     pub result: i64,
 }
 
@@ -6623,20 +6679,29 @@ impl ScreenEffectState {
     }
 
     pub fn tick(&mut self, delta: i32) {
-        self.x.tick(delta);
-        self.y.tick(delta);
-        self.z.tick(delta);
-        self.mono.tick(delta);
-        self.reverse.tick(delta);
-        self.bright.tick(delta);
-        self.dark.tick(delta);
-        self.color_r.tick(delta);
-        self.color_g.tick(delta);
-        self.color_b.tick(delta);
-        self.color_rate.tick(delta);
-        self.color_add_r.tick(delta);
-        self.color_add_g.tick(delta);
-        self.color_add_b.tick(delta);
+        self.tick_with_times(delta, delta);
+    }
+
+    fn tick_with_times(&mut self, game: i32, real: i32) {
+        for event in [
+            &mut self.x,
+            &mut self.y,
+            &mut self.z,
+            &mut self.mono,
+            &mut self.reverse,
+            &mut self.bright,
+            &mut self.dark,
+            &mut self.color_r,
+            &mut self.color_g,
+            &mut self.color_b,
+            &mut self.color_rate,
+            &mut self.color_add_r,
+            &mut self.color_add_g,
+            &mut self.color_add_b,
+        ] {
+            event.update_time(game, real);
+            event.frame();
+        }
     }
 }
 
@@ -7055,8 +7120,6 @@ impl ScreenFormState {
         if self.effect_list.len() < n {
             self.effect_list
                 .extend((0..(n - self.effect_list.len())).map(|_| ScreenEffectState::default()));
-        } else if self.effect_list.len() > n {
-            self.effect_list.truncate(n);
         }
     }
 
@@ -7064,8 +7127,6 @@ impl ScreenFormState {
         if self.quake_list.len() < n {
             self.quake_list
                 .extend((0..(n - self.quake_list.len())).map(|_| ScreenQuakeState::default()));
-        } else if self.quake_list.len() > n {
-            self.quake_list.truncate(n);
         }
     }
 
@@ -7074,13 +7135,22 @@ impl ScreenFormState {
         delta: i32,
         shake_templates: &[Vec<crate::native_vm::runtime::tables::ShakeStep>],
     ) {
+        self.tick_with_times(delta, delta, shake_templates);
+    }
+
+    fn tick_with_times(
+        &mut self,
+        game: i32,
+        real: i32,
+        shake_templates: &[Vec<crate::native_vm::runtime::tables::ShakeStep>],
+    ) {
         for effect in &mut self.effect_list {
-            effect.tick(delta);
+            effect.tick_with_times(game, real);
         }
         for quake in &mut self.quake_list {
-            quake.tick(delta);
+            quake.tick(game);
         }
-        self.shake.tick(delta, shake_templates);
+        self.shake.tick(game, shake_templates);
     }
 }
 
@@ -7102,7 +7172,7 @@ pub struct MsgBackEntry {
     pub debug_msg: String,
     pub scn_no: i64,
     pub line_no: i64,
-    pub save_id: i64,
+    pub save_id: [u16; 7],
     pub save_id_check_flag: bool,
 }
 
@@ -7194,12 +7264,12 @@ impl MsgBackState {
         for (i, entry) in ordered.into_iter().enumerate() {
             self.history[i] = entry;
         }
-        self.history_insert_pos = self.history_cnt % self.history_cnt_max;
-        self.history_last_pos = self
-            .history_cnt
-            .saturating_sub(1)
-            .min(self.history_cnt_max - 1);
-        self.new_msg_flag = true;
+        self.history_last_pos = self.history_cnt.saturating_sub(1);
+        self.history_insert_pos = if self.new_msg_flag {
+            self.history_cnt % self.history_cnt_max
+        } else {
+            self.history_last_pos
+        };
     }
 
     fn ready_msg(&mut self) -> &mut MsgBackEntry {
@@ -7228,13 +7298,13 @@ impl MsgBackState {
         self.new_msg_flag = true;
     }
 
+    pub(super) fn history_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let count = self.history_cnt.min(self.history_cnt_max);
+        (0..count).map(|i| (self.history_start_pos + i) % self.history_cnt_max)
+    }
+
     pub fn ordered_history_indices(&self) -> Vec<usize> {
-        if self.history_cnt_max == 0 || self.history_cnt == 0 {
-            return Vec::new();
-        }
-        (0..self.history_cnt)
-            .map(|i| (self.history_start_pos + i) % self.history_cnt_max)
-            .collect()
+        self.history_indices().collect()
     }
 
     pub fn next(&mut self) {
@@ -7505,17 +7575,21 @@ impl MaskListState {
             while self.masks.len() < mask_cnt {
                 self.masks.push(MaskState::new());
             }
-        } else if self.masks.len() > mask_cnt {
-            self.masks.truncate(mask_cnt);
         }
     }
 
     pub fn tick_frame(&mut self, delta: i32) {
+        self.tick_with_times(delta, delta);
+    }
+
+    fn tick_with_times(&mut self, game: i32, real: i32) {
         for m in &mut self.masks {
-            m.x_event.tick(delta);
-            m.y_event.tick(delta);
-            for ev in m.script_events.values_mut() {
-                ev.tick(delta);
+            for event in [&mut m.x_event, &mut m.y_event]
+                .into_iter()
+                .chain(m.script_events.values_mut())
+            {
+                event.update_time(game, real);
+                event.frame();
             }
         }
     }
@@ -7552,6 +7626,7 @@ impl GlobalState {
             // even before the full Scene.pck table has been initialized.
             row.resize(flag_no + 1, 0);
         }
+        self.read_flags_changed |= row[flag_no] == 0;
         row[flag_no] = 1;
         true
     }
@@ -7672,7 +7747,7 @@ impl GlobalState {
                 let Some(ml) = self.mask_lists.get_mut(&mask_list_id) else {
                     continue;
                 };
-                ml.tick_frame(past_game_time.max(0));
+                ml.tick_with_times(past_game_time.max(0), past_real_time.max(0));
             }
 
             let mut screen_form_ids: Vec<u32> = self.screen_forms.keys().copied().collect();
@@ -7681,7 +7756,11 @@ impl GlobalState {
                 let Some(sc) = self.screen_forms.get_mut(&screen_form_id) else {
                     continue;
                 };
-                sc.tick(past_game_time.max(0), shake_templates);
+                sc.tick_with_times(
+                    past_game_time.max(0),
+                    past_real_time.max(0),
+                    shake_templates,
+                );
             }
 
             let mut int_event_root_ids: Vec<u32> = self.int_event_roots.keys().copied().collect();
@@ -7828,7 +7907,7 @@ impl GlobalState {
                 continue;
             };
             for effect in effects {
-                effect.tick(past_game_time.max(0));
+                effect.tick_with_times(past_game_time.max(0), past_real_time.max(0));
             }
         }
 

@@ -3,6 +3,7 @@
 //! The managed wrapper validates *all* input arrays before changing the
 //! path count, then calls the static setter once for each path.
 use super::*;
+mod span;
 use managed::Value as Field;
 
 const SP: &str = "UnityEngine.Sprite";
@@ -90,6 +91,7 @@ pub(crate) fn physics_paths(e: &Engine, id: i32) -> R<Vec<Vec<Vec2>>> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    span::install(vm,e);
     on(vm, e, SP, &["GetPhysicsShapeCount"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         ensure(e, id)?;
@@ -155,6 +157,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             next.try_reserve_exact(count)
                 .map_err(|_| host("sprite path allocation failed"))?;
             next.resize_with(count, || Field::Array(Vec::new()));
+            e.gfx()?.sprites.clear_outlines(vm,id,None)?;
             props::update_fields(e, id, |fields| {
                 fields.0.retain(|(name, _)| name != SHAPES);
                 fields.0.push((SHAPES.into(), Field::Array(next)));
@@ -186,6 +189,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         if !replaced {
             return Err(host("invalid sprite physics shape index"));
         }
+        e.gfx()?.sprites.clear_outlines(vm,id,Some(index))?;
         Ok(None)
     });
 }

@@ -443,6 +443,9 @@ fn draws(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     Ok(None)
 }
 pub(super) fn execute_draw(e: &Engine, vm: &mut Runtime, r: DrawRequest) -> R<()> {
+    draw_prepared(e,vm,r,None)
+}
+fn draw_prepared(e:&Engine,vm:&mut Runtime,r:DrawRequest,job:Option<prepare::Preparation>)->R<()> {
     let g = e.gfx()?;
     let output = g.srp.output;
     let auxiliary = !r.modes.is_empty() && r.modes.iter().all(|m| targets::auxiliary(m));
@@ -451,29 +454,13 @@ pub(super) fn execute_draw(e: &Engine, vm: &mut Runtime, r: DrawRequest) -> R<()
     }
     let p = &g.srp;
     let c = p.get(r.handle)?;
-    let mut selected = c
-        .objects
-        .iter()
-        .filter(|o| r.selects(o))
-        .collect::<Vec<_>>();
-    selected.sort_by(|a, b| {
-        let q = if r.flags & 2 != 0 {
-            a.queue.cmp(&b.queue)
-        } else {
-            std::cmp::Ordering::Equal
-        };
-        let d = |o: &Item| o.center.distance_squared(r.origin);
-        q.then_with(|| {
-            if r.flags & 4 != 0 {
-                d(b).total_cmp(&d(a))
-            } else if r.flags & 8 != 0 {
-                d(a).total_cmp(&d(b))
-            } else {
-                a.id.cmp(&b.id)
-            }
-        })
-    });
-    let ids = selected.iter().map(|o| o.id).collect::<Vec<_>>();
+    let filter = prepare::Filter::Draw(r);
+    let selected = match job {
+        Some(job) => job.submitted(&c.objects, &filter)?,
+        None => filter.select(&c.objects).into(),
+    };
+    let prepare::Filter::Draw(r) = filter else { unreachable!() };
+    let ids = selected.iter().map(|&i| c.objects[i].id).collect::<Vec<_>>();
     let target = match output {
         targets::Output::Unset => g.active_render_texture,
         targets::Output::Texture(id) => Some(id),
@@ -600,6 +587,9 @@ pub(super) fn call(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str) -> R<O
 /// Draw the shadow casters of light `ix` with the matrices last selected
 /// for it into the bound shadow map.
 pub(super) fn draw_shadows(e: &Engine, vm: &mut Runtime, key: isize, ix: usize) -> R<()> {
+    shadow_list(e,vm,key,ix,None)
+}
+fn shadow_list(e:&Engine,vm:&mut Runtime,key:isize,ix:usize,job:Option<prepare::Preparation>)->R<()> {
     if e.gfx()?.srp.output != targets::Output::Unset {
         return Ok(());
     }
@@ -614,14 +604,13 @@ pub(super) fn draw_shadows(e: &Engine, vm: &mut Runtime, key: isize, ix: usize) 
             let target = g
                 .active_render_texture
                 .ok_or_else(|| host("no shadow map bound"))?;
-            let ids = c
-                .objects
-                .iter()
-                .filter(|o| {
-                    o.casts
-                        && o.lights.contains(&ix)
-                        && o.center.distance(sphere.truncate()) <= sphere.w + o.extents.length()
-                })
+            let filter = prepare::Filter::Shadow(ix);
+            let selected = match job {
+                Some(work) => work.submitted(&c.objects,&filter)?,
+                None => filter.select(&c.objects).into(),
+            };
+            let ids = selected.iter().map(|&i| &c.objects[i])
+                .filter(|o| o.center.distance(sphere.truncate()) <= sphere.w + o.extents.length())
                 .map(|o| (o.id, State::default()))
                 .collect::<Vec<_>>();
             drop(g);
@@ -745,6 +734,8 @@ pub(super) enum Queued2019 {
     Camera(i32),
     Skybox(i32),
     Draw(DrawRequest),
+    ListDraw(DrawRequest, prepare::Preparation),
+    ListShadows(isize, usize, prepare::Preparation),
     Shadows(isize, usize),
     BeginPass([i32; 3], Vec<Attachment>, Option<usize>),
     SubPass(Vec<i32>, Vec<i32>, bool),
@@ -789,7 +780,9 @@ fn submit_2019(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     for command in commands {
         replay(e, vm, command)?;
     }
-    call(e, vm, a, "Submit_Internal")
+    let result = call(e, vm, a, "Submit_Internal");
+    rendertexture::finish_submission(e, vm)?;
+    result
 }
 
 pub(super) fn replay(e: &Engine, vm: &mut Runtime, command: Queued2019) -> R<()> {
@@ -812,6 +805,8 @@ pub(super) fn replay(e: &Engine, vm: &mut Runtime, command: Queued2019) -> R<()>
             }
         }
         Queued2019::Draw(request) => execute_draw(e, vm, request)?,
+        Queued2019::ListDraw(request, job) => draw_prepared(e,vm, request, Some(job))?,
+        Queued2019::ListShadows(key, light, job) => shadow_list(e, vm, key, light, Some(job))?,
         Queued2019::Shadows(key, light) => draw_shadows(e, vm, key, light)?,
         Queued2019::BeginPass(size, attachments, depth) => begin_indexed(e, size, attachments, depth)?,
         Queued2019::SubPass(colors, inputs, read_only) => subpass_indexed(e, &colors, &inputs, read_only)?,

@@ -381,24 +381,30 @@ fn bilerp(c: &[[f32; 4]; 4], u: f32, v: f32) -> [f32; 4] {
 fn blend(mode: u32) -> PartBlend {
     // siglus_scene_vm native_blend_index / native_blend_state.
     match mode & 0xFF0F {
-        1 => PartBlend::Add,
-        2 | 5 => PartBlend::Subtract,
-        3 => PartBlend::Multiply,
-        4 => PartBlend::Screen,
         // Buffered mode 0x108 takes the per-channel minimum against the
         // existing puppet colour and uses texture alpha as its strength.
         0x108 => PartBlend::Darken,
         0x102 => PartBlend::Overlay,
         0x103 => PartBlend::HardLight,
         0x105 => PartBlend::ColorDodge,
-        _ => PartBlend::Normal,
+        // Unrecognized buffer flags use the native low-nibble operation.
+        _ => match mode & 15 {
+            1 => PartBlend::Add,
+            2 | 5 => PartBlend::Subtract,
+            3 => PartBlend::Multiply,
+            4 => PartBlend::Screen,
+            _ => PartBlend::Normal,
+        },
     }
 }
 fn frame_blend(mode: u32, parameter: f32) -> Result<PartBlend> {
     if mode & 0xFF0F == 0x10c {
-        ensure!(parameter.is_finite() && parameter >= 1. && f64::from(parameter) <= f64::from(u32::MAX)
-            && parameter.fract() == 0., "unsupported E-mote mosaic grid density {parameter}");
-        let columns = std::num::NonZeroU32::new(parameter as u32).context("empty mosaic grid")?;
+        ensure!(
+            parameter.is_finite(),
+            "nonfinite E-mote mosaic grid density"
+        );
+        let columns = std::num::NonZeroU32::new(parameter.round() as u32)
+            .unwrap_or(std::num::NonZeroU32::MIN);
         Ok(PartBlend::Pixelate { columns })
     } else {
         Ok(blend(mode))

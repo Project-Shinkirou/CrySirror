@@ -45,7 +45,7 @@ pub(crate) struct Handles {
 }
 
 impl Handles {
-    fn alloc(&mut self, vm: &mut Runtime) -> R<H> {
+    fn alloc(&mut self, vm: &mut Runtime, e: &Engine) -> R<H> {
         let node = match self.free.pop() {
             Some(n) => n,
             None => {
@@ -55,7 +55,10 @@ impl Handles {
             }
         };
         vm.write_native(node + 8, &(-1i32).to_le_bytes())?;
-        vm.write_native(node + 16, &1i32.to_le_bytes())?;
+        // Unity 6000.3 moved Handle to AudioModule. AllocationFlags == 0
+        // is checked by Handle.ValidAndNotDisposed, unlike the older DidAllocate.
+        let allocation = i32::from(!e.since(6000, 3));
+        vm.write_native(node + 16, &allocation.to_le_bytes())?;
         let version = i32::from_le_bytes(vm.read_native(node + 12, 4)?.try_into().unwrap());
         Ok(H { node, version })
     }
@@ -655,7 +658,12 @@ pub(crate) fn mix(e: &Engine, vm: &mut Runtime) -> R<()> {
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // From 2019.2 the Handle and execution node are the same 64-bit
     // layouts. 2019.1 used Unity.Experimental.Audio with a different ABI.
-    if !matches!(e.unity_version.rsplit_once('.').map(|v| v.0), Some("2019.2" | "2019.3" | "2019.4")) {
+    // The eight Linux Mono DSPGraph modules retain the same native
+    // signatures and execution-node layout. Resolve Handle from its owner.
+    let mono6 = vm.assemblies().any(|(_, a)| a.name == "UnityEngine.CoreModule"
+        && super::props::mono6::verified_linux_core(e, a.module_version_id))
+        && vm.assemblies().any(|(_, a)| a.name == "UnityEngine.DSPGraphModule");
+    if !mono6 && !matches!(e.unity_version.rsplit_once('.').map(|v| v.0), Some("2019.2" | "2019.3" | "2019.4")) {
         return;
     }
     const MEM: &str = "Unity.Audio.AudioMemoryManager";
@@ -678,7 +686,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             return write_h(vm, &a[0], H { node: 0, version: -1 }).map(|_| None);
         }
         let mut d = dsp(e)?;
-        let h = d.handles.alloc(vm)?;
+        let h = d.handles.alloc(vm, e)?;
         set_id(vm, h, 0)?;
         d.hooks.insert(h.node, Hook { handle: h, reflection, job, initialized: false });
         drop(d);
@@ -709,9 +717,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let format = a[1].as_i32()?;
         let (channels, buffer_size, rate) = (a[2].as_i32()? as u32, a[3].as_i32()? as u32, a[4].as_i32()? as u32);
         let mut d = dsp(e)?;
-        let h = d.handles.alloc(vm)?;
+        let h = d.handles.alloc(vm, e)?;
         set_id(vm, h, 0)?;
-        let root = d.handles.alloc(vm)?;
+        let root = d.handles.alloc(vm, e)?;
         set_id(vm, root, 0)?;
         d.node_graphs.insert(root.node, h.node);
         d.graphs.insert(h.node, Graph::new(h, root, format, channels, buffer_size, rate));
@@ -727,7 +735,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, GRAPH, &["Internal_CreateDSPCommandBlock"], 2, true, |e, vm, a| {
         let mut d = dsp(e)?;
         let g = graph_key(vm, &d, &a[0])?;
-        let h = d.handles.alloc(vm)?;
+        let h = d.handles.alloc(vm, e)?;
         set_id(vm, h, 0)?;
         d.graphs.get_mut(&g).expect("live graph").blocks.insert(h.node, Vec::new());
         drop(d);
@@ -817,7 +825,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let h = {
             let mut d = dsp(e)?;
             graph_key(vm, &d, &a[0])?;
-            d.handles.alloc(vm)?
+            d.handles.alloc(vm, e)?
         };
         write_h(vm, &a[1], h)?;
         Ok(None)
@@ -850,6 +858,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, GRAPH, &["Internal_ScheduleGraph_Injected"], 5, true, |e, vm, a| {
+        super::jobs::schedule::wait(e, vm, &a[0])?;
         // 2019.2's injected wrapper passes int32*& here, later versions
         // pass int32*. Resolve the actual pointer before scheduling.
         let _children = math::deref(vm, &a[3])?.as_native_int()?;
@@ -873,7 +882,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         }
         Ok(None)
     });
-    on(vm, e, GRAPH, &["Internal_SyncFenceNoWorkSteal_Injected"], 1, true, |_, _, _| Ok(None));
+    on(vm, e, GRAPH, &["Internal_SyncFenceNoWorkSteal_Injected"], 1, true, |e, vm, a| {
+        super::jobs::schedule::wait(e, vm, &a[0])?;
+        Ok(None)
+    });
 
     const BLOCK: &str = "Unity.Audio.DSPCommandBlockInternal";
     on(vm, e, BLOCK, &["Internal_CreateDSPNode"], 9, true, |e, vm, a| {
@@ -890,7 +902,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let params = raw.chunks_exact(12).map(|c| std::array::from_fn(|i| f32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap()))).collect();
         let raw = if scount == 0 { Vec::new() } else { vm.read_native(sdesc, 8 * scount)? };
         let providers = raw.chunks_exact(8).map(|c| (c[0] != 0, i32::from_le_bytes(c[4..8].try_into().unwrap()))).collect();
-        let node = dsp(e)?.handles.alloc(vm)?;
+        let node = dsp(e)?.handles.alloc(vm, e)?;
         write_h(vm, &a[2], node)?;
         let _ = g;
         enqueue(e, vm, a, |_| Ok(Cmd::Create { node, reflection, job, params, providers }))
@@ -924,7 +936,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let callback = if a[4].is_null() { None } else { Some(vm.root(a[4].as_object()?)?) };
         let request = {
             let mut d = dsp(e)?;
-            let r = d.handles.alloc(vm)?;
+            let r = d.handles.alloc(vm, e)?;
             set_id(vm, r, 0)?;
             d.graphs.get_mut(&g).expect("live graph").requests.insert(r.node, graph::Request { node, callback, update: 0, error: false });
             r
@@ -948,7 +960,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let g = graph_key(vm, &d, &a[0])?;
             block(vm, &d, g, &a[1])?;
         }
-        let connection = dsp(e)?.handles.alloc(vm)?;
+        let connection = dsp(e)?.handles.alloc(vm, e)?;
         write_h(vm, &a[6], connection)?;
         enqueue(e, vm, a, |_| Ok(Cmd::Connect { connection, output, output_port, input, input_port }))
     });
@@ -1123,18 +1135,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "UNITY_MODULES_2019 and UNITY_TEST_VERSION for 2019.2–4"]
+#[ignore = "UNITY_MODULES_2019 and UNITY_TEST_VERSION for 2019.2–4 or 6000.0–7"]
 fn managed_2019_dsp_graph_clock_and_buffer() -> anyhow::Result<()> {
     use crysirror_dotnet::clr::value::ManagedByRef;
     let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2019")?);
     let mut vm = Runtime::with_game_config(Default::default());
-    for name in ["mscorlib", "UnityEngine.CoreModule"] {
-        vm.load_assembly(&std::fs::read(dir.join(format!("{name}.dll")))?)?;
+    for name in ["mscorlib", "UnityEngine.SharedInternalsModule", "UnityEngine.ManagedKernelModule",
+                 "UnityEngine.CoreModule", "UnityEngine.AudioModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.exists() {
+            vm.load_assembly(&std::fs::read(file)?)?;
+        }
     }
     let module = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.DSPGraphModule.dll"))?)?;
-    let e = crate::native::session::empty_engine(&std::env::var("UNITY_TEST_VERSION")?, [64, 64]);
+    let version = std::env::var("UNITY_TEST_VERSION")?;
+    let e = crate::native::session::empty_engine_for_target(&version, [64, 64],
+        if version.starts_with("6000.") { Some(24) } else { Some(5) });
     crate::native::bind::install(&mut vm, &e);
-    let ty = vm.find_type(module, "Unity.Audio.Handle")?;
+    let ty = e.managed_type(&vm, "Unity.Audio.Handle")?;
     let initial = vm.default_value(&ty)?;
     let handle = vm.box_value(initial, &ty)?.as_object()?;
     let _root = vm.root(handle)?;
@@ -1144,6 +1162,13 @@ fn managed_2019_dsp_graph_clock_and_buffer() -> anyhow::Result<()> {
         vm.invoke_static(module, "Unity.Audio.DSPGraphInternal", method, &a)
     };
     call(&mut vm, "Internal_CreateDSPGraph", &[Value::I32(2), Value::I32(2), Value::I32(32), Value::I32(48000)])?;
+    let valid = |vm: &mut Runtime| -> anyhow::Result<bool> {
+        let name = if e.since(6000, 3) { "get_ValidAndNotDisposed" } else { "get_Valid" };
+        let getter = vm.find_method(ty.assembly, "Unity.Audio.Handle", name, 0)?;
+        let result = vm.invoke(getter, &[Value::ByRef(ManagedByRef::Boxed(handle))])?;
+        Ok(result == Some(Value::I32(1)))
+    };
+    assert!(valid(&mut vm)?);
     let clock = |vm: &mut Runtime| call(vm, "Internal_GetDSPClock", &[]);
     assert_eq!(clock(&mut vm)?, Some(Value::I64(0)));
     assert!(call(&mut vm, "Internal_BeginMix", &[Value::I32(8), Value::I32(3)]).is_err());
@@ -1161,5 +1186,6 @@ fn managed_2019_dsp_graph_clock_and_buffer() -> anyhow::Result<()> {
     vm.release_domain_storage(dst)?;
     call(&mut vm, "Internal_DisposeDSPGraph", &[])?;
     assert!(clock(&mut vm).is_err());
+    assert!(!valid(&mut vm)?);
     Ok(())
 }

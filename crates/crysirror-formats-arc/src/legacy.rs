@@ -9,6 +9,7 @@ use crysirror_resource::{
 use std::{io::Read, sync::Arc};
 
 mod a;
+mod afa3;
 mod b;
 mod c;
 mod d;

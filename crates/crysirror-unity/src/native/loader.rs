@@ -153,7 +153,11 @@ pub(crate) fn drain(engine: &Engine, vm: &mut Runtime) -> R<()> {
                 (o.wrapper.object(), o.ty.clone())
             };
             if let Some(ctor) = engine.message(vm, &ty, ".ctor")? {
-                vm.invoke(ctor, &[Value::Object(wrapper)])?;
+                vm.invoke(ctor, &[Value::Object(wrapper)]).map_err(|err| match err {
+                    crysirror_dotnet::clr::Error::TypeLoad(reason) =>
+                        crysirror_dotnet::clr::Error::TypeLoad(format!("{}.ctor: {reason}", vm.type_name(&ty).unwrap_or_default())),
+                    other => other,
+                })?;
             }
             match restore {
                 Restore::TypeTree { file, fields } => {
@@ -256,7 +260,11 @@ fn load_one(engine: &Engine, vm: &mut Runtime, src: Source) -> R<Option<i32>> {
     let script_fields = script_payload
         .map(|bytes| legacy3_scalars::read(engine, vm, &ty, &bytes))
         .transpose()?;
-    let wrapper = engine.new_wrapper(vm, &ty)?;
+    let wrapper = engine.new_wrapper(vm, &ty).map_err(|err| match err {
+        crysirror_dotnet::clr::Error::TypeLoad(reason) =>
+            crysirror_dotnet::clr::Error::TypeLoad(format!("wrapper {} ({}): {reason}", vm.type_name(&ty).unwrap_or_default(), src.path_id)),
+        other => other,
+    })?;
     let root = vm.root(wrapper)?;
     let kind = match class {
         world::CLASS_GAME_OBJECT => Kind::GameObject(GameObject {
@@ -662,7 +670,7 @@ pub(crate) fn instantiate(
     Ok((map[&root], map))
 }
 
-fn copy_fields(
+pub(crate) fn copy_fields(
     engine: &Engine,
     vm: &mut Runtime,
     src: crysirror_dotnet::clr::ObjectRef,
@@ -678,8 +686,19 @@ fn copy_fields(
     }
     // Instantiate serializes the source and deserializes the copy.
     super::session::trace_phase(engine, vm, "before_serialize", |vm| serial::before_serialize(engine, vm, src, ty))?;
-    let fields = crysirror_dotnet::clr::unity::serialized_field_handles(vm, ty)?;
+    #[cfg(feature = "il2cpp-guest")]
+    let restored = crate::player_il2cpp::restored_fields(engine, src);
+    #[cfg(not(feature = "il2cpp-guest"))]
+    let restored = None;
+    #[cfg(feature = "il2cpp-guest")]
+    let mut copied = restored.as_ref().map(|_| Vec::new());
+    let fields = match restored {
+        Some(fields) => fields,
+        None => crysirror_dotnet::clr::unity::serialized_field_handles(vm, ty)?,
+    };
     for f in fields {
+        #[cfg(feature = "il2cpp-guest")]
+        if let Some(handles) = &mut copied { handles.push(f.clone()); }
         let v = vm.read_byref(&ManagedByRef::Field { object: src, field: f.clone().into() })?;
         if let Value::Object(source) = &v
             && let ObjectData::Instance { ty: actual, .. } = vm.heap.get(*source)?
@@ -693,6 +712,8 @@ fn copy_fields(
                 && vm.assembly(target.assembly)?.type_def(target.token)?.flags & 0x20 != 0
                 && !vm.assembly(f.assembly)?.has_custom_attribute(f.token, "UnityEngine.SerializeReference")?
             {
+                #[cfg(feature = "il2cpp-guest")]
+                if let Some(handles) = &mut copied { handles.pop(); }
                 continue;
             }
             if depth < 12 && *source != src
@@ -705,6 +726,10 @@ fn copy_fields(
         }
         let v = copy_value(engine, vm, v, map, depth + 1)?;
         vm.write_byref(&ManagedByRef::Field { object: dst, field: f.into() }, v)?;
+    }
+    #[cfg(feature = "il2cpp-guest")]
+    if let Some(fields) = copied {
+        crate::player_il2cpp::publish_restore(engine, vm, dst, &fields)?;
     }
     super::session::trace_phase(engine, vm, "after_deserialize", |vm| serial::after_deserialize(engine, vm, dst, ty))
 }

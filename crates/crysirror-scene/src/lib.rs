@@ -23,6 +23,8 @@ pub mod physics;
 pub mod program;
 pub mod projection;
 pub mod primitive_scene;
+pub mod depth_stencil;
+pub mod vertex_animation;
 pub mod raycast;
 pub mod projected_mesh;
 pub mod reading_wait;
@@ -320,3 +322,4 @@ pub mod sprite;
 pub mod sprite_samples;
 
 pub mod canvas_lens;
+pub mod milkshape;

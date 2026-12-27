@@ -8,6 +8,8 @@ mod joints;
 mod queries;
 mod shapes;
 mod shape_query;
+mod slide;
+pub use slide::slide_ellipsoid;
 pub use shape_query::{
     ShapeQuery, SurfaceHit, SweepRefinement, overlap_ball_triangle, sweep_ball_triangle,
     sweep_ball_triangle_projected,

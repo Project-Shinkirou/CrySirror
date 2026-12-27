@@ -53,16 +53,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let Ok(class) = assembly.type_def(ty.token) else {
         return;
     };
-    let older = class
-        .methods
-        .iter()
+    // IL2CPP metadata has no IL body even for the public two-argument
+    // wrapper. Prefer the actual static extern when both overloads exist.
+    let has_setter = |instance: bool, count| class.methods.iter()
         .filter_map(|t| assembly.method(*t).ok())
-        .any(|m| {
-            m.name == "SetData"
-                && m.body.is_none()
-                && m.signature.has_this
-                && m.signature.params.len() == 2
-        });
+        .any(|m| m.name == "SetData" && m.body.is_none()
+            && m.signature.has_this == instance && m.signature.params.len() == count);
+    let older = !has_setter(false, 4) && has_setter(true, 2);
     // 2023.1 passes sample spans; the sample count is the span's length.
     for (name, writing) in [("GetData", false), ("SetData", true)] {
         on(vm, e, CLIP, &[name], 3, true, move |e, vm, a| {

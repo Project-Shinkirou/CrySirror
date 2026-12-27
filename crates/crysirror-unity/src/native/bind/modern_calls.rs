@@ -286,22 +286,15 @@ fn textures(vm: &mut Runtime, e: &Shared) {
     }
     on(vm, e, T2, &["GetPixelImpl_Injected"], 5, INSTANCE, |e, vm, a| {
         only_image(&a[1])?;
-        let id = e.world()?.id(&a[0])?;
-        let c = material::read_block(e, id, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?, 1, 1)?;
-        let c = c.first().ok_or_else(|| host("empty texel block"))?.map(|v| f32::from(v) / 255.0);
-        e.layouts.put_color(vm, &a[5], c)?;
-        Ok(None)
+        material::sample_image(e, vm, a, false)
     });
     alias(vm, e, (T2, "SetPixelImpl_Injected", 5, INSTANCE), (T2, "SetPixelImpl_Injected", 4, INSTANCE), |a| {
         only_image(&a[1])?;
         Ok(vec![a[0].clone(), a[2].clone(), a[3].clone(), a[4].clone(), a[5].clone()])
     });
-    alias(vm, e, (T2, "GetPixelBilinearImpl_Injected", 5, INSTANCE), (T2, "GetPixelBilinearImpl_Injected", 4, INSTANCE), |a| {
+    on(vm, e, T2, &["GetPixelBilinearImpl_Injected"], 5, INSTANCE, |e, vm, a| {
         only_image(&a[1])?;
-        if a[2].as_i32()? != 0 {
-            return Err(host("bilinear reads below mip 0 are not implemented"));
-        }
-        Ok(vec![a[0].clone(), a[1].clone(), a[3].clone(), a[4].clone(), a[5].clone()])
+        material::sample_image(e, vm, a, true)
     });
     const CUBE: &str = "UnityEngine.Cubemap";
     alias(vm, e, (CUBE, "GetPixelImpl_Injected", 5, INSTANCE), (CUBE, "GetPixelImpl_Injected", 4, INSTANCE), |a| {
@@ -451,6 +444,7 @@ pub(super) fn set_material_keyword(e: &Engine, vm: &mut Runtime, this: &Value, n
 
 fn set_global_keyword(e: &Engine, name: String, enable: bool) -> R<()> {
     let mut g = e.gfx()?;
+    g.record_global_keyword(&name);
     g.global_keywords.retain(|k| *k != name);
     if enable {
         g.global_keywords.push(name);

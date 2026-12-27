@@ -4,6 +4,7 @@
 //! the shipped UnityEngine.UI IL; this side keeps what it hands to the
 //! renderer and drives root canvas rects from the screen.
 mod canvas_group_native;
+pub(super) mod canvas_abi;
 mod canvas_renderer_native;
 mod canvas_sort_native;
 use super::{
@@ -372,6 +373,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 
     const CR: &str = "UnityEngine.CanvasRenderer";
     canvas_renderer_native::install(vm, e);
+    canvas_renderer_native::install_mesh(vm, e);
     for (name, arity) in [("SetVerticesInternal", 1), ("SetVerticesInternalArray", 2)] {
         on(vm, e, CR, &[name], arity, false, move |e, vm, a| {
             use crate::native::gfx::{MeshData, SubMesh};
@@ -412,17 +414,17 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             }
             mesh.submeshes.push(SubMesh { topology: 0, indices, base_vertex: 0 });
             mesh.recalculate_bounds();
-            update(e, id, |r| r.mesh = (count != 0).then(|| std::sync::Arc::new(mesh)))?;
+            canvas_renderer_native::replace_mesh(e, vm, id, (count != 0).then(|| std::sync::Arc::new(mesh)))?;
             Ok(None)
         });
     }
-    on(vm, e, CR, &["SetMesh"], 1, false, |e, _, a| {
+    on(vm, e, CR, &["SetMesh"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let m = match e.world()?.try_id(&a[1]) {
             Some(mid) => Some(mesh::mesh(e, mid)?),
             None => None,
         };
-        update(e, id, |r| r.mesh = m)?;
+        canvas_renderer_native::replace_mesh(e, vm, id, m)?;
         Ok(None)
     });
     on(vm, e, CR, &["SetMaterial"], 2, false, |e, _, a| {
@@ -611,10 +613,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::I32(depth)))
         });
     }
-    on(vm, e, CR, &["Clear"], 0, false, |e, _, a| {
+    on(vm, e, CR, &["Clear"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
+        canvas_renderer_native::replace_mesh(e, vm, id, None)?;
         update(e, id, |r| {
-            r.mesh = None;
             r.materials.clear();
             r.texture = None;
         })?;

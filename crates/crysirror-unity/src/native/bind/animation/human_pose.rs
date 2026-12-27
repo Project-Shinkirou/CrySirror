@@ -153,7 +153,7 @@ fn pose(e: &Engine, vm: &mut Runtime, a: &[Value], set: bool) -> R<Option<Value>
         for j in &p.joints {
             w.tr_mut(j.tr)?.rotation =
                 (j.pre * zy(angles(j.bone, &p.limits, &m) * j.sign) * j.post.inverse()).normalize();
-            w.mark_changed(j.tr);
+            w.mark_animated(j.tr, 2);
         }
     } else {
         e.layouts

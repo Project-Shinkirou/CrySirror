@@ -64,7 +64,14 @@ core-foundation = "=0.10.1"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Power", "Win32_UI_Input_Ime", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crysirror-luca.workspace = true
+crysirror-mages.workspace = true
+crysirror-system3 = {path="../crysirror-system3"}
+crysirror-system35 = {path="../crysirror-system35"}
 crysirror-kid.workspace = true
+crysirror-leaf.workspace = true
+crysirror-cocos2d.workspace = true
+crysirror-tyrano.workspace = true
 crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
 crysirror-pasture = { workspace = true, features = ["runtime"] }
 crysirror-aoi.workspace = true
@@ -77,8 +84,6 @@ crysirror-srpgstudio.workspace = true
 crysirror-artemis.workspace = true
 crysirror-bishop.workspace = true
 crysirror-script-js.workspace = true
-crysirror-cocos2d.workspace = true
-crysirror-tyrano.workspace = true
 crysirror-renpy.workspace = true
 crysirror-naughty-dog = { workspace = true, features = ["runtime"] }
 crysirror-cmvs-native = { workspace = true, features = ["std-fs"] }
