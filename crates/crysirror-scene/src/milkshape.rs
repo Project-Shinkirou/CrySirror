@@ -3,6 +3,7 @@
 //! positions are in model space at bind time. See CMS3DMeshFileLoader.cpp
 //! in the Irrlicht tree shipped in kirikiri2 dec49af9.
 mod interchange;
+pub use interchange::{DirectXAsset, DirectXClip};
 use crate::vertex_animation::Triangle;
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};

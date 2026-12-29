@@ -788,7 +788,7 @@ impl UiSystem {
                 }
                 UiCommand::MovePointerStepped { motion } => {
                     ensure!(motion.start.iter().chain(motion.target.iter()).all(|n|n.unsigned_abs()<=65536),"pointer motion position range");
-                    staged.pointer_motion=Some((client.0,pointer_motion::PointerMotion::new_stepped(*motion),false));
+                    staged.pointer_motion=Some((client.0,pointer_motion::PointerMotion::new_stepped(*motion)?,false));
                 }
                 UiCommand::AdvancePointerMotion { ticks } => {
                     ensure!(*ticks<=100_000,"pointer motion tick budget");

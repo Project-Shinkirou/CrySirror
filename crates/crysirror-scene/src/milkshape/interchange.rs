@@ -3,10 +3,13 @@
 //! dec49af9). Both formats animate absolute local channels, unlike MS3D.
 use super::*;
 mod directx;
+pub use directx::{DirectXAsset, DirectXClip};
 
 const LIMIT: usize = 262_144;
 #[derive(Default)]
 struct Builder {
+    x_textures: Vec<Option<String>>,
+    x_materials: Vec<Option<usize>>,
     joints: Vec<Joint>,
     offsets: std::collections::BTreeMap<usize, Mat4>,
     rigid: Vec<(std::ops::Range<usize>, usize)>,

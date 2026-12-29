@@ -400,6 +400,20 @@ impl Scene {
         attachment:&mut crate::depth_stencil::DepthStencil,
         check:&dyn Fn()->Result<()>,
     )->Result<ImageSurface>{
+        self.draw_pass([w,h], materials, projection, env, attachment, false, check)
+    }
+
+    /// Sample both axes periodically, including the bilinear taps at a seam.
+    pub fn render_repeating(&self, size: [u32; 2], check: &dyn Fn() -> Result<()>) -> Result<ImageSurface> {
+        self.draw_pass(size, &[], None, &Environment::default(), &mut Default::default(), true, check)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass(
+        &self, [w,h]: [u32;2], materials: &[Material], projection: Option<Mat4>,
+        env: &Environment, attachment: &mut crate::depth_stencil::DepthStencil,
+        repeat: bool, check: &dyn Fn() -> Result<()>,
+    ) -> Result<ImageSurface> {
         let vp=match projection{Some(m)=>m,None=>self.camera.matrix()?};
         ensure!(vp.is_finite(),"invalid projection");
         ensure!(env.planes.len()<=8 && env.planes.iter().flatten().all(|x|x.is_finite()),"invalid clipping planes");
@@ -508,10 +522,14 @@ impl Scene {
                         let mut rgba = [255.; 4];
                         if let Some(t) = &obj.texture {
                             let [tw, th] = t.size;
-                            rgba = bilinear_at(u * tw as f32 - 0.5, v * th as f32 - 0.5, |x, y| {
-                                let at = ((y.clamp(0, th as i32 - 1) as u32 * tw
-                                    + x.clamp(0, tw as i32 - 1) as u32)
-                                    * 4) as usize;
+                            let address = |i: i32, n: u32| if repeat {
+                                i.rem_euclid(n as i32) as u32
+                            } else {
+                                i.clamp(0, n as i32 - 1) as u32
+                            };
+                            let coord = |x: f32| if repeat { x.rem_euclid(1.) } else { x };
+                            rgba = bilinear_at(coord(u) * tw as f32 - 0.5, coord(v) * th as f32 - 0.5, |x, y| {
+                                let at = ((address(y, th) * tw + address(x, tw)) * 4) as usize;
                                 std::array::from_fn(|i| t.rgba[at + i] as f32)
                             });
                         }

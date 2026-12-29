@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 const MAX_STACK: usize = 256;
 const MAX_DEPTH: usize = 32;
 const MAX_SLOT: usize = 16_384;
+const MAX_RECORDS: usize = 512;
 // The separate byte bank used by 0x11 includes computed slots above 24,900.
 const EXTENDED_LIMIT: usize = 65_536;
 const MAX_STRING: usize = 1024;
@@ -85,6 +86,13 @@ impl Library {
         self.functions.len()
     }
 
+    pub(crate) fn unregistered() -> Self {
+        Self {
+            module: Module::parse("<unregistered>", vec![0; 9]).expect("empty module"),
+            functions: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn load(module: Module) -> Result<Self> {
         let mut functions = BTreeMap::new();
         let mut pc = 0;
@@ -138,8 +146,28 @@ pub(crate) struct Variables {
 }
 
 impl Variables {
+    pub(crate) fn clear_bytes(&mut self, start: usize, count: usize) -> Result<()> {
+        let end = start.checked_add(count).filter(|end| *end <= MAX_SLOT)
+            .context("invalid byte clear range")?;
+        self.bytes.retain(|i, _| !(start..end).contains(i));
+        Ok(())
+    }
+
+    pub(crate) fn clear_secondary(&mut self) {
+        self.values[1].clear();
+    }
     pub(crate) fn clear_record_group(&mut self, group: u16) {
         self.records.retain(|key, _| key >> 16 != u32::from(group));
+    }
+
+    pub(crate) fn record(&self, group: u16, slot: u16) -> Option<&[Value]> {
+        self.records
+            .get(&(u32::from(group) << 16 | u32::from(slot)))
+            .map(Vec::as_slice)
+    }
+
+    pub(crate) fn record_space(&self) -> usize {
+        MAX_RECORDS.saturating_sub(self.records.len())
     }
 
     pub(crate) fn replace_record(
@@ -152,7 +180,7 @@ impl Variables {
         if let Some(values) = values {
             ensure!(
                 values.len() <= 128
-                    && (self.records.len() < 512 || self.records.contains_key(&key)),
+                    && (self.record_space() > 0 || self.records.contains_key(&key)),
                 "record capacity exceeded"
             );
             self.records.insert(key, values);
@@ -223,6 +251,11 @@ enum Suspension<'a> {
 }
 
 impl Machine {
+    pub(crate) fn bootstrap(seed: u32) -> Self {
+        let mut vm = Self::new(0);
+        vm.random_seed = Some(seed);
+        vm
+    }
     /// Bound diagnostics even for an untrusted script that fills every stack slot.
     pub(crate) fn context(&self) -> serde_json::Value {
         use serde_json::json;
@@ -378,7 +411,7 @@ impl Machine {
                     .values
                     .iter()
                     .all(|bank| bank.iter().all(|(&i, v)| i < MAX_SLOT && valid_value(v)))
-                && self.vars.records.len() <= 512
+                && self.vars.records.len() <= MAX_RECORDS
                 && self
                     .vars
                     .records
@@ -527,7 +560,7 @@ impl Machine {
                     "record exceeds variable bank"
                 );
                 ensure!(
-                    self.vars.records.contains_key(&key) || self.vars.records.len() < 512,
+                    self.vars.records.contains_key(&key) || self.vars.record_space() > 0,
                     "record count exceeds limit"
                 );
                 let values = (base..base + count)

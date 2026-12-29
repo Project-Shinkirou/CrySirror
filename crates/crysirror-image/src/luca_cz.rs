@@ -5,7 +5,7 @@ use crate::{ImageSurface, rgba_len};
 use anyhow::{Context, Result, ensure};
 use crysirror_resource::luca_lzw::{self, Packing};
 
-/// CZ type-4 placement fields at Harmonia FHD RVA 0x258C30. The visible
+/// CZ type 3 (LB_EN) and type 4 (Harmonia FHD RVA 0x258C30). The visible
 /// rectangle starts at texture pixel (0, 0) and excludes storage padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -108,7 +108,7 @@ impl CzImage {
                 && (1..=crate::MAX_IMAGE_DIMENSION).contains(&height),
             "CZ dimensions"
         );
-        let placement = if matches!(header, 28 | 36) && src[14..16] == [4, 0] {
+        let placement = if matches!(header, 28 | 36) && matches!(src[14..16], [3 | 4, 0]) {
             let word = |i: usize| u16::from_le_bytes([src[i], src[i + 1]]);
             let size = |i| [u32::from(word(i)), u32::from(word(i + 2))];
             Some(Placement {
@@ -199,6 +199,8 @@ mod tests {
                 canvas: [8, 6]
             }
         );
+        bytes[14] = 3;
+        assert_eq!(CzImage::decode(&bytes).unwrap().placement(), Some(p));
         assert!(image.index_mask().is_err());
         assert_eq!(image.region([0, 0], p.visible).unwrap().rgba, bytes[28..40]);
     }

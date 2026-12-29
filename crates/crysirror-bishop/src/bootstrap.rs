@@ -48,6 +48,10 @@ use std::sync::Arc;
 /// The install-signature triple, asset-root relative in the order the engine
 /// reads it: the title file at the root, then the `data/` pair.
 pub const BISHOP_SIGNATURES: [&str; 3] = ["bsxx.ini", "data/embed.bsa", "data/bsxx.dat"];
+/// Config and scenario pack names at the root of flat-layout Bishop installs
+/// (no `bsxx.ini` and no `data/` subdirectory).
+pub const ROOT_CONFIG_FILE: &str = "bsxx.cfg";
+pub const ROOT_SCRIPT_PACK: &str = "bsxx.dat";
 
 /// `BSXScript 3.3` container header: the magic, the version text and the NUL
 /// that ends it (14 bytes; the container pads the field to 0x10).

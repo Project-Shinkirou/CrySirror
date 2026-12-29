@@ -93,6 +93,7 @@ crysirror-naughty-dog = { workspace = true, optional = true, features = ["runtim
 crysirror-cmvs-native = { workspace = true, features = ["std-fs"] }
 crysirror-cmvs-integrated.workspace = true
 crysirror-minori.workspace = true
+crysirror-entisgls = {workspace=true,features=["runtime"]}
 crysirror-rfvp.workspace = true
 crysirror-rfvp-integrated = {path="../crysirror-rfvp-integrated"}
 crysirror-rfvp-vm.workspace = true

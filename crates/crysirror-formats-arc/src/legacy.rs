@@ -14,6 +14,7 @@ mod b;
 mod c;
 mod d;
 mod e;
+pub use e::decode_cotopha_context;
 mod f;
 mod g;
 mod h;

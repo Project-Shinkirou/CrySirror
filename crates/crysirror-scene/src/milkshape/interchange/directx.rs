@@ -2,7 +2,9 @@
 //! DirectX .x 0302/0303. Token IDs and matrix/key conventions follow
 //! CXMeshFileLoader.cpp from the same pinned Irrlicht tree.
 use super::*;
+mod clips;
 use anyhow::bail;
+pub use clips::{DirectXAsset, DirectXClip};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Token<'a> {
     Word(&'a [u8]),
@@ -12,6 +14,72 @@ enum Token<'a> {
     Other,
 }
 use Token::*;
+
+// MSZIP resets the Huffman tables for each block but retains the
+// preceding 32 KiB of output as the next block's history.
+fn expand(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    use miniz_oxide::inflate::{
+        TINFLStatus,
+        core::{
+            DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        },
+    };
+    let format = match bytes.get(8..12) {
+        Some(b"bzip") => b"bin ",
+        Some(b"tzip") => b"txt ",
+        _ => return Ok(bytes.into()),
+    };
+    let mut r = Reader(bytes.get(16..).context("short compressed X header")?);
+    let size = r.int()?;
+    ensure!((17..=64 << 20).contains(&size), "compressed X size");
+    let mut out = vec![0; size];
+    out[..16].copy_from_slice(&bytes[..16]);
+    out[8..12].copy_from_slice(format);
+    let mut pos = 0;
+    while !r.0.is_empty() {
+        let raw = r.short()? as usize;
+        let n = r.short()? as usize;
+        let chunk = r
+            .take(n)?
+            .strip_prefix(b"CK")
+            .context("X MSZIP signature")?;
+        ensure!(
+            (1..=32768).contains(&raw) && pos + raw <= size - 16,
+            "X MSZIP block size"
+        );
+        let mut inflate = |block: &[u8]| {
+            decompress(
+                &mut DecompressorOxide::new(),
+                block,
+                &mut out[16..16 + pos + raw],
+                pos,
+                TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+            )
+        };
+        let (mut status, mut used, mut written) = inflate(chunk);
+        let mut expected = chunk.len();
+        // Some X exporters omit NLEN on a final stored DEFLATE block.
+        // Only retry when the failed LEN/NLEN read identifies the exact
+        // remaining input and output. Revalidate the entire block, including
+        // BFINAL and the previously decoded history, through the same inflater.
+        if status == TINFLStatus::Failed && used >= 4 && used <= chunk.len() && written < raw {
+            let len = u16::from_le_bytes([chunk[used - 4], chunk[used - 3]]);
+            if usize::from(len) == raw - written && usize::from(len) == chunk.len() - (used - 2) {
+                let mut full = chunk.to_vec();
+                full.splice(used - 2..used - 2, (!len).to_le_bytes());
+                expected = full.len();
+                (status, used, written) = inflate(&full);
+            }
+        }
+        ensure!(
+            status == TINFLStatus::Done && written == raw && used == expected,
+            "invalid X MSZIP block {status:?} ({used}/{expected}, {written}/{raw})"
+        );
+        pos += raw;
+    }
+    ensure!(pos + 16 == size, "truncated compressed X");
+    Ok(out.into())
+}
 
 fn lex(bytes: &[u8]) -> Result<Vec<Token<'_>>> {
     ensure!(
@@ -201,7 +269,8 @@ fn named(b: &mut Builder, name: &[u8]) -> Result<usize> {
     b.joint(name.into_owned(), None)
 }
 pub(super) fn parse(bytes: &[u8], b: &mut Builder) -> Result<()> {
-    let tokens = lex(bytes)?;
+    let bytes = expand(bytes)?;
+    let tokens = lex(&bytes)?;
     block(&mut Stream(&tokens), b, None, 0)
 }
 fn block(r: &mut Stream, b: &mut Builder, parent: Option<usize>, depth: usize) -> Result<()> {
@@ -238,9 +307,12 @@ fn mesh(r: &mut Stream, b: &mut Builder, parent: Option<usize>) -> Result<()> {
     for _ in 0..n {
         b.vertex(r.v()?, [0.; 2])?;
     }
+    let mut faces = Vec::new();
+    let start = b.triangles.len();
     for _ in 0..r.index()? {
         let size = r.index()?;
         ensure!((3..=65538).contains(&size), "X polygon size");
+        faces.push(size - 2);
         let a = base + r.index()?;
         let mut prev = base + r.index()?;
         for _ in 2..size {
@@ -249,11 +321,56 @@ fn mesh(r: &mut Stream, b: &mut Builder, parent: Option<usize>) -> Result<()> {
             prev = next;
         }
     }
+    b.x_materials.resize(b.triangles.len(), None);
     let mut skinned = false;
     while !r.closed() {
         let ty = r.word()?;
         r.open()?;
         match ty {
+            b"MeshMaterialList" => {
+                let base = b.x_textures.len();
+                let count = r.index()?;
+                let indices = r.index()?;
+                ensure!(
+                    base + count <= 65536 && (indices == faces.len() || indices <= 1),
+                    "X material count"
+                );
+                let mut tri = start;
+                let mut index = 0;
+                for (i, &n) in faces.iter().enumerate() {
+                    if i < indices {
+                        index = r.index()?;
+                    }
+                    if index < count {
+                        b.x_materials[tri..tri + n].fill(Some(base + index));
+                    }
+                    tri += n;
+                }
+                if faces.is_empty() && indices == 1 {
+                    r.index()?;
+                }
+                while !r.closed() {
+                    let body = r.0;
+                    if body.first() != Some(&Open) {
+                        r.word()?;
+                    }
+                    r.open()?;
+                    r.skip()?;
+                    let name = body[..body.len() - r.0.len()]
+                        .windows(4)
+                        .find_map(|w| match w {
+                            [Word(b"TextureFilename"), Open, Word(name), _]
+                            | [Word(b"TextureFilename"), Word(_), Open, Word(name)] => {
+                                Some(String::from_utf8_lossy(name).into_owned())
+                            }
+                            _ => None,
+                        });
+                    b.x_textures.push(name);
+                }
+                // External references may supply fewer inline materials.
+                b.x_textures.resize(base + count, None);
+                continue;
+            }
             b"MeshTextureCoords" => {
                 ensure!(r.index()? == n, "X UV count");
                 for uv in &mut b.uv[base..] {
@@ -302,7 +419,12 @@ fn animation(r: &mut Stream, b: &mut Builder) -> Result<()> {
             continue;
         }
         let ty = r.word()?;
-        r.open()?;
+        let target = r.open()?;
+        if ty == b"Frame" {
+            id = Some(named(b, target.context("unnamed X animation frame")?)?);
+            r.skip()?;
+            continue;
+        }
         if ty != b"AnimationKey" {
             r.skip()?;
             continue;
@@ -331,4 +453,32 @@ fn animation(r: &mut Stream, b: &mut Builder) -> Result<()> {
     j.angles.extend(angles);
     j.scales.extend(scales);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mszip_short_final_stored_header_requires_matching_lengths_and_end() {
+    let make = |deflate: &[u8]| {
+        let mut b = b"xof 0303tzip0032".to_vec();
+        b.extend(21u32.to_le_bytes());
+        b.extend(5u16.to_le_bytes());
+        b.extend(((deflate.len() + 2) as u16).to_le_bytes());
+        b.extend(b"CK");
+        b.extend(deflate);
+        b
+    };
+    for packed in [
+        b"\x01\x05\x00hello".as_slice(),
+        b"\x01\x05\x00\xfa\xffhello",
+    ] {
+        assert_eq!(&expand(&make(packed)).unwrap()[16..], b"hello");
+    }
+    for bad in [
+        b"\x00\x05\x00hello".as_slice(),
+        b"\x01\x04\x00hello",
+        b"\x01\x05\x00hell",
+        b"\x01\x05\x00\x00\x00hello",
+    ] {
+        assert!(expand(&make(bad)).is_err());
+    }
 }

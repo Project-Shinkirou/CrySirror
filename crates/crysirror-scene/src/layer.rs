@@ -155,8 +155,8 @@ impl SpriteTransform {
         value.rotate+=offset.rotation[2];
         (value,[offset.translation[0],offset.translation[1]])
     }
-    ///Whether the optional matrix can participate in retained 2D ancestry and
-    ///frozen 2D composition. Full3D parents still require the World hierarchy.
+    /// Whether the optional matrix and pose offset permit flat 2D composition.
+    /// Retained layers can also inherit full affine 3D transforms.
     pub fn matrix_is_2d(&self) -> bool {
         self.pose_offset.as_ref().is_none_or(|o|o.translation[2]==0. && o.rotation[0]==0. && o.rotation[1]==0. && o.scale[2]==0.) && self.local_matrix
             .is_none_or(|m| m[2] == 0. && m[6] == 0. && m[8] == 0. && m[9] == 0. && m[14] == 0.)
@@ -3527,8 +3527,8 @@ impl LayerSystem {
                     }
                     matrix = projection::sprite_parent_matrix(&s.transform,s.rect[0],s.rect[1],matrix)
                         * projection::sprite_model_matrix(&s.transform,s.rect[0],s.rect[1]);
-                    inherited_3d |= !t.matrix_is_2d() || t.camera_enabled || t.z!=0.
-                        ||t.pivot_z!=0. ||t.scale_z!=1.;
+                    // A rotation about X or Y alone can give a flat child depth.
+                    inherited_3d |= projection::uses_3d(&t);
                     if t.camera_enabled||t.canvas_projection.is_some() { inherited_camera=Some(&s.transform); }
                     opacity = opacity * u32::from(s.opacity) / 255;
                     if let Paint::Group{tint,add}=&s.paint {
@@ -3638,7 +3638,7 @@ impl LayerSystem {
                     ImageSampling::default()
                 };
                 out.push(ordered_state::Pending { world:geometry.world,camera:camera.clone(),mesh,
-                    ordinary_2d:!inherited_3d&&spec.transform.matrix_is_2d()&&!spec.transform.camera_enabled,
+                    ordinary_2d: !inherited_3d && !projection::uses_3d(&spec.transform),
                     geometry_order:spec.transform.geometry_order,
                     primitive:Primitive {
                     target: None, output: None,

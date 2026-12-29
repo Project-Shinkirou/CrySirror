@@ -85,6 +85,8 @@ fn adapter_registry_with_rfvp_font(font: Option<Arc<[u8]>>) -> Result<AdapterReg
     crysirror_qlie::adapter::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_minori::register(&mut registry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crysirror_entisgls::register(&mut registry)?;
     crysirror_sugarpot::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
     crysirror_nsystem::register(&mut registry)?;

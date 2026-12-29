@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU-only image surfaces and decoder dispatch. No GPU, window or VM policy.
 #![forbid(unsafe_code)]
+#[cfg(feature = "svrac")]
+pub mod svrac;
 pub mod block_compressed;
 pub mod canvas2d;
 pub mod css_color;
@@ -254,7 +256,16 @@ pub fn decode_standard(bytes: &[u8]) -> Result<ImageSurface> {
             return Ok(surface);
         }
     }
-    let mut reader = image::io::Reader::new(Cursor::new(bytes)).with_guessed_format()?;
+    decode_reader(image::io::Reader::new(Cursor::new(bytes)).with_guessed_format()?)
+}
+
+/// TGA has no reliable magic. Use only when the container identifies it.
+pub fn decode_tga(bytes: &[u8]) -> Result<ImageSurface> {
+    ensure!(bytes.len() <= MAX_DECODED_BYTES, "encoded TGA exceeds 64 MiB");
+    decode_reader(image::io::Reader::with_format(Cursor::new(bytes), image::ImageFormat::Tga))
+}
+
+fn decode_reader(mut reader: image::io::Reader<Cursor<&[u8]>>) -> Result<ImageSurface> {
     let mut limits = image::io::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);

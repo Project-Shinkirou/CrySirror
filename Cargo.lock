@@ -3002,6 +3002,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-entisgls"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "crysirror-x86",
+ "encoding_rs",
+ "glam 0.27.0",
+ "roxmltree",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-exhibit"
 version = "0.2.0"
 dependencies = [
@@ -3149,6 +3169,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-resource",
  "crysirror-sqlite-vfs",
+ "crysirror-x86",
  "encoding_rs",
  "fax",
  "flate2",
@@ -3304,6 +3325,7 @@ dependencies = [
  "crysirror-cocos2d",
  "crysirror-core",
  "crysirror-engine",
+ "crysirror-entisgls",
  "crysirror-exhibit",
  "crysirror-flash",
  "crysirror-formats-arc",
@@ -4130,6 +4152,7 @@ dependencies = [
  "crysirror-vfx",
  "glam 0.27.0",
  "lz4_flex",
+ "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
  "unicode-segmentation",

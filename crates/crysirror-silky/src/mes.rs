@@ -71,10 +71,6 @@ pub(crate) struct Module {
 #[derive(Clone, Copy)]
 pub(crate) enum ChoiceIndex {
     AfterMarker,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "catalogue only until profile admission")
-    )]
     PrimaryLabel,
 }
 
@@ -363,6 +359,22 @@ mod tests {
             assert!(error.contains("broken:0x1"), "{error}");
         }
         assert!(Module::parse("bad table", vec![255; 12]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the external Kimaten script catalog"]
+    fn installed_original_layout_checks_the_whole_catalog() -> Result<()> {
+        let mut checked = 0;
+        for entry in std::fs::read_dir(std::env::var("KIMATEN_SCENE_SCRIPTS")?)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+            if name.ends_with(".MES") || name.ends_with(".LIB") {
+                Module::parse(&name, std::fs::read(entry.path())?)?;
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 67);
+        Ok(())
     }
 
     #[test]

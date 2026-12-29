@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+crysirror-x86 = { workspace = true, optional = true }
 png = "0.18"
 qrcodegen = "1.8.0"
 image-webp = "=0.2.5"
@@ -37,6 +38,7 @@ texture2ddecoder = "0.1.2"
 crysirror-sqlite-vfs = { path = "../crysirror-sqlite-vfs", optional = true }
 
 [features]
+svrac = ["dep:crysirror-x86"]
 clip = ["dep:crysirror-sqlite-vfs"]
 # Preserve the original feature name for downstream builds.
 rusqlite = ["clip"]

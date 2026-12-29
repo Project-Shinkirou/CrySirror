@@ -473,6 +473,64 @@ pub struct Config {
 }
 
 impl Config {
+    fn uses_data_dir(&self) -> bool {
+        self.archives
+            .iter()
+            .any(|archive| archive.starts_with("data/"))
+    }
+
+    fn find_volume(&self, filename: &str) -> Option<&str> {
+        self.archives
+            .iter()
+            .find(|archive| {
+                archive
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|base| base.eq_ignore_ascii_case(filename))
+            })
+            .map(String::as_str)
+    }
+
+    pub fn script_pack(&self) -> &'static str {
+        if self.uses_data_dir() {
+            SCRIPT_PACK
+        } else {
+            crate::bootstrap::ROOT_SCRIPT_PACK
+        }
+    }
+
+    pub fn boot_volume(&self) -> Option<&str> {
+        let expected = if self.uses_data_dir() {
+            BOOT_ARCHIVE
+        } else {
+            "embed.bsa"
+        };
+        self.archives
+            .iter()
+            .find(|archive| archive.eq_ignore_ascii_case(expected))
+            .map(String::as_str)
+    }
+
+    pub fn graphics_archive(&self) -> &str {
+        self.find_volume("Graphics.bsa").unwrap_or_else(|| {
+            if self.uses_data_dir() {
+                crate::title_scene::GRAPHICS_ARCHIVE
+            } else {
+                "Graphics.bsa"
+            }
+        })
+    }
+
+    pub fn config_archive(&self) -> &str {
+        self.find_volume("define.bsa").unwrap_or_else(|| {
+            if self.uses_data_dir() {
+                crate::title_scene::CONFIG_ARCHIVE
+            } else {
+                "define.bsa"
+            }
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.archives.is_empty(), "Bishop archive list is empty");
         for archive in &self.archives {
@@ -1431,6 +1489,12 @@ impl Machine {
             helper.global()
         );
         let function = self.lua.global(helper.global());
+        if self.config.boot_volume().is_none() && !matches!(function, Value::Function(_)) {
+            return Ok(match helper {
+                SaveHelper::StoreCommon => SaveRequest::Output { slot },
+                SaveHelper::RestoreCommon => SaveRequest::Input { slot },
+            });
+        }
         ensure!(
             matches!(function, Value::Function(_)),
             "Bishop boot script defines no `{}` global; the rewritten save calls the script's own \
@@ -1676,7 +1740,7 @@ impl Machine {
         if self.graphics_missing {
             return Ok(None);
         }
-        let name = crate::title_scene::GRAPHICS_ARCHIVE;
+        let name = self.config.graphics_archive();
         let path = VfsPath::new(Mount::Asset, name)?;
         let stream = host
             .storage(self.client)
@@ -1802,7 +1866,7 @@ impl Machine {
                     format!(
                         "background `{object}`: `{}` is not mounted, so the Game scene keeps its \
                          current backdrop",
-                        crate::title_scene::GRAPHICS_ARCHIVE
+                        self.config.graphics_archive()
                     ),
                 );
                 return Ok(());
@@ -1813,7 +1877,7 @@ impl Machine {
                     format!(
                         "background `{object}`: `{}` cannot be opened ({error:#}); the Game scene \
                          keeps its current backdrop",
-                        crate::title_scene::GRAPHICS_ARCHIVE
+                        self.config.graphics_archive()
                     ),
                 );
                 return Ok(());
@@ -1833,7 +1897,7 @@ impl Machine {
                     "background `{object}`: `{}` is not in the `{}` index (nor the bsxx.cfg \
                      `sfx bg` substitute); the Game scene keeps its current backdrop",
                     background_asset(object),
-                    crate::title_scene::GRAPHICS_ARCHIVE
+                    self.config.graphics_archive()
                 ),
             );
             return Ok(());
@@ -2316,7 +2380,7 @@ impl Machine {
             self.history.len()
         );
         for line in &self.history[start..end] {
-            if let Some(speaker) = &line.character_name {
+            if let Some(speaker) = visible_speaker(line.character_name.as_deref()) {
                 text.push_str(speaker);
                 text.push_str("：");
             }
@@ -2478,13 +2542,13 @@ impl Machine {
                 }),
             },
         }];
-        if let Some(speaker) = &line.character_name {
+        if let Some(speaker) = visible_speaker(line.character_name.as_deref()) {
             commands.push(Command::PutVisual {
                 id: SPEAKER_VISUAL_ID,
                 node: VisualNode {
                     z: 0x2100,
                     visual: Visual::Text(TextRun {
-                        text: speaker.clone(),
+                        text: speaker.to_owned(),
                         font: TEXT_FACE.to_owned(),
                         size_px: 28,
                         bounds: Rect {
@@ -3564,18 +3628,16 @@ impl Machine {
         let operands = program.message_operands(instruction)?;
         let text = program.message(operands.message)?;
         let character_name = match operands.character {
-            Some(id) => Some(
-                program
-                    .speaker(id)
-                    .map(str::to_owned)
-                    .with_context(|| {
-                        format!(
-                            "Bishop BSXScript pc 0x{:x}: 0x1d speaker name {id} is outside the {}-entry descriptor 10/11 table",
-                            instruction.offset,
-                            program.speakers().len()
-                        )
-                    })?,
-            ),
+            Some(id) => {
+                let speaker = program.speaker(id).with_context(|| {
+                    format!(
+                        "Bishop BSXScript pc 0x{:x}: 0x1d speaker name {id} is outside the {}-entry descriptor 10/11 table",
+                        instruction.offset,
+                        program.speakers().len()
+                    )
+                })?;
+                visible_speaker(Some(speaker)).map(str::to_owned)
+            }
             None => None,
         };
         let line = MessageLine {
@@ -4467,8 +4529,8 @@ impl Machine {
     /// `boot` label) or the pre-installed Enigma record program. `Some` reports
     /// a yield raised while booting.
     fn boot(&mut self, host: &mut dyn HostServices, budget: u64) -> Result<Option<VmYield>> {
-        if self.config.archives.iter().any(|name| name == BOOT_ARCHIVE) {
-            if let Some(yielded) = self.run_boot_script(host, budget)? {
+        if let Some(boot_archive) = self.config.boot_volume().map(str::to_owned) {
+            if let Some(yielded) = self.run_boot_script(host, &boot_archive, budget)? {
                 return Ok(Some(yielded));
             }
         }
@@ -4481,11 +4543,12 @@ impl Machine {
     fn run_boot_script(
         &mut self,
         host: &mut dyn HostServices,
+        boot_archive: &str,
         budget: u64,
     ) -> Result<Option<VmYield>> {
-        let volume = self.read_asset(host, BOOT_ARCHIVE)?;
-        let script = open_boot_script(self.client, volume)?;
-        let name = format!("{BOOT_ARCHIVE}:{BOOT_SCRIPT}");
+        let volume = self.read_asset(host, boot_archive)?;
+        let script = open_boot_script(self.client, boot_archive, volume)?;
+        let name = format!("{boot_archive}:{BOOT_SCRIPT}");
         let chunk = self.lua.load_any(&script, &name).with_context(|| {
             format!("Bishop boot script `{name}` is not a {PROFILE} Lua chunk")
         })?;
@@ -4530,9 +4593,10 @@ impl Machine {
         if self.record_program.is_some() {
             self.pc = 0;
         } else {
-            let bytes = self.read_asset(host, SCRIPT_PACK)?;
+            let script_pack = self.config.script_pack();
+            let bytes = self.read_asset(host, script_pack)?;
             let program = BsxProgram::open(&bytes)
-                .with_context(|| format!("Bishop script pack `{SCRIPT_PACK}`"))?;
+                .with_context(|| format!("Bishop script pack `{script_pack}`"))?;
             let start = program
                 .label_named(BOOT_LABEL)
                 .with_context(|| {
@@ -4793,17 +4857,23 @@ fn unproven_instruction(
     )
 }
 
+const NARRATION_SPEAKER: &str = "\\B";
+
+fn visible_speaker(speaker: Option<&str>) -> Option<&str> {
+    speaker.filter(|name| *name != NARRATION_SPEAKER)
+}
+
 /// Opens the boot volume through the shared format registry and reads its
 /// `boot.lua` entry. The volume is small (1,274 B in the sample); large volumes
 /// stay with ranged readers.
-fn open_boot_script(client: ClientId, volume: Vec<u8>) -> Result<Vec<u8>> {
+fn open_boot_script(client: ClientId, boot_archive: &str, volume: Vec<u8>) -> Result<Vec<u8>> {
     let mut registry = FormatRegistry::default();
     crate::archive::register_formats(&mut registry)?;
     let context = DecodeContext::new(client);
     let source: Arc<dyn AssetReader> = Arc::new(MemoryAssetReader(Arc::from(volume)));
     let (_, archive) = registry.open(source, Some(crate::archive::FORMAT_ID), &context)?;
     let entry = archive.resolve(BOOT_SCRIPT).with_context(|| {
-        format!("Bishop boot volume `{BOOT_ARCHIVE}` has no `{BOOT_SCRIPT}` entry")
+        format!("Bishop boot volume `{boot_archive}` has no `{BOOT_SCRIPT}` entry")
     })?;
     let reader = archive.open(entry, &context)?;
     read_all(reader.as_ref(), context.limits.max_entry_size)

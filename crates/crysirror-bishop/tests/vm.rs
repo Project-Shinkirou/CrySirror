@@ -741,6 +741,42 @@ fn bishop_boots_without_a_lua_boot_volume() {
     assert_eq!(machine.current_label(), Some(0));
 }
 
+#[test]
+fn bishop_bsx31_alias_table_starts_at_header_end_when_0x20_is_variable_count() {
+    let mut pack = build_program_with_tables(
+        b"3.1",
+        &marker(0),
+        &[("boot", 0)],
+        &[],
+        &["#day", "#time", "#select_type"],
+    );
+    // Header @0x20 holds the variable count (3 < 0xA8); the alias table itself
+    // begins directly after the 14 descriptors at HEADER_END (0xA8).
+    put(3, &mut pack, 0x20);
+    put(1, &mut pack, 0x28);
+    let alias_at = crysirror_bishop::script::HEADER_END;
+    pack[alias_at..alias_at + 2].copy_from_slice(&1000u16.to_le_bytes());
+    pack[alias_at + 2..alias_at + 4].copy_from_slice(&0x0103u16.to_le_bytes());
+    put(2, &mut pack, alias_at + 4);
+
+    let program = BsxProgram::open(&pack).expect("BSXScript 3.1 with @0x20 < 0xA8 opens");
+    assert_eq!(program.profile(), "bishop-bsx-3.1");
+    let alias = program.alias(1000).expect("alias id 1000 decoded at 0xA8");
+    assert_eq!(alias.kind, 0x0103);
+    assert_eq!(alias.slot, 2);
+}
+
+#[test]
+fn bishop_is_background_object_accepts_four_and_five_digit_forms() {
+    assert!(crysirror_bishop::image::is_background_object("bg04001ab"));
+    assert!(crysirror_bishop::image::is_background_object("bg01001bb"));
+    assert!(crysirror_bishop::image::is_background_object("bg0100b"));
+    assert!(crysirror_bishop::image::is_background_object("bg0302a"));
+    assert!(!crysirror_bishop::image::is_background_object("bg010b"));
+    assert!(!crysirror_bishop::image::is_background_object("bg01001"));
+    assert!(!crysirror_bishop::image::is_background_object("ch0100b"));
+}
+
 // ---- record machine fixtures (design §02.10.5) -----------------------------
 //
 // Each record below is built in the materialised 0x48 form the engine's loader

@@ -16,6 +16,8 @@ mod tyrano;
 mod flash;
 #[cfg(not(target_arch = "wasm32"))]
 mod minori;
+#[cfg(not(target_arch = "wasm32"))]
+mod entisgls;
 mod exhibit;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "rpg-engines")]
@@ -379,6 +381,8 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = qlie::detect(dir,&names,&name,explicit_exe)? {return Ok(plan);}
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plan) = minori::detect(dir, &names, &name)? { return Ok(plan); }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = malie::detect(dir,&names,&name)? {return Ok(plan);}

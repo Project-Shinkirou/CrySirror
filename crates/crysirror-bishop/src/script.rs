@@ -15,8 +15,8 @@
 //! | 0x00 | `BSXScript 3.3\0` (NUL-padded to 0x10) |
 //! | 0x10 | `0x400`; meaning unassigned ❓ |
 //! | 0x14 `3`, 0x18 `0x56`, 0x1C `1`, 0x24 `0` | measured; meaning unassigned |
-//! | 0x20 | API-variable alias table offset (`0xA8` in the sample, right after the descriptor block; the runtime CScript keeps the same table pointer at +0x50 — 0x57E00C8 in the dump) |
-//! | 0x28 | alias-table entry count (`0xA` = 10 in the sample; the runtime count at +0x54 is 10; entries are 8 bytes `{u16 id, u16 kind, u32 slot}`) |
+//! | 0x20 | script-variable count (`0xA8` = 168 in the 3.3 sample, `0x41` = 65 in 3.1 installs, matching descriptor 6/7) |
+//! | 0x28 | alias-table entry count (`0xA` = 10 in the 3.3 sample, `8` in 3.1 installs; the table itself starts immediately after the 14 descriptors at `HEADER_END = 0xA8`, with 8-byte entries `{u16 id, u16 kind, u32 slot}`) |
 //! | 0x2C | code offset (`0x100` in the sample) |
 //! | 0x30 | code length (`0x169369` in the sample) |
 //! | 0x34 | `0x90DE` = 37,086; the text-string count (⚠️ by position) |
@@ -83,14 +83,15 @@ pub const SUPPORTED_PROFILES: [(&str, &str); 3] = [
 ];
 /// End of the fixed header, the 14 descriptors included (design §02.10.6).
 pub const HEADER_END: usize = 0xA8;
-/// The API-variable alias table: a `(offset, count)` header pair pointing at
-/// `count` 8-byte entries `{u16 id, u16 kind, u32 slot}`. The runtime CScript
-/// object keeps the table pointer and count at +0x50/+0x54 (dump: 0x57E00C8 /
-/// 10, i.e. file+0xA8 for this sample) and resolves an API id through it
-/// (`0x44B7A0`: kind 0x102 → the engine cell array at +0x38, kind 0x103 → the
-/// script-variable array at +0x40). The 0x34 selection write-back names API
-/// id 1000, which the sample maps to script-variable slot 4 (`#select_type`).
-const ALIAS_TABLE_OFFSET_FIELD: usize = 0x20;
+/// Header @0x20 carries the script-variable count (168 == 0xA8 in the 3.3
+/// sample, 65 == 0x41 in 3.1 installs). The API-variable alias table always
+/// starts directly after the 14 descriptors at [`HEADER_END`] (`0xA8`), with
+/// `@0x28` giving its count of 8-byte entries `{u16 id, u16 kind, u32 slot}`.
+/// The runtime CScript object keeps the table pointer and count at +0x50/+0x54
+/// and resolves an API id through it (`0x44B7A0`: kind 0x102 → the engine cell
+/// array at +0x38, kind 0x103 → the script-variable array at +0x40). The 0x34
+/// selection write-back names API id 1000, which the sample maps to
+/// script-variable slot 4 (`#select_type`).
 const ALIAS_COUNT_FIELD: usize = 0x28;
 const ALIAS_ENTRY_LEN: usize = 8;
 const ALIAS_KIND_ENGINE: u16 = 0x102;
@@ -280,6 +281,7 @@ pub struct BsxVariableAlias {
 /// unproven opcode by name.
 #[derive(Clone, Debug)]
 pub struct BsxProgram {
+    profile: &'static str,
     code: Vec<u8>,
     code_offset: u32,
     descriptors: Vec<(u32, u32)>,
@@ -296,7 +298,7 @@ pub struct BsxProgram {
     /// Descriptor 10/11 speaker names, the operands `0x1D` variant `>= 1`
     /// sites index.
     speakers: Vec<String>,
-    /// The header's API-variable alias table (0x20/0x28), in file order.
+    /// The header's API-variable alias table (`HEADER_END`, count @0x28), in file order.
     aliases: Vec<BsxVariableAlias>,
     /// Descriptor 12 message offsets (UTF-16 code units).
     message_offsets: Vec<u32>,
@@ -309,7 +311,7 @@ impl BsxProgram {
     /// Opens a supported `BSXScript` container and decodes its program.
     pub fn open(bytes: &[u8]) -> Result<Self> {
         let version = profile(bytes)?;
-        profile_id(version)?;
+        let profile = profile_id(version)?;
         ensure!(
             bytes.len() >= HEADER_END,
             "BSXScript table header is truncated"
@@ -403,8 +405,11 @@ impl BsxProgram {
         )?;
 
         // The API-variable alias table the engine resolves ids through
-        // (`0x44B7A0`): header @0x20 offset / @0x28 count, 8-byte entries.
-        let alias_offset = field(bytes, ALIAS_TABLE_OFFSET_FIELD) as usize;
+        // (`0x44B7A0`) starts immediately after the 14 descriptors at
+        // `HEADER_END` (`0xA8`), with `@0x28` giving its entry count (header
+        // `@0x20` stores the variable count, which happens to equal `0xA8` in
+        // the 168-variable 3.3 sample).
+        let alias_offset = HEADER_END;
         let alias_count = field(bytes, ALIAS_COUNT_FIELD) as usize;
         let alias_span = alias_count
             .checked_mul(ALIAS_ENTRY_LEN)
@@ -413,7 +418,7 @@ impl BsxProgram {
             .checked_add(alias_span)
             .context("BSXScript alias table span overflows")?;
         ensure!(
-            alias_offset >= HEADER_END && alias_end <= code_start,
+            alias_end <= code_start,
             "BSXScript alias table 0x{alias_offset:x}..0x{alias_end:x} leaves the header \
              (0x{HEADER_END:x}..0x{code_start:x})"
         );
@@ -458,6 +463,7 @@ impl BsxProgram {
         let message_block = bytes[message_block_offset as usize..].to_vec();
 
         Ok(Self {
+            profile,
             code,
             code_offset,
             descriptors,
@@ -472,6 +478,11 @@ impl BsxProgram {
             message_offsets,
             message_block,
         })
+    }
+
+    /// The container profile id (`bishop-bsx-3.1`, `3.2`, or `3.3`).
+    pub fn profile(&self) -> &'static str {
+        self.profile
     }
 
     /// The container's `@0x2C` code offset (the sample's `0x100`).
